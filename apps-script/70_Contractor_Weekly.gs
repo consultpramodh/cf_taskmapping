@@ -34,6 +34,17 @@ const CWC = Object.freeze({
   //   a RegExp     = the one list option it matches (several or none matching stops the task).
   // A required field with no rule here is never guessed: the task stays open and the run
   // reports the field so it can be added.
+  // Task info custom fields filled before Done (PATCH v2/tasks/{id} InfoCustomFields),
+  // only when the task has the field and it is still empty ("0" = no list item picked).
+  // Wood Fireplace Installation (from tasks 19676/19677, probe 2026-12-01):
+  //   #861 Installation Status, custom list 88: 447 "Completely Done", 448 "Partially Completed/BackOrder"
+  //   #865 Invoice Attached? / #866 Photos Attached? (Yes/No): "True" only if Striven shows such a file on the task.
+  // A value someone already picked (e.g. Partially Completed/BackOrder) is never overwritten.
+  infoFieldsOnDone: {
+    'installation status': {value: '447', valueText: 'Completely Done'},
+    'invoice attached?': {when: 'pdf', value: 'True'},
+    'photos attached?': {when: 'photo', value: 'True'}
+  },
   markDoneValues: {
     'sales order': 'salesOrder',
     'installation status': /^(?!.*\b(not|in|un|partial|pending)\b)(?!.*incomplete).*\b(complete|completed|done|finished)\b/i
@@ -1227,7 +1238,8 @@ function contractorCompleteTasks() {
 function cwcStrivenUpdateTask_(t, changes, ctx) {
   const body = {};
   const map = {title: 'Title', startDateTime: 'StartDateTime', dueDateTime: 'DueDateTime', description: 'Description',
-    priority: 'Priority', customer: 'Customer', location: 'Location', salesOrder: 'SalesOrder', useSubContractor: 'UseSubContractor'};
+    priority: 'Priority', customer: 'Customer', location: 'Location', salesOrder: 'SalesOrder', useSubContractor: 'UseSubContractor',
+    infoCustomFields: 'InfoCustomFields'};
   Object.keys(changes).forEach(k => {
     if (k === 'status') return;
     if (k === 'requestedBy') body.RequestedBy = {Id: changes.requestedBy.id, Type: changes.requestedBy.type || 'employee'};
@@ -1261,6 +1273,7 @@ function cwcStrivenUpdateTask_(t, changes, ctx) {
 function cwcMarkDone_(t, ctx) {
   const su = CWC.strivenStatusUpdate, id = String(t.id);
   let soLinked = '';
+  const infoSet = cwcFillInfoFields_(t, ctx);   // Installation Status etc.; throws if it does not read back
   for (let attempt = 0; attempt < 2; attempt++) {
     delete ctx.task[id];
     const now = cwcStrivenTask_(id, ctx) || t;
@@ -1276,7 +1289,58 @@ function cwcMarkDone_(t, ctx) {
       '; mark-done fields on the task: ' + cwcDescribeMarkDone_(now) + soNote());
   }
   throw new Error('not marked Done after linking the Sales Order' + soNote());
-  function soNote() { return soLinked ? ' (Sales Order ' + soLinked + ' was linked to the task)' : ''; }
+  function soNote() { return (soLinked ? ' (Sales Order ' + soLinked + ' was linked to the task)' : '') + (infoSet ? ' (set: ' + infoSet + ')' : ''); }
+}
+
+/** Info custom fields as listed on GET v2/tasks/{id}: [{id, name, value, valueText}]. */
+function cwcInfoFields_(t) {
+  const raw = (t && (t.infoCustomFields || t.InfoCustomFields)) || [];
+  return (Array.isArray(raw) ? raw : []).filter(f => f && (f.id || f.Id)).map(f => ({
+    id: f.id || f.Id, name: String(f.name || f.Name || ''),
+    value: f.value !== undefined ? f.value : f.Value, valueText: f.valueText !== undefined ? f.valueText : f.ValueText}));
+}
+
+/** What cwcFillInfoFields_ would change: [{id, name, from, value, valueText}]. Read-only. */
+function cwcInfoFieldChanges_(t, ctx) {
+  const rules = {};
+  Object.keys(CWC.infoFieldsOnDone || {}).forEach(k => rules[k.toLowerCase().replace(/\s+/g, ' ').trim()] = CWC.infoFieldsOnDone[k]);
+  const fields = cwcInfoFields_(t), changes = [];
+  let att = null;
+  const files = () => att || (att = (cwcStrivenAttachments_(String(t.id), null, ctx) || []).map(a => String(a.name + ' ' + a.alt).toLowerCase()));
+  for (const f of fields) {
+    const rule = rules[f.name.toLowerCase().replace(/\s+/g, ' ').trim()];
+    if (!rule) continue;
+    const empty = f.value === null || f.value === undefined || String(f.value).trim() === '' || String(f.value) === '0';
+    if (!empty) continue;
+    if (rule.when === 'pdf' && !files().some(n => /\.pdf\b/.test(n))) continue;
+    if (rule.when === 'photo' && !files().some(n => /\.(jpe?g|png|heic|webp|gif)\b/.test(n))) continue;
+    changes.push({id: f.id, name: f.name, from: f.value, value: rule.value, valueText: rule.valueText || null});
+  }
+  return changes;
+}
+
+/**
+ * Fills the task's empty info custom fields from CWC.infoFieldsOnDone with one PATCH,
+ * sending the task's whole info-field list (unchanged fields as they are), then reads the
+ * task back. Returns a short note of what was set ('' when nothing was needed).
+ */
+function cwcFillInfoFields_(t, ctx) {
+  const id = String(t.id);
+  delete ctx.task[id];
+  const now = cwcStrivenTask_(id, ctx) || t;
+  const changes = cwcInfoFieldChanges_(now, ctx);
+  if (!changes.length) return '';
+  const byId = {};
+  changes.forEach(c => byId[c.id] = c);
+  const list = cwcInfoFields_(now).map(f => byId[f.id]
+    ? {Id: f.id, Name: f.name, Value: byId[f.id].value, ValueText: byId[f.id].valueText}
+    : {Id: f.id, Name: f.name, Value: f.value, ValueText: f.valueText});
+  cwcStrivenUpdateTask_(now, {infoCustomFields: list}, ctx);
+  delete ctx.task[id];
+  const back = cwcInfoFields_(cwcStrivenTask_(id, ctx) || {});
+  const bad = changes.filter(c => { const f = back.filter(x => x.id === c.id)[0]; return !f || String(f.value) !== String(c.value); });
+  if (bad.length) throw new Error('not marked Done: ' + bad.map(c => '"' + c.name + '"').join(', ') + ' did not read back after PATCH InfoCustomFields');
+  return changes.map(c => c.name + ' = ' + (c.valueText || c.value)).join(', ');
 }
 
 /** The task's Sales Order as {id, number} (empty when none). */
@@ -1412,6 +1476,7 @@ function contractorShowMarkDoneFields(taskId) {
     return 'Task ' + id + ' "' + t.title + '" — ' + (t.type && t.type.name) + ', status ' + (t.status && t.status.name) +
       '\n  Sales Order: ' + (so.id ? so.number + ' (#' + so.id + ')' : 'none' + (titleSo.length ? ' (title has SO ' + titleSo.join(', ') + '; Done will link it)' : '')) +
       '\n  Mark-done fields: ' + cwcDescribeMarkDone_(t) +
+      '\n  Before Done, would set: ' + (cwcInfoFieldChanges_(t, ctx).map(c => c.name + ' = ' + (c.valueText || c.value)).join(', ') || 'nothing') +
       '\n  Done would send: ' + JSON.stringify(md.fields) +
       (md.problems.length ? '\n  Would stop: ' + md.problems.join('; ') : '') +
       '\n  Raw markDoneCustomFields: ' + JSON.stringify(t.markDoneCustomFields || t.MarkDoneCustomFields || null).slice(0, 1500);
