@@ -97,6 +97,7 @@ function cwcContractorMenu_(ui) {
     .addItem('Check Striven setup only (no changes)', 'contractorPreflightReport')
     .addItem('Show mark-done fields of unfinished tasks (no changes)', 'contractorShowMarkDoneFields')
     .addItem('Show email check window (no changes)', 'contractorShowLastChecked')
+    .addItem('Clean email clutter from task descriptions', 'contractorCleanTaskDescriptions')
     .addItem('Reset email check window to ' + CWC.lookbackDays + ' days', 'contractorResetLastChecked')
     .addItem('Jamie: analyse Wood Fireplace Installation tasks (no changes)', 'contractorJamieReport')
     .addItem('Jamie: fix Requested By and mark all existing tasks Done', 'contractorJamieCloseExisting')
@@ -1024,12 +1025,81 @@ function cwcEmailDetails_(r) {
   if (body.length > 3500) body = body.slice(0, 3500) + '…';
   const files = msg.getAttachments({includeInlineImages: true, includeAttachments: true})
     .filter(a => !(/^image\//i.test(a.getContentType()) && a.getSize() < 15000));
-  // Same style as task 19671: the contractor's notes as an HTML bullet list.
-  const esc = t => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  const points = body.split(/\n\s*\n|\n(?=\s*[-•*]\s)/).map(x => x.replace(/^\s*[-•*]\s*/, '').replace(/\s*\n\s*/g, ' ').trim())
-    .filter(x => x && !/^(thanks|thank you|regards|cheers|sent from my)/i.test(x) && !/^steve\s*(jensen)?$/i.test(x));
-  const description = points.length ? '<ul>\n' + points.map(x => '<li>' + esc(x) + '</li>').join('\n') + '</ul>' : '';
-  return {description: description, files: files, text: points.join(' | ')};
+  const points = cwcDescriptionPoints_(body, msg.getSubject() || '', files.map(f => f.getName()));
+  return {description: cwcDescriptionHtml_(points), files: files, text: points.join(' | ')};
+}
+
+/** Same style as task 19671: the contractor's notes as an HTML bullet list. */
+function cwcDescriptionHtml_(points) {
+  const esc = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return points.length ? '<ul>\n' + points.map(x => '<li>' + esc(x) + '</li>').join('\n') + '</ul>' : '';
+}
+
+/**
+ * The contractor's own words for the task description, without email clutter.
+ * QuickBooks / Intuit invoice emails (Kawartha) are all template text, so they become a
+ * short summary: subject, invoice total, attached files. Other emails (Steve) keep their
+ * text, minus links, image placeholders, sign-offs and email/legal footers.
+ */
+function cwcDescriptionPoints_(body, subject, fileNames) {
+  body = String(body || '');
+  const names = fileNames || [];
+  const pdfs = names.filter(n => /\.pdf$/i.test(n)).length, photos = names.length - pdfs;
+  const attached = names.length ? 'Attached from the email: ' + [pdfs ? pdfs + ' PDF' + (pdfs > 1 ? 's' : '') : '', photos ? photos + ' photo' + (photos > 1 ? 's' : '') : ''].filter(Boolean).join(', ') : '';
+  if (/intuit\.com|powered by quickbooks|^\s*quickbooks\s*$/im.test(body)) {
+    const total = (body.match(/\btotal\s*:?\s*(\$\s?[\d,]+(?:\.\d{2})?)/i) || [])[1];
+    const due = (body.match(/balance\s*due\s*:?\s*(\$\s?[\d,]+(?:\.\d{2})?)/i) || [])[1];
+    return [String(subject).trim(), total ? 'Invoice total: ' + total.replace(/\s/g, '') + (due && due !== total ? ', balance due ' + due.replace(/\s/g, '') : '') : '', attached].filter(Boolean);
+  }
+  const footer = /^(thanks|thank you|regards|best|cheers|sent from my|get outlook)|unsubscribe|privacy|terms of service|all rights reserved|©|copyright|if you receive an email that seems fraudulent|confidential/i;
+  const points = body
+    .replace(/<\s*(?:https?:\/\/|mailto:)[^>]*>/gi, ' ')           // <https://...> link targets
+    .replace(/\bhttps?:\/\/\S+/gi, ' ')                              // bare links
+    .replace(/\[image:[^\]]*\]/gi, ' ')                               // [image: logo]
+    .replace(/^[ \t]*[-_=*]{4,}[ \t]*$/gm, ' ')                          // ----- separators
+    .split(/\n\s*\n|\n(?=\s*[-•*]\s)/)
+    .map(x => x.replace(/^\s*[-•*]\s*/, '').replace(/\s*\n\s*/g, ' ').replace(/\s{2,}/g, ' ').replace(/\s+([.,;:])/g, '$1').trim())
+    .filter(x => x && x.length > 1 && !footer.test(x) && !/^steve\s*(jensen)?$/i.test(x) && /[a-z]{2}/i.test(x));
+  return points.concat(attached && !points.length ? [attached] : []);
+}
+
+/**
+ * One-off clean-up (run from the editor or menu): rewrites the description of contractor
+ * tasks on the tracker that still carry email clutter (QuickBooks/Intuit links), using the
+ * same cleaning as new tasks. Only the Description is changed (PATCH v2/tasks/{id}), and
+ * only when the current text has links or QuickBooks template text. Logs each change.
+ */
+function contractorCleanTaskDescriptions() {
+  cwcAcquire_();
+  try {
+    const sh = cwcFindTracker_(SpreadsheetApp.getActiveSpreadsheet());
+    const n = sh.getLastRow() - 1;
+    if (n <= 0) return;
+    const head = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0];
+    const start = head.indexOf(CWC_AUDIT_HEADERS[0]) + 1;
+    if (!start) throw new Error('Run "Verify Striven tasks" first.');
+    const rows = sh.getRange(2, 1, n, 15).getDisplayValues();
+    const audit = sh.getRange(2, start, n, CWC_AUDIT_HEADERS.length).getDisplayValues();
+    const ctx = {auth: {token: null}, search: Object.create(null), task: Object.create(null), v1: Object.create(null)};
+    const out = [], done = {};
+    for (let i = 0; i < n; i++) {
+      const id = String(audit[i][0] || '').split('\n')[0].trim();
+      if (!/^\d+$/.test(id) || done[id] || !rows[i][4]) continue;
+      done[id] = true;
+      try {
+        const t = cwcStrivenTask_(id, ctx);
+        const cur = String((t && t.description) || '');
+        if (!/https?:\/\/|intuit\.com|quickbooks/i.test(cur)) continue;
+        const desc = cwcEmailDetails_(rows[i]).description;
+        if (!desc || desc === cur) continue;
+        cwcStrivenUpdateTask_(t, {description: desc}, ctx);
+        out.push('Task ' + id + ': description cleaned → ' + desc.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+      } catch (e) { out.push('Task ' + id + ': ERROR ' + (e && e.message || e)); }
+    }
+    const text = out.length ? out.join('\n') : 'No contractor task descriptions needed cleaning.';
+    Logger.log(text);
+    cwcTryAlert_(text);
+  } finally { cwcRelease_(); }
 }
 
 /** Uploads one file to a task (multipart form). The working endpoint is remembered. */
