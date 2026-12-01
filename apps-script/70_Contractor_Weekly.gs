@@ -836,19 +836,32 @@ function contractorCreateMissingTasks() {
             startDateTime: startDate + 'T09:00:00', dueDateTime: endDate + 'T17:00:00', description: email.description
           };
         }   // status is set to Done only at the end, after details and files
-        plan.push({row: i, contractor: contractor, templateId: templateId, ids: ids, body: body, api: api, email: r[2], files: email.files, text: email.text, requested: requested,
+        // The template task may have no Sales Order (Done then fails with "Sales Order is
+        // required"): link the SO number from the title / email / calendar instead.
+        let soNote = '';
+        const hasSo = api === 'v1' ? body.orderId : body.salesOrder;
+        if (!hasSo) {
+          const num = cwcOrders_(String(body.taskName || body.title || ''))[0] || String(r[9] || '').split(/[,\s]+/).filter(x => /^\d{4,8}$/.test(x))[0] || cwcOrders_(String(r[11] || ''))[0];
+          const custId = api === 'v1' ? body.accountId : (body.customer && body.customer.id);
+          try {
+            const soId = cwcFindSalesOrder_(num, custId, ctx);
+            if (api === 'v1') body.orderId = soId; else body.salesOrder = {id: soId};
+            soNote = 'Sales Order ' + num + ' (#' + soId + ') found by number, as task ' + templateId + ' has none';
+          } catch (e) { soNote = 'NO Sales Order: task ' + templateId + ' has none and ' + e.message + ' (Done may be refused)'; }
+        } else soNote = 'Sales Order copied from task ' + templateId;
+        plan.push({row: i, contractor: contractor, templateId: templateId, ids: ids, body: body, api: api, email: r[2], files: email.files, text: email.text, requested: requested, soNote: soNote,
           title: body.taskName || body.title, start: startDate + ' 9:00 AM to ' + endDate + ' 5:00 PM',
           who: ids.vendorId ? 'subcontractor ' + ids.vendorName + ' (#' + ids.vendorId + ')' : 'assigned to ' + ids.assignments.map(a => a.name + ' (' + (a.type || '') + ' #' + a.id + ')').join(', ')});
       } catch (e) { skipped.push(r[2] + ': ' + (e && e.message || e)); }
     }
     if (!plan.length) {
       Logger.log('Nothing to create. ' + (skipped.length ? 'Skipped:\n• ' + skipped.join('\n• ') : 'No rows need a new task. Run "Verify Striven tasks" first.'));
-      return;
+      return {total: 0, failed: 0, skipped: skipped.length};
     }
 
     // 2. Ask before writing anything.
     const text = plan.map(p => '• ' + p.contractor.taskType + ' task "' + p.title + '"\n   type ' + p.ids.typeName + ' (#' + p.ids.typeId + '), ' + p.who + ', status ' + (p.ids.statusName || 'Striven default') +
-      ', start ' + p.start + '\n   customer, location and Sales Order copied from task ' + p.templateId +
+      ', start ' + p.start + '\n   customer and location copied from task ' + p.templateId + '; ' + p.soNote +
       ', requested by ' + p.requested.name + ' (calendar event created by ' + p.requested.email + ')' +
       '\n   description: ' + (p.text ? '"' + p.text.slice(0, 200) + '"' : '(empty)') + '\n   attach ' + p.files.length + ' file(s): ' + p.files.map(f => f.getName()).join(', ') + '\n   for email: ' + p.email).join('\n\n') +
       (skipped.length ? '\n\nSkipped:\n• ' + skipped.join('\n• ') : '');
@@ -906,6 +919,7 @@ function contractorCreateMissingTasks() {
     }
     cwcLinkTasks_(sh.getRange(2, start, n, 2));
     Logger.log(results.join('\n'));
+    return {total: results.length, failed: results.filter(x => /→ (ERROR|CREATED: .*check in Striven)/.test(x)).length, skipped: skipped.length};
   } finally { cwcRelease_(); }
 }
 
@@ -1156,7 +1170,7 @@ function contractorCompleteTasks() {
         plan.push({row: i, taskId: taskId, task: t, want: want, missing: missing, changes: changes, email: r[2], description: email.description});
       } catch (e) { skipped.push(r[2] + ': ' + (e && e.message || e)); }
     }
-    if (!plan.length) { Logger.log('Nothing to change. ' + (skipped.length ? '\n• ' + skipped.join('\n• ') : 'No contractor tasks need changes.')); return; }
+    if (!plan.length) { Logger.log('Nothing to change. ' + (skipped.length ? '\n• ' + skipped.join('\n• ') : 'No contractor tasks need changes.')); return {total: 0, failed: 0, skipped: skipped.length}; }
     const text = plan.map(p => '• Task ' + p.taskId + ' "' + p.task.title + '"\n   ' + p.changes.join('\n   ')).join('\n\n') + (skipped.length ? '\n\nSkipped:\n• ' + skipped.join('\n• ') : '');
     Logger.log('Updating ' + plan.length + ' Striven task(s):\n' + text);
 
@@ -1193,6 +1207,7 @@ function contractorCompleteTasks() {
       results.push(p.email + ' → ' + msg);
     }
     Logger.log(results.join('\n'));
+    return {total: results.length, failed: results.filter(x => /→ (ERROR|PARTLY)/.test(x)).length, skipped: skipped.length};
   } finally { cwcRelease_(); }
 }
 
@@ -1332,18 +1347,33 @@ function cwcLinkSalesOrder_(t, ctx) {
   const nums = cwcOrders_(String(t.title || ''));
   const customerId = t.customer && (t.customer.id || t.customer.Id);
   if (nums.length !== 1) throw new Error('not marked Done: task ' + id + ' has no Sales Order and its title has ' + (nums.length ? 'several SO numbers (' + nums.join(', ') + ')' : 'no SO number') + '; link the Sales Order in Striven');
-  if (!customerId) throw new Error('not marked Done: task ' + id + ' has no Sales Order and no customer to match SO ' + nums[0] + ' against');
-  const res = cwcStriven_('post', 'v1/sales-orders/search', {Number: nums[0], CustomerId: Number(customerId), PageIndex: 0, PageSize: 100}, ctx);
-  if (res.code !== 200) throw new Error('not marked Done: Sales Order search HTTP ' + res.code + ' for SO ' + nums[0]);
-  const hits = (cwcList_(res.json) || []).filter(o => String(o.Number !== undefined ? o.Number : o.number) === nums[0] &&
-    String(((o.Customer || o.customer || {}).Id) || ((o.Customer || o.customer || {}).id) || '') === String(customerId));
-  if (hits.length !== 1) throw new Error('not marked Done: task ' + id + ' has no Sales Order and SO ' + nums[0] + ' ' + (hits.length ? 'matches ' + hits.length + ' orders' : 'was not found for this customer') + '; link it in Striven');
-  const soId = hits[0].Id !== undefined ? hits[0].Id : hits[0].id;
+  let soId;
+  try { soId = cwcFindSalesOrder_(nums[0], customerId, ctx); }
+  catch (e) { throw new Error('not marked Done: task ' + id + ' has no Sales Order and ' + e.message + '; link it in Striven'); }
   cwcStrivenUpdateTask_(t, {salesOrder: {id: soId}}, ctx);
   delete ctx.task[id];
   const back = cwcStrivenTask_(id, ctx) || {};
   if (String(cwcSoOf_(back).id) !== String(soId)) throw new Error('not marked Done: Sales Order ' + nums[0] + ' did not read back on task ' + id);
   return nums[0];
+}
+
+/**
+ * Sales Order id for an SO number owned by the customer: exact number, same customer,
+ * exactly one match (same rule as the main Task Mapping order lookup). Throws the reason.
+ */
+function cwcFindSalesOrder_(number, customerId, ctx) {
+  number = String(number || '');
+  if (!/^\d{4,9}$/.test(number)) throw new Error('no valid SO number');
+  if (!customerId) throw new Error('no customer to match SO ' + number + ' against');
+  const key = number + ':' + customerId;
+  ctx.so = ctx.so || Object.create(null);
+  if (ctx.so[key]) return ctx.so[key];
+  const res = cwcStriven_('post', 'v1/sales-orders/search', {Number: number, CustomerId: Number(customerId), PageIndex: 0, PageSize: 100}, ctx);
+  if (res.code !== 200) throw new Error('Sales Order search HTTP ' + res.code + ' for SO ' + number);
+  const hits = (cwcList_(res.json) || []).filter(o => String(o.Number !== undefined ? o.Number : o.number) === number &&
+    String(((o.Customer || o.customer || {}).Id) || ((o.Customer || o.customer || {}).id) || '') === String(customerId));
+  if (hits.length !== 1) throw new Error('SO ' + number + ' ' + (hits.length ? 'matches ' + hits.length + ' orders' : 'was not found for this customer'));
+  return (ctx.so[key] = hits[0].Id !== undefined ? hits[0].Id : hits[0].id);
 }
 
 /** Menu (read-only): shows a task's Sales Order and mark-done fields, and what Done would send. */
@@ -1425,7 +1455,11 @@ function contractorAutoRun(e) {
   try { before = cwcSnapshot_(); } catch (e) {}
   try {
     const step = (name, fn) => {
-      try { fn(); log.push(name + ': ok'); }
+      try {
+        const res = fn();
+        if (res && res.failed) log.push(name + ': ' + res.failed + ' of ' + res.total + ' FAILED (see tracker)');
+        else log.push(name + ': ok' + (res && res.total ? ' (' + res.total + ')' : ''));
+      }
       catch (e) { log.push(name + ': ' + (e && e.message || e)); throw e; }
     };
     step('1 weekly check', contractorWeeklyCheck);
