@@ -920,6 +920,18 @@ function contractorCreateMissingTasks() {
           const got = (back.assignments || []).map(a => a.id);
           if (p.body.assignments.some(a => got.indexOf(a.id) < 0)) problems.push('assignee');
         }
+        // Description: confirm Striven stored it; otherwise write a simpler form.
+        if (p.api === 'v2' && p.body.description) {
+          try {
+            const nowT = cwcStrivenTask_(String(newId), ctx) || {};
+            const vis = h => String(h || '').replace(/<[^>]+>/g, ' ').replace(/&[a-z#0-9]+;/gi, ' ').replace(/\s+/g, ' ').trim();
+            if (vis(nowT.description) !== vis(p.body.description)) {
+              const w = cwcWriteDescription_(nowT, p.body.description, ctx);
+              if (!w.ok) problems.push('description not stored');
+            }
+          } catch (e) { problems.push('description: ' + (e && e.message || e)); }
+          delete ctx.task[String(newId)];
+        }
         // Attach the email's photos/invoice, then confirm the status.
         const up = p.files.map(f => { try { cwcStrivenUpload_(String(newId), f, ctx); return null; } catch (e) { return f.getName() + ' (' + (e && e.message || e) + ')'; } }).filter(Boolean);
         // Mark Done last, only if the details read back correctly and every file attached.
@@ -1218,6 +1230,34 @@ function cwcDescriptionPoints_(body, subject, fileNames, invoiceLines) {
 }
 
 /**
+ * Writes a task Description with PATCH v2/tasks/{id} and reads it back. Striven may
+ * rewrite HTML, so the check compares the visible text. If the full layout is not stored,
+ * simpler forms are tried: <div> instead of <p>/<br>/<i>, then the <ul> list Striven
+ * already accepted on 2026-12-01, then plain text. Returns {ok, variant, stored, note}.
+ */
+function cwcWriteDescription_(t, html, ctx) {
+  const id = String(t.id);
+  const text = h => String(h || '').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&#39;|&apos;/g, "'").replace(/&quot;/g, '"').replace(/\s+/g, ' ').trim();
+  const asDiv = html.replace(/<\/?i>/g, '').replace(/<p>/g, '<div>').replace(/<\/p>/g, '</div>').replace(/<br>/g, '</div><div>');
+  const asList = '<ul>\n' + html.replace(/<\/?(ul|i)>/g, '').replace(/<br>/g, '</p><p>').split(/<\/?p>|<\/?li>/).map(x => x.trim()).filter(x => x && text(x))
+    .map(x => '<li>' + x + '</li>').join('\n') + '\n</ul>';
+  const plain = html.replace(/<\/(p|li)>|<br>/g, '\n').replace(/<li>/g, '• ').replace(/<[^>]+>/g, '').replace(/\n{2,}/g, '\n').trim();
+  const tries = [['formatted', html], ['div layout', asDiv], ['bullet list', asList], ['plain text', plain]];
+  const notes = [];
+  let stored = '';
+  for (const [variant, body] of tries) {
+    const res = cwcStriven_('patch', 'v2/tasks/' + id, {Description: body}, ctx);
+    delete ctx.task[id];
+    stored = String((cwcStrivenTask_(id, ctx) || {}).description || '');
+    if ((res.code === 200 || res.code === 204) && text(stored) === text(body)) return {ok: true, variant: variant, stored: stored, note: ''};
+    notes.push(variant + ': HTTP ' + res.code + (res.code === 200 || res.code === 204 ? ' but not stored' : ' ' + JSON.stringify(res.json || '').slice(0, 150)));
+  }
+  Logger.log('Task ' + id + ' description: ' + notes.join('; '));
+  return {ok: false, variant: '', stored: stored, note: notes.join('; ')};
+}
+
+/**
  * One-off clean-up (run from the editor or menu): rewrites the description of contractor
  * tasks on the tracker that still carry email clutter (QuickBooks/Intuit links), using the
  * same cleaning as new tasks. Only the Description is changed (PATCH v2/tasks/{id}), and
@@ -1247,8 +1287,9 @@ function contractorCleanTaskDescriptions() {
         if (!/https?:\/\/|intuit\.com|quickbooks|Attached from the email:|added by Contractor automation/i.test(cur)) continue;
         const desc = cwcEmailDetails_(rows[i]).description;
         if (!desc || desc === cur) continue;
-        cwcStrivenUpdateTask_(t, {description: desc}, ctx);
-        out.push('Task ' + id + ': description cleaned → ' + desc.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+        const r = cwcWriteDescription_(t, desc, ctx);
+        out.push('Task ' + id + ': ' + (r.ok ? 'description updated (' + r.variant + ', read back OK)' : 'description NOT stored by Striven — ' + r.note) +
+          '\n  Striven now has: ' + r.stored.slice(0, 400));
       } catch (e) { out.push('Task ' + id + ': ERROR ' + (e && e.message || e)); }
     }
     const text = out.length ? out.join('\n') : 'No contractor task descriptions needed cleaning.';
