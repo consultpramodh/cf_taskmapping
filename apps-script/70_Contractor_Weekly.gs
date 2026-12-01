@@ -1422,6 +1422,67 @@ function contractorShowMarkDoneFields(taskId) {
   return text;
 }
 
+/**
+ * Read-only probe (run from the editor): where does Striven keep "Installation Status"?
+ * GET mark-done fields come back null, yet mark-done answers "Installation Status is
+ * required". This reads the open task 20266, the Done reference tasks 19676/19677, their
+ * Sales Orders and a few likely definition endpoints (GET only, nothing is written), and
+ * logs every place a key or value mentions "installation" / "status" custom fields, with
+ * its path, plus HTTP codes. Send the execution log to Claude.
+ */
+function contractorProbeInstallationStatus() {
+  const ctx = {auth: {token: null}, search: Object.create(null), task: Object.create(null), v1: Object.create(null)};
+  const out = [], seenSo = {};
+  const hunt = (label, json) => {
+    const hits = [];
+    const walk = (o, path, depth) => {
+      if (depth > 8 || o === null || o === undefined) return;
+      if (Array.isArray(o)) { o.forEach((x, i) => walk(x, path + '[' + i + ']', depth + 1)); return; }
+      if (typeof o === 'object') {
+        const named = String(o.name || o.Name || o.label || o.Label || o.fieldName || o.FieldName || '');
+        if (/install|custom\s*field|status/i.test(named) && /install/i.test(named + JSON.stringify(o).slice(0, 300)))
+          hits.push(path + ' = ' + JSON.stringify(o).slice(0, 700));
+        Object.keys(o).forEach(k => {
+          if (/customfield|markdone|install/i.test(k) && o[k] !== null && !(Array.isArray(o[k]) && !o[k].length))
+            hits.push(path + '.' + k + ' = ' + JSON.stringify(o[k]).slice(0, 1500));
+          walk(o[k], path + '.' + k, depth + 1);
+        });
+      }
+    };
+    walk(json, '', 0);
+    out.push(label + (hits.length ? '\n  ' + cwcUnique_(hits).slice(0, 25).join('\n  ') : '  (no installation / custom-field data)'));
+  };
+  const get = path => { const r = cwcStriven_('get', path, null, ctx); return r; };
+  for (const id of ['20266', '19676', '19677']) {
+    for (const path of ['v2/tasks/' + id, 'v1/tasks/' + id]) {
+      const r = get(path);
+      if (r.code !== 200) { out.push('GET ' + path + ' → HTTP ' + r.code); continue; }
+      const t = r.json && (r.json.data || r.json.Data) || r.json;
+      out.push('GET ' + path + ' → 200; top-level keys: ' + Object.keys(t || {}).join(', '));
+      hunt('  search in ' + path + ':', t);
+      const soId = (t.salesOrder && (t.salesOrder.id || t.salesOrder.Id)) || t.orderId;
+      if (soId && !seenSo[soId]) {
+        seenSo[soId] = true;
+        for (const sp of ['v1/sales-orders/' + soId, 'v2/sales-orders/' + soId]) {
+          const so = get(sp);
+          out.push('GET ' + sp + ' → HTTP ' + so.code);
+          if (so.code === 200) hunt('  search in ' + sp + ':', so.json);
+        }
+      }
+    }
+  }
+  const typeId = ((cwcStrivenTask_('20266', ctx) || {}).type || {}).id || 115;
+  for (const path of ['v2/task-types/' + typeId, 'v1/task-types/' + typeId, 'v2/task-types', 'v1/task-types',
+                      'v2/tasks/20266/custom-fields', 'v2/tasks/20266/mark-done-custom-fields', 'v2/custom-fields', 'v1/custom-fields']) {
+    const r = get(path);
+    out.push('GET ' + path + ' → HTTP ' + r.code);
+    if (r.code === 200) hunt('  search in ' + path + ':', r.json);
+  }
+  const text = out.join('\n');
+  for (let i = 0; i < text.length; i += 7000) Logger.log(text.slice(i, i + 7000));
+  return text;
+}
+
 /** Shows a message box when run from the menu; does nothing when run from the editor or a trigger. */
 function cwcTryAlert_(text) {
   try { SpreadsheetApp.getUi().alert(String(text).slice(0, 1800)); } catch (e) { /* editor / trigger: log only */ }
