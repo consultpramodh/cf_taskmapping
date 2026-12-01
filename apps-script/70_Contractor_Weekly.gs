@@ -45,6 +45,8 @@ const CWC = Object.freeze({
     'invoice attached?': {when: 'pdf', value: 'True'},
     'photos attached?': {when: 'photo', value: 'True'}
   },
+  // QuickBooks "Product or service" names stripped from the front of invoice line notes.
+  invoiceProductNames: ['Construction Income'],
   markDoneValues: {
     'sales order': 'salesOrder',
     'installation status': /^(?!.*\b(not|in|un|partial|pending)\b)(?!.*incomplete).*\b(complete|completed|done|finished)\b/i
@@ -97,7 +99,8 @@ function cwcContractorMenu_(ui) {
     .addItem('Check Striven setup only (no changes)', 'contractorPreflightReport')
     .addItem('Show mark-done fields of unfinished tasks (no changes)', 'contractorShowMarkDoneFields')
     .addItem('Show email check window (no changes)', 'contractorShowLastChecked')
-    .addItem('Clean email clutter from task descriptions', 'contractorCleanTaskDescriptions')
+    .addItem('Show invoice notes read from PDFs (no changes)', 'contractorShowInvoiceNotes')
+    .addItem('Clean / refresh task descriptions (adds invoice notes)', 'contractorCleanTaskDescriptions')
     .addItem('Reset email check window to ' + CWC.lookbackDays + ' days', 'contractorResetLastChecked')
     .addItem('Jamie: analyse Wood Fireplace Installation tasks (no changes)', 'contractorJamieReport')
     .addItem('Jamie: fix Requested By and mark all existing tasks Done', 'contractorJamieCloseExisting')
@@ -1025,8 +1028,88 @@ function cwcEmailDetails_(r) {
   if (body.length > 3500) body = body.slice(0, 3500) + '…';
   const files = msg.getAttachments({includeInlineImages: true, includeAttachments: true})
     .filter(a => !(/^image\//i.test(a.getContentType()) && a.getSize() < 15000));
-  const points = cwcDescriptionPoints_(body, msg.getSubject() || '', files.map(f => f.getName()));
+  // Invoice PDFs (QuickBooks) carry the job notes in their line-item descriptions.
+  let invoiceLines = [];
+  if (/intuit\.com|powered by quickbooks|^\s*quickbooks\s*$/im.test(body) || /invoice/i.test(msg.getSubject() || '')) {
+    for (const f of files.filter(f => /\.pdf$/i.test(f.getName() || '') || f.getContentType() === 'application/pdf')) {
+      const text = cwcPdfText_(f, id + ':' + f.getName());
+      invoiceLines = invoiceLines.concat(cwcInvoiceLines_(text));
+    }
+  }
+  const points = cwcDescriptionPoints_(body, msg.getSubject() || '', files.map(f => f.getName()), invoiceLines);
   return {description: cwcDescriptionHtml_(points), files: files, text: points.join(' | ')};
+}
+
+/**
+ * Text of a PDF: uploads it to the script owner's Drive as a temporary Google Doc
+ * (Drive converts the PDF), exports plain text, then deletes the copy. Needs the
+ * https://www.googleapis.com/auth/drive.file scope (only files this script creates).
+ * Cached 6 h per email file. Returns '' (and logs why) on any failure, so a task is
+ * never blocked by an unreadable invoice.
+ */
+function cwcPdfText_(blob, cacheKey) {
+  const cache = CacheService.getScriptCache(), key = 'cwcPdf_' + Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, String(cacheKey))).slice(0, 22);
+  const hit = cache.get(key);
+  if (hit !== null) return hit;
+  let fileId = '';
+  try {
+    const token = ScriptApp.getOAuthToken(), boundary = 'cwc' + Date.now();
+    const meta = JSON.stringify({name: 'cwc-temp-' + (blob.getName() || 'invoice'), mimeType: 'application/vnd.google-apps.document'});
+    const payload = Utilities.newBlob('--' + boundary + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' + meta +
+      '\r\n--' + boundary + '\r\nContent-Type: application/pdf\r\n\r\n').getBytes()
+      .concat(blob.getBytes(), Utilities.newBlob('\r\n--' + boundary + '--').getBytes());
+    const up = UrlFetchApp.fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', {
+      method: 'post', contentType: 'multipart/related; boundary=' + boundary, payload: payload,
+      headers: {Authorization: 'Bearer ' + token}, muteHttpExceptions: true});
+    if (up.getResponseCode() !== 200) throw new Error('Drive upload HTTP ' + up.getResponseCode() + ' ' + up.getContentText().slice(0, 150));
+    fileId = JSON.parse(up.getContentText()).id;
+    const ex = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files/' + fileId + '/export?mimeType=text%2Fplain',
+      {headers: {Authorization: 'Bearer ' + token}, muteHttpExceptions: true});
+    if (ex.getResponseCode() !== 200) throw new Error('Drive export HTTP ' + ex.getResponseCode());
+    const text = ex.getContentText().replace(/^\uFEFF/, '');
+    cache.put(key, text.slice(0, 90000), 21600);
+    return text;
+  } catch (e) {
+    Logger.log('Invoice PDF "' + blob.getName() + '" not read: ' + (e && e.message || e) +
+      (/HTTP 403|insufficient|scope/i.test(String(e)) ? ' — add the drive.file scope to appsscript.json and re-authorize' : ''));
+    return '';
+  } finally {
+    if (fileId) try { UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files/' + fileId, {method: 'delete', headers: {Authorization: 'Bearer ' + ScriptApp.getOAuthToken()}, muteHttpExceptions: true}); } catch (e) {}
+  }
+}
+
+/**
+ * Line-item descriptions from QuickBooks invoice text (between the "Description" column
+ * header and "Subtotal"), without row numbers, dates, product name, qty, rate, amount
+ * and tax code. One string per line item.
+ */
+function cwcInvoiceLines_(text) {
+  const t = String(text || '').replace(/\r/g, '');
+  const startM = t.match(/Product or service[\s\S]*?\bTax\b[^\n]*\n/i) || t.match(/\bDescription\b[\s\S]*?\bAmount\b[^\n]*\n/i);
+  if (!startM) return [];
+  const from = startM.index + startM[0].length;
+  const endI = t.slice(from).search(/\n\s*(Subtotal|Total)\b/i);
+  const block = endI >= 0 ? t.slice(from, from + endI) : t.slice(from, from + 4000);
+  // Split into items at "1." / "2." row numbers (own line or line start).
+  const items = block.split(/\n\s*(?=\d{1,2}\.\s)|^\s*(?=\d{1,2}\.\s)/m).map(x => x.trim()).filter(Boolean);
+  const money = /^\$?-?[\d,]+\.\d{2}$/, date = /^\d{4}-\d{2}-\d{2}$/;
+  return items.map(item => {
+    let lines = item.split(/\n|\t/).map(x => x.trim()).filter(Boolean);
+    if (lines.length && /^\d{1,2}\.\s*/.test(lines[0])) lines[0] = lines[0].replace(/^\d{1,2}\.\s*/, '');
+    // Row number, date and product name may share the first line: "2026-11-30 Construction Income".
+    if (lines.length && date.test(lines[0].split(/\s+/)[0])) {
+      const rest = lines[0].split(/\s+/).slice(1).join(' ');
+      lines[0] = rest;
+    }
+    lines = lines.filter(x => x && !money.test(x) && !date.test(x) && !/^\d+(\.\d+)?$/.test(x) && !/^[A-Z]{1,3}$/.test(x));
+    // Trailing "1 $1,200.00 $1,200.00 H" on the last line.
+    if (lines.length) lines[lines.length - 1] = lines[lines.length - 1].replace(/\s+\d+(\.\d+)?\s+\$?[\d,]+\.\d{2}\s+\$?[\d,]+\.\d{2}(\s+[A-Z]{1,3})?\s*$/, '');
+    // Product name: a short first line with no digits (e.g. "Construction Income").
+    if (lines.length > 1 && lines[0].split(/\s+/).length <= 4 && !/\d/.test(lines[0])) lines.shift();
+    let out = lines.join(' ').replace(/\s{2,}/g, ' ').trim();
+    for (const name of CWC.invoiceProductNames || []) if (out.toLowerCase().indexOf(name.toLowerCase() + ' ') === 0) out = out.slice(name.length).trim();
+    return out;
+  }).filter(x => x.length > 3);
 }
 
 /** Same style as task 19671: the contractor's notes as an HTML bullet list. */
@@ -1041,7 +1124,7 @@ function cwcDescriptionHtml_(points) {
  * short summary: subject, invoice total, attached files. Other emails (Steve) keep their
  * text, minus links, image placeholders, sign-offs and email/legal footers.
  */
-function cwcDescriptionPoints_(body, subject, fileNames) {
+function cwcDescriptionPoints_(body, subject, fileNames, invoiceLines) {
   body = String(body || '');
   const names = fileNames || [];
   const pdfs = names.filter(n => /\.pdf$/i.test(n)).length, photos = names.length - pdfs;
@@ -1049,7 +1132,8 @@ function cwcDescriptionPoints_(body, subject, fileNames) {
   if (/intuit\.com|powered by quickbooks|^\s*quickbooks\s*$/im.test(body)) {
     const total = (body.match(/\btotal\s*:?\s*(\$\s?[\d,]+(?:\.\d{2})?)/i) || [])[1];
     const due = (body.match(/balance\s*due\s*:?\s*(\$\s?[\d,]+(?:\.\d{2})?)/i) || [])[1];
-    return [String(subject).trim(), total ? 'Invoice total: ' + total.replace(/\s/g, '') + (due && due !== total ? ', balance due ' + due.replace(/\s/g, '') : '') : '', attached].filter(Boolean);
+    return [String(subject).trim()].concat((invoiceLines || []).map(x => 'Invoice notes: ' + x),
+      [total ? 'Invoice total: ' + total.replace(/\s/g, '') + (due && due !== total ? ', balance due ' + due.replace(/\s/g, '') : '') : '', attached]).filter(Boolean);
   }
   const footer = /^(thanks|thank you|regards|best|cheers|sent from my|get outlook)|unsubscribe|privacy|terms of service|all rights reserved|©|copyright|if you receive an email that seems fraudulent|confidential/i;
   const points = body
@@ -1089,7 +1173,8 @@ function contractorCleanTaskDescriptions() {
       try {
         const t = cwcStrivenTask_(id, ctx);
         const cur = String((t && t.description) || '');
-        if (!/https?:\/\/|intuit\.com|quickbooks/i.test(cur)) continue;
+        // Email clutter, or this script's own earlier summary (refreshed to add invoice notes).
+        if (!/https?:\/\/|intuit\.com|quickbooks|Attached from the email:/i.test(cur)) continue;
         const desc = cwcEmailDetails_(rows[i]).description;
         if (!desc || desc === cur) continue;
         cwcStrivenUpdateTask_(t, {description: desc}, ctx);
@@ -1625,6 +1710,31 @@ function contractorProbeInstallationStatus() {
   const text = out.join('\n');
   for (let i = 0; i < text.length; i += 7000) Logger.log(text.slice(i, i + 7000));
   return text;
+}
+
+/**
+ * Read-only: for every tracker email with a PDF, shows the invoice notes read from it
+ * (and the start of the raw PDF text when no notes were found). Nothing is written to
+ * Striven. Run from the editor or the menu; output in the execution log.
+ */
+function contractorShowInvoiceNotes() {
+  const sh = cwcFindTracker_(SpreadsheetApp.getActiveSpreadsheet());
+  const n = sh.getLastRow() - 1;
+  const out = [];
+  if (n > 0) sh.getRange(2, 1, n, 15).getDisplayValues().forEach(r => {
+    if (!r[4] || !(Number(r[6]) > 0)) return;
+    try {
+      const msg = GmailApp.getMessageById(String(r[4]).split('/').pop());
+      msg.getAttachments().filter(f => /\.pdf$/i.test(f.getName() || '') || f.getContentType() === 'application/pdf').forEach(f => {
+        const text = cwcPdfText_(f, msg.getId() + ':' + f.getName()), lines = cwcInvoiceLines_(text);
+        out.push(r[0] + ' – ' + r[2] + ' – ' + f.getName() + ':\n  ' + (lines.length ? lines.map(x => 'Invoice notes: ' + x).join('\n  ')
+          : (text ? 'no line items found; PDF text starts: ' + text.slice(0, 1500).replace(/\n/g, ' ⏎ ') : 'PDF not readable (see log above)')));
+      });
+    } catch (e) { out.push(r[2] + ': ERROR ' + (e && e.message || e)); }
+  });
+  const text = out.length ? out.join('\n\n') : 'No tracker emails with PDFs.';
+  for (let i = 0; i < text.length; i += 7000) Logger.log(text.slice(i, i + 7000));
+  cwcTryAlert_(text);
 }
 
 /** Shows a message box when run from the menu; does nothing when run from the editor or a trigger. */
