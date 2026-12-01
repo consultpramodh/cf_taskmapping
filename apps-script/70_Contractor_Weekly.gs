@@ -106,7 +106,8 @@ function cwcContractorMenu_(ui) {
     .addItem('Reset email check window to ' + CWC.lookbackDays + ' days', 'contractorResetLastChecked')
     .addItem('Jamie: analyse Wood Fireplace Installation tasks (no changes)', 'contractorJamieReport')
     .addItem('Jamie: fix Requested By and mark all existing tasks Done', 'contractorJamieCloseExisting')
-    .addItem('Start schedule (Steve + Jamie)', 'contractorInstallSchedule')
+    .addItem('Start daily schedule (Steve + Jamie)', 'contractorInstallSchedule')
+    .addItem('Show schedule (no changes)', 'contractorShowSchedule')
     .addItem('Stop schedule', 'contractorRemoveSchedule');
 }
 function cwcAddContractorMenu_() { cwcContractorMenu_().addToUi(); }
@@ -1886,8 +1887,10 @@ function cwcListStrivenTaskEndpoints() {
 const CWC_SCHEDULE = Object.freeze({
   handler: 'contractorAutoRun',
   contractors: ['Steve Jensen', 'Kawartha / Jamie'],   // who the scheduled run handles
-  everyHours: 2,                   // how often it runs (1, 2, 4, 6, 8 or 12)
-  startHour: 7, endHour: 20,       // only between these hours, Toronto time
+  // Once a day. Apps Script starts a daily trigger at some minute within runHour (Toronto).
+  // Each run checks emails since the last completed check, so nothing between runs is missed.
+  runHour: 7,
+  startHour: 6, endHour: 22,       // safety guard: a scheduled run outside these hours does nothing
   notifyEveryRun: false            // false: email only when something changed or failed
 });
 
@@ -2023,9 +2026,25 @@ function cwcSendNotice_(subject, headline, attention, blocks) {
 /** Run once: installs the schedule (replaces any earlier copy of it). */
 function contractorInstallSchedule() {
   contractorRemoveSchedule();
-  ScriptApp.newTrigger(CWC_SCHEDULE.handler).timeBased().everyHours(CWC_SCHEDULE.everyHours).create();
-  Logger.log('Scheduled ' + CWC_SCHEDULE.handler + ' every ' + CWC_SCHEDULE.everyHours + ' h (' +
-    CWC_SCHEDULE.startHour + ':00–' + CWC_SCHEDULE.endHour + ':00 Toronto) for ' + CWC_SCHEDULE.contractors.join(', ') + '.');
+  ScriptApp.newTrigger(CWC_SCHEDULE.handler).timeBased().everyDays(1).atHour(CWC_SCHEDULE.runHour).inTimezone(CWC.timezone).create();
+  const text = 'Scheduled ' + CWC_SCHEDULE.handler + ' once a day between ' + CWC_SCHEDULE.runHour + ':00 and ' + (CWC_SCHEDULE.runHour + 1) +
+    ':00 Toronto for ' + CWC_SCHEDULE.contractors.join(', ') + '. Any older contractor schedule was removed.';
+  Logger.log(text);
+  cwcTryAlert_(text);
+}
+
+/** Read-only: lists this project's contractor triggers and the next email check window. */
+function contractorShowSchedule() {
+  const mine = ScriptApp.getProjectTriggers().filter(t => ['contractorAutoRun', 'contractorAutoRunSteve'].indexOf(t.getHandlerFunction()) >= 0);
+  const props = PropertiesService.getScriptProperties(), now = new Date();
+  const text = (mine.length ? mine.map(t => 'Trigger ' + t.getUniqueId() + ': ' + t.getHandlerFunction() + ' (' + t.getEventType() + ')').join('\n') +
+      '\nSet to: once a day, ' + CWC_SCHEDULE.runHour + ':00–' + (CWC_SCHEDULE.runHour + 1) + ':00 Toronto' +
+      (mine.length > 1 ? '\n⚠ More than one contractor trigger: run contractorInstallSchedule to keep only the daily one.' : '')
+    : 'No contractor schedule installed. Run contractorInstallSchedule (menu: Start schedule).') +
+    '\n' + CWC.contractors.map(c => c.name + ': next run checks emails from ' + cwcFormat_(cwcCheckFrom_(c, now, props))).join('\n') +
+    '\nNote: the schedule runs as the account that installed it; that account must have approved the Drive permission.';
+  Logger.log(text);
+  cwcTryAlert_(text);
 }
 /** Stops the schedule. */
 function contractorRemoveSchedule() {
