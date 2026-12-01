@@ -84,7 +84,9 @@ function cwcContractorMenu_(ui) {
     .addSeparator()
     .addItem('Run automation now (Steve + Jamie)', 'contractorAutoRun')
     .addItem('Check Striven setup only (no changes)', 'contractorPreflightReport')
-    .addItem('Show mark-done fields for a task (no changes)', 'contractorShowMarkDoneFields')
+    .addItem('Show mark-done fields of unfinished tasks (no changes)', 'contractorShowMarkDoneFields')
+    .addItem('Show email check window (no changes)', 'contractorShowLastChecked')
+    .addItem('Reset email check window to ' + CWC.lookbackDays + ' days', 'contractorResetLastChecked')
     .addItem('Jamie: analyse Wood Fireplace Installation tasks (no changes)', 'contractorJamieReport')
     .addItem('Jamie: fix Requested By and mark all existing tasks Done', 'contractorJamieCloseExisting')
     .addItem('Start schedule (Steve + Jamie)', 'contractorInstallSchedule')
@@ -205,17 +207,23 @@ function cwcCheckFrom_(contractor, now, props) {
 function cwcResetLastChecked() {
   const props = PropertiesService.getScriptProperties();
   CWC.contractors.forEach(c => props.deleteProperty(cwcLastCheckedKey_(c)));
-  Logger.log('Last-checked markers cleared; the next run checks the last ' + CWC.lookbackDays + ' days.');
+  const text = 'Last-checked markers cleared; the next run checks the last ' + CWC.lookbackDays + ' days.';
+  Logger.log(text);
+  cwcTryAlert_(text);
 }
+function contractorResetLastChecked() { cwcResetLastChecked(); }   // menu / editor name
 
 /** Run manually (read-only): shows each contractor's last completed check and the next window. */
 function cwcShowLastChecked() {
   const props = PropertiesService.getScriptProperties(), now = new Date();
-  Logger.log(CWC.contractors.map(c => {
+  const text = CWC.contractors.map(c => {
     const v = props.getProperty(cwcLastCheckedKey_(c)), from = cwcCheckFrom_(c, now, props);
     return c.name + ': last completed check ' + (v ? cwcFormat_(new Date(v)) : 'never') + '; next run checks emails from ' + cwcFormat_(from);
-  }).join('\n'));
+  }).join('\n');
+  Logger.log(text);
+  cwcTryAlert_(text);
 }
+function contractorShowLastChecked() { cwcShowLastChecked(); }   // menu / editor name
 
 function cwcCheckContractor_(contractor, from, to, deadline) {
   const rows = [];
@@ -1376,25 +1384,47 @@ function cwcFindSalesOrder_(number, customerId, ctx) {
   return (ctx.so[key] = hits[0].Id !== undefined ? hits[0].Id : hits[0].id);
 }
 
-/** Menu (read-only): shows a task's Sales Order and mark-done fields, and what Done would send. */
-function contractorShowMarkDoneFields() {
-  const ui = SpreadsheetApp.getUi();
-  const r = ui.prompt('Mark-done fields', 'Striven task number (e.g. 20266):', ui.ButtonSet.OK_CANCEL);
-  if (r.getSelectedButton() !== ui.Button.OK) return;
-  const id = String(r.getResponseText() || '').trim();
-  if (!/^\d+$/.test(id)) { ui.alert('Not a task number: ' + id); return; }
+/**
+ * Read-only: shows each task's Sales Order, its mark-done fields and what Done would send.
+ * Works from the Apps Script editor (Run) and from the menu. With no task number it checks
+ * every contractor task on the tracker that is not finished (verdict not OK/SKIPPED).
+ * From the editor, pass one task with contractorShowMarkDoneFields(20266) in a scratch
+ * function, or just run it as is. Output: View > Execution log.
+ */
+function contractorShowMarkDoneFields(taskId) {
+  const ids = [];
+  if (taskId && /^\d+$/.test(String(taskId))) ids.push(String(taskId));
+  else {
+    const sh = cwcFindTracker_(SpreadsheetApp.getActiveSpreadsheet());
+    const n = sh.getLastRow() - 1;
+    const head = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0];
+    const start = head.indexOf(CWC_AUDIT_HEADERS[0]) + 1;
+    if (n > 0 && start) sh.getRange(2, start, n, CWC_AUDIT_HEADERS.length).getDisplayValues().forEach(a => {
+      const id = String(a[0] || '').split('\n')[0].trim();
+      if (/^\d+$/.test(id) && !/^(OK|SKIPPED)/.test(String(a[CWC_VERDICT] || '')) && ids.indexOf(id) < 0) ids.push(id);
+    });
+  }
   const ctx = {auth: {token: null}, search: Object.create(null), task: Object.create(null), v1: Object.create(null)};
-  const t = cwcStrivenTask_(id, ctx);
-  if (!t) { ui.alert('Task ' + id + ' not readable'); return; }
-  const so = cwcSoOf_(t), md = cwcMarkDoneFields_(t);
-  const text = 'Task ' + id + ' "' + t.title + '" — ' + (t.type && t.type.name) + ', status ' + (t.status && t.status.name) +
-    '\nSales Order: ' + (so.id ? so.number + ' (#' + so.id + ')' : 'none' + (cwcOrders_(String(t.title || '')).length ? ' (title has SO ' + cwcOrders_(String(t.title || '')).join(', ') + ')' : '')) +
-    '\nMark-done fields: ' + cwcDescribeMarkDone_(t) +
-    '\nDone would send: ' + JSON.stringify(md.fields) +
-    (md.problems.length ? '\nWould stop: ' + md.problems.join('; ') : '') +
-    '\nRaw markDoneCustomFields: ' + JSON.stringify(t.markDoneCustomFields || t.MarkDoneCustomFields || null).slice(0, 1500);
+  const out = ids.map(id => {
+    const t = cwcStrivenTask_(id, ctx);
+    if (!t) return 'Task ' + id + ': not readable';
+    const so = cwcSoOf_(t), md = cwcMarkDoneFields_(t), titleSo = cwcOrders_(String(t.title || ''));
+    return 'Task ' + id + ' "' + t.title + '" — ' + (t.type && t.type.name) + ', status ' + (t.status && t.status.name) +
+      '\n  Sales Order: ' + (so.id ? so.number + ' (#' + so.id + ')' : 'none' + (titleSo.length ? ' (title has SO ' + titleSo.join(', ') + '; Done will link it)' : '')) +
+      '\n  Mark-done fields: ' + cwcDescribeMarkDone_(t) +
+      '\n  Done would send: ' + JSON.stringify(md.fields) +
+      (md.problems.length ? '\n  Would stop: ' + md.problems.join('; ') : '') +
+      '\n  Raw markDoneCustomFields: ' + JSON.stringify(t.markDoneCustomFields || t.MarkDoneCustomFields || null).slice(0, 1500);
+  });
+  const text = out.length ? out.join('\n\n') : 'No unfinished contractor tasks on the tracker.';
   Logger.log(text);
-  ui.alert(text.slice(0, 1800));
+  cwcTryAlert_(text);
+  return text;
+}
+
+/** Shows a message box when run from the menu; does nothing when run from the editor or a trigger. */
+function cwcTryAlert_(text) {
+  try { SpreadsheetApp.getUi().alert(String(text).slice(0, 1800)); } catch (e) { /* editor / trigger: log only */ }
 }
 
 /**
