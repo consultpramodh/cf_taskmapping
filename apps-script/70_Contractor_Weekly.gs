@@ -47,6 +47,8 @@ const CWC = Object.freeze({
   },
   // QuickBooks "Product or service" names stripped from the front of invoice line notes.
   invoiceProductNames: ['Construction Income'],
+  // Standard terms printed on every Kawartha invoice line: the note is cut where they start.
+  invoiceNoteStops: [/\bnote to customer\b/i, /\ba 50% deposit\b/i, /\bdeposit payments acknowledge\b/i, /\bwett inspections must be paid\b/i],
   markDoneValues: {
     'sales order': 'salesOrder',
     'installation status': /^(?!.*\b(not|in|un|partial|pending)\b)(?!.*incomplete).*\b(complete|completed|done|finished)\b/i
@@ -1088,14 +1090,29 @@ function cwcPdfText_(blob, cacheKey) {
 }
 
 /**
+ * Invoices without a QuickBooks table (Steve's SJ Finishing invoice): the "- item" lines
+ * under "Description", up to the cost / tax / total lines, as one note. Lines naming the
+ * customer or holding a phone number are left out.
+ */
+function cwcInvoiceWorkList_(t) {
+  const m = t.match(/^\s*Description\b[^\n]*\n([\s\S]*?)(?=^\s*(?:Material|Labour|HST|GST|TOTAL|Subtotal|Payments?)\b)/im);
+  if (!m) return [];
+  const items = m[1].split('\n').map(x => x.replace(/\t/g, ' ').trim())
+    .filter(x => /^[-•*]\s*\S/.test(x)).map(x => x.replace(/^[-•*]\s*/, '').replace(/[,;]\s*$/, '').replace(/\s{2,}/g, ' ').trim())
+    .filter(x => x && !/^customer\b/i.test(x) && !/\+?\d[\d\s().-]{8,}\d/.test(x));
+  const date = (t.match(/Service Date:\s*([^\n]+)/i) || [])[1];
+  return items.length ? [(date ? date.trim().replace(/\s{2,}/g, ' ') + ': ' : '') + items.join('; ')] : [];
+}
+
+/**
  * Line-item descriptions from QuickBooks invoice text (between the "Description" column
  * header and "Subtotal"), without row numbers, dates, product name, qty, rate, amount
  * and tax code. One string per line item.
  */
 function cwcInvoiceLines_(text) {
   const t = String(text || '').replace(/\r/g, '');
-  const startM = t.match(/Product or service[\s\S]*?\bTax\b[^\n]*\n/i) || t.match(/\bDescription\b[\s\S]*?\bAmount\b[^\n]*\n/i);
-  if (!startM) return [];
+  const startM = t.match(/Product or service[\s\S]*?\bTax\b[^\n]*\n/i) || t.match(/\bDescription\b[^\n]*\n[\s\S]{0,40}?\bAmount\b[^\n]*\n/i);
+  if (!startM) return cwcInvoiceWorkList_(t);
   const from = startM.index + startM[0].length;
   const endI = t.slice(from).search(/\n\s*(Subtotal|Total)\b/i);
   const block = endI >= 0 ? t.slice(from, from + endI) : t.slice(from, from + 4000);
@@ -1117,6 +1134,9 @@ function cwcInvoiceLines_(text) {
     if (lines.length > 1 && lines[0].split(/\s+/).length <= 4 && !/\d/.test(lines[0])) lines.shift();
     let out = lines.join(' ').replace(/\s{2,}/g, ' ').trim();
     for (const name of CWC.invoiceProductNames || []) if (out.toLowerCase().indexOf(name.toLowerCase() + ' ') === 0) out = out.slice(name.length).trim();
+    // Cut the standard terms, then any qty / rate / amount / tax left at the end.
+    for (const re of CWC.invoiceNoteStops || []) { const m = out.search(re); if (m > 0) out = out.slice(0, m).trim(); }
+    out = out.replace(/(\s+\d+(\.\d+)?)?(\s+\$\s?[\d,]+\.\d{2}){1,2}(\s+[A-Z]{1,3})?\s*$/, '').trim();
     return out;
   }).filter(x => x.length > 3);
 }
@@ -1153,7 +1173,7 @@ function cwcDescriptionPoints_(body, subject, fileNames, invoiceLines) {
     .split(/\n\s*\n|\n(?=\s*[-•*]\s)/)
     .map(x => x.replace(/^\s*[-•*]\s*/, '').replace(/\s*\n\s*/g, ' ').replace(/\s{2,}/g, ' ').replace(/\s+([.,;:])/g, '$1').trim())
     .filter(x => x && x.length > 1 && !footer.test(x) && !/^steve\s*(jensen)?$/i.test(x) && /[a-z]{2}/i.test(x));
-  return points.concat(attached && !points.length ? [attached] : []);
+  return points.concat((invoiceLines || []).map(x => 'Invoice notes: ' + x), attached && !points.length ? [attached] : []);
 }
 
 /**

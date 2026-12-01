@@ -48,4 +48,16 @@ assert.deepStrictEqual(Array.from(ctx.cwcInvoiceLines_(c)), [want.replace('Const
 const pts = ctx.cwcDescriptionPoints_(qb, 'Invoice 14201MarshHill from Kawartha Home and Hearth Ltd.', files, ctx.cwcInvoiceLines_(a));
 assert.strictEqual(pts[1], 'Invoice notes: ' + want);
 assert.strictEqual(ctx.cwcInvoiceLines_('no table here').length, 0);
+// Real Drive output (2026-12-01): standard terms and qty/rate/amount run on after the note.
+const terms = " Note to customer A 50% deposit via e-transfer to khhltd@gmail.com is required before ordering materials or starting work (excluding chimney sweeps). WETT inspections must be paid in full before the scheduled date. Deposit Payments acknowledge the following: All framing ... expense. 1 $1,200.00 $1,200.00 H";
+const qv = head + "1. 2026-11-16 Construction Income 14 Queen Victoria St Install PE Neo 1.6 LE serial# 4140002015 wood stove on main floor of home with 5' of flue pipe and 20' of chimney. NOTE: Wall radiation shield was siliconed in by Classic Fp and is now non-compliant ** It is recommended that all non compliant issues be fixed before using the appliance **" + terms + "\nSubtotal $1,200.00\n";
+assert.deepStrictEqual(Array.from(ctx.cwcInvoiceLines_(qv)), ["14 Queen Victoria St Install PE Neo 1.6 LE serial# 4140002015 wood stove on main floor of home with 5' of flue pipe and 20' of chimney. NOTE: Wall radiation shield was siliconed in by Classic Fp and is now non-compliant ** It is recommended that all non compliant issues be fixed before using the appliance **"]);
+const mh = head + '1.\n2026-11-30\nConstruction Income\n' + desc.join('\n') + terms + '\n\nSubtotal\n$1,200.00\n';
+assert.deepStrictEqual(Array.from(ctx.cwcInvoiceLines_(mh)), [want]);
+// Steve's SJ Finishing invoice: work list, without the customer name / phone line.
+const sj = "INVOICE #21 - 2026 \nSJ FINISHING - NOV. 16, 2026 \n289-404-5214\nsteve.jensen@me.com\nCustomer: Classic Fireplace\nService Date: Completed Nov. 16/26 @ 14 Warwick Ave., Ajax\nDescription\n\tCost\n\t- Customer - Brian & Ruth \n- +1 (416) 460-7619 \n- Frame & Board \n- Stone Work, \n- Custom Mantle \n- Custom Built-In and lighting in  partnership with Beetham Electric\n\tMaterial & Labour - $11,000 \nHST - $1430\n\tTOTAL: \n\t$12, 430\n";
+assert.deepStrictEqual(Array.from(ctx.cwcInvoiceLines_(sj)), ['Completed Nov. 16/26 @ 14 Warwick Ave., Ajax: Frame & Board; Stone Work; Custom Mantle; Custom Built-In and lighting in partnership with Beetham Electric']);
+// Kawartha receipt: nothing.
+const rc = "Kawartha Home and Hearth Ltd.\nReceipt\nBILL TO\nClassic Fireplace\nInvoice Number Invoice Date Payment\n1 11092026 11/09/2026 1356.00\nMemo: BALANCE DUE $0.00\n";
+assert.strictEqual(ctx.cwcInvoiceLines_(rc).length, 0);
 console.log('contractor_description: all passed');
