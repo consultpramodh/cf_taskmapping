@@ -57,4 +57,20 @@ const base = () => ({id: 20266, title: 'SO#585219 - Laurence Horne - 14201 Marsh
   ctx.cwcStrivenUpdateTask_(task, {status: {id: 9}}, c);
   assert.strictEqual(task.infoCustomFields.filter(f => f.id === 861)[0].value, '448');
 }
+// 4. As seen live on 2026-12-01: PATCH InfoCustomFields answers 204 but stores nothing;
+//    mark-done takes the fields in its body instead.
+{
+  const task = base(), {ctx, calls, c} = run(task, ['inv.pdf', 'p.jpeg']);
+  const inner = ctx.cwcStriven_;
+  ctx.cwcStriven_ = (m, p, b, x) => {
+    if (m === 'patch' && b && b.InfoCustomFields) { calls.push([m, p, b]); return {code: 204}; }
+    if (/mark-done$/.test(p)) (b || []).forEach(f => { const g = task.infoCustomFields.filter(y => y.id === f.Id)[0]; if (g) { g.value = f.Value; g.valueText = f.ValueText; } });
+    return inner(m, p, b, x);
+  };
+  ctx.cwcStrivenUpdateTask_(task, {status: {id: 9}}, c);
+  assert.strictEqual(task.status.name, 'Done');
+  const md = calls.filter(x => /mark-done$/.test(x[1])).pop()[2];
+  assert.deepStrictEqual(md.map(f => f.Id).sort(), [861, 865, 866]);
+  assert.strictEqual(md.filter(f => f.Id === 861)[0].Value, '447');
+}
 console.log('contractor_info_fields: all passed');
