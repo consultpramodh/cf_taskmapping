@@ -11,8 +11,12 @@ function run(task, files) {
     if (method === 'get' && path === 'v2/tasks/20266/attachments') return {code: 200, json: {data: files.map(n => ({originalFileName: n, fileName: n}))}};
     if (method === 'patch' && path === 'v2/tasks/20266') {
       if (body.SalesOrder) task.salesOrder = {id: body.SalesOrder.Id, number: '585219'};
-      if (body.InfoCustomFields) task.infoCustomFields = body.InfoCustomFields.map(f => ({id: f.Id, name: f.Name, value: f.Value, valueText: f.ValueText}));
-      return {code: 204};
+      // Like live Striven: TaskPatch has no custom-field property, so it is ignored.
+      return {code: 200, json: ''};
+    }
+    if (method === 'post' && path === 'v2/tasks/20266/custom-fields') {
+      body.forEach(f => { const g = task.infoCustomFields.filter(y => y.id === f.Id)[0]; if (g) { g.value = f.Value; g.valueText = f.ValueText; } });
+      return {code: 200};
     }
     if (path === 'v1/sales-orders/search') return {code: 200, json: {totalCount: 1, data: [{Id: 27500, Number: '585219', Customer: {Id: 7}}]}};
     if (path === 'v2/tasks/20266/mark-done') {
@@ -57,20 +61,20 @@ const base = () => ({id: 20266, title: 'SO#585219 - Laurence Horne - 14201 Marsh
   ctx.cwcStrivenUpdateTask_(task, {status: {id: 9}}, c);
   assert.strictEqual(task.infoCustomFields.filter(f => f.id === 861)[0].value, '448');
 }
-// 4. As seen live on 2026-12-01: PATCH InfoCustomFields answers 204 but stores nothing;
-//    mark-done takes the fields in its body instead.
+// 4. Custom-fields call fails: Done is not attempted, task stays Open.
+{
+  const task = base(), {ctx, calls, c} = run(task, ['inv.pdf']);
+  const inner = ctx.cwcStriven_;
+  ctx.cwcStriven_ = (m, p, b, x) => /custom-fields$/.test(p) ? (calls.push([m, p, b]), {code: 400, json: {message: 'bad'}}) : inner(m, p, b, x);
+  assert.throws(() => ctx.cwcStrivenUpdateTask_(task, {status: {id: 9}}, c), /custom-fields HTTP 400/);
+  assert.strictEqual(task.status.name, 'Open');
+  assert.ok(!calls.some(x => /mark-done$/.test(x[1])));
+}
+// 5. Custom-fields body is the whole list as [{Id, Value, ValueText}].
 {
   const task = base(), {ctx, calls, c} = run(task, ['inv.pdf', 'p.jpeg']);
-  const inner = ctx.cwcStriven_;
-  ctx.cwcStriven_ = (m, p, b, x) => {
-    if (m === 'patch' && b && b.InfoCustomFields) { calls.push([m, p, b]); return {code: 204}; }
-    if (/mark-done$/.test(p)) (b || []).forEach(f => { const g = task.infoCustomFields.filter(y => y.id === f.Id)[0]; if (g) { g.value = f.Value; g.valueText = f.ValueText; } });
-    return inner(m, p, b, x);
-  };
   ctx.cwcStrivenUpdateTask_(task, {status: {id: 9}}, c);
-  assert.strictEqual(task.status.name, 'Done');
-  const md = calls.filter(x => /mark-done$/.test(x[1])).pop()[2];
-  assert.deepStrictEqual(md.map(f => f.Id).sort(), [861, 865, 866]);
-  assert.strictEqual(md.filter(f => f.Id === 861)[0].Value, '447');
+  const cf = calls.filter(x => /custom-fields$/.test(x[1]))[0][2];
+  assert.strictEqual(JSON.stringify(cf), JSON.stringify([{Id: 865, Value: 'True', ValueText: null}, {Id: 866, Value: 'True', ValueText: null}, {Id: 861, Value: '447', ValueText: 'Completely Done'}]));
 }
 console.log('contractor_info_fields: all passed');

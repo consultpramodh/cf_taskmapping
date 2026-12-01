@@ -34,7 +34,7 @@ const CWC = Object.freeze({
   //   a RegExp     = the one list option it matches (several or none matching stops the task).
   // A required field with no rule here is never guessed: the task stays open and the run
   // reports the field so it can be added.
-  // Task info custom fields filled before Done (PATCH v2/tasks/{id} InfoCustomFields),
+  // Task info custom fields filled before Done (POST v2/tasks/{id}/custom-fields),
   // only when the task has the field and it is still empty ("0" = no list item picked).
   // Wood Fireplace Installation (from tasks 19676/19677, probe 2026-12-01):
   //   #861 Installation Status, custom list 88: 447 "Completely Done", 448 "Partially Completed/BackOrder"
@@ -1241,7 +1241,7 @@ function cwcStrivenUpdateTask_(t, changes, ctx) {
   const body = {};
   const map = {title: 'Title', startDateTime: 'StartDateTime', dueDateTime: 'DueDateTime', description: 'Description',
     priority: 'Priority', customer: 'Customer', location: 'Location', salesOrder: 'SalesOrder', useSubContractor: 'UseSubContractor',
-    infoCustomFields: 'InfoCustomFields'};
+  };
   Object.keys(changes).forEach(k => {
     if (k === 'status') return;
     if (k === 'requestedBy') body.RequestedBy = {Id: changes.requestedBy.id, Type: changes.requestedBy.type || 'employee'};
@@ -1275,32 +1275,21 @@ function cwcStrivenUpdateTask_(t, changes, ctx) {
 function cwcMarkDone_(t, ctx) {
   const su = CWC.strivenStatusUpdate, id = String(t.id);
   let soLinked = '';
-  const info = cwcFillInfoFields_(t, ctx);   // Installation Status etc.; what PATCH did not store goes in the mark-done body
-  const infoBody = info.pending.map(c => ({Id: c.id, Value: c.value, ValueText: c.valueText}));
-  const infoSet = info.set.map(c => c.name + ' = ' + (c.valueText || c.value)).join(', ');
+  const infoSet = cwcFillInfoFields_(t, ctx);   // Installation Status etc.; throws (task untouched) if not stored
   for (let attempt = 0; attempt < 2; attempt++) {
     delete ctx.task[id];
     const now = cwcStrivenTask_(id, ctx) || t;
     const md = cwcMarkDoneFields_(now);
     if (md.needsSalesOrder && !soLinked) { soLinked = cwcLinkSalesOrder_(now, ctx); continue; }
     if (md.problems.length) throw new Error('not marked Done: ' + md.problems.join('; ') + soNote());
-    const ids = md.fields.map(f => String(f.Id));
-    const body = md.fields.concat(infoBody.filter(f => ids.indexOf(String(f.Id)) < 0));
-    const res = cwcStriven_(su.method, su.path.replace('{id}', id), body.length ? body : su.body, ctx);
-    if (res.code === 200 || res.code === 204) {
-      if (info.pending.length) {
-        delete ctx.task[id];
-        const left = cwcInfoFieldChanges_(cwcStrivenTask_(id, ctx) || {}, ctx);
-        if (left.length) Logger.log('Task ' + id + ' is Done but still empty: ' + left.map(c => c.name).join(', ') + ' (' + info.reply + ')');
-      }
-      return;
-    }
+    const body = md.fields.length ? md.fields : su.body;
+    const res = cwcStriven_(su.method, su.path.replace('{id}', id), body, ctx);
+    if (res.code === 200 || res.code === 204) return;
     const text = JSON.stringify(res.json || '');
     // Striven says it needs a Sales Order the task does not have: link it from the title, retry once.
     if (res.code === 400 && /sales\s*order is required/i.test(text) && !cwcSoOf_(now).id && !soLinked) { soLinked = cwcLinkSalesOrder_(now, ctx); continue; }
     throw new Error(su.method.toUpperCase() + ' ' + su.path + ' HTTP ' + res.code + ' ' + text.slice(0, 200) +
-      '; sent ' + JSON.stringify(body).slice(0, 300) + '; mark-done fields on the task: ' + cwcDescribeMarkDone_(now) +
-      (info.pending.length ? '; ' + info.reply + ' but ' + info.pending.map(c => c.name).join(', ') + ' did not read back' : '') + soNote());
+      '; sent ' + JSON.stringify(body).slice(0, 300) + '; mark-done fields on the task: ' + cwcDescribeMarkDone_(now) + soNote());
   }
   throw new Error('not marked Done after linking the Sales Order' + soNote());
   function soNote() { return (soLinked ? ' (Sales Order ' + soLinked + ' was linked to the task)' : '') + (infoSet ? ' (set: ' + infoSet + ')' : ''); }
@@ -1334,29 +1323,33 @@ function cwcInfoFieldChanges_(t, ctx) {
 }
 
 /**
- * Fills the task's empty info custom fields from CWC.infoFieldsOnDone. First tries one
- * PATCH v2/tasks/{id} InfoCustomFields (whole list, unchanged fields as they are) and
- * reads the task back. Striven answered 2xx on 2026-12-01 but stored nothing, so any
- * field that did not stick is returned in `pending` and sent in the mark-done body
- * [{Id, Value, ValueText}] instead. Returns {set, pending, reply}.
+ * Fills the task's empty info custom fields from CWC.infoFieldsOnDone with
+ * POST v2/tasks/{id}/custom-fields, body [{Id, Value, ValueText}] (Striven OpenAPI,
+ * api.striven.com/swagger/v1/swagger.json). PATCH v2/tasks/{id} has no custom-field
+ * property (it answered 200 and stored nothing, 2026-12-01) and the mark-done body only
+ * takes the type's mark-done fields. The task's whole info-field list is sent, unchanged
+ * fields as they are, then read back. Returns a note of what was set; throws, before
+ * anything is marked Done, if a value does not read back.
  */
 function cwcFillInfoFields_(t, ctx) {
   const id = String(t.id);
   delete ctx.task[id];
   const now = cwcStrivenTask_(id, ctx) || t;
   const changes = cwcInfoFieldChanges_(now, ctx);
-  if (!changes.length) return {set: [], pending: [], reply: ''};
+  if (!changes.length) return '';
   const byId = {};
   changes.forEach(c => byId[c.id] = c);
   const list = cwcInfoFields_(now).map(f => byId[f.id]
     ? {Id: f.id, Value: byId[f.id].value, ValueText: byId[f.id].valueText}
     : {Id: f.id, Value: f.value, ValueText: f.valueText});
-  const res = cwcStriven_('patch', 'v2/tasks/' + id, {InfoCustomFields: list}, ctx);
-  const reply = 'PATCH InfoCustomFields HTTP ' + res.code + ' ' + JSON.stringify(res.json || '').slice(0, 200);
+  const res = cwcStriven_('post', 'v2/tasks/' + id + '/custom-fields', list, ctx);
+  const reply = 'POST v2/tasks/' + id + '/custom-fields HTTP ' + res.code + ' ' + JSON.stringify(res.json || '').slice(0, 200);
+  if (res.code !== 200 && res.code !== 204) throw new Error('not marked Done: ' + reply);
   delete ctx.task[id];
   const back = cwcInfoFields_(cwcStrivenTask_(id, ctx) || {});
-  const stuck = c => { const f = back.filter(x => x.id === c.id)[0]; return !!f && String(f.value) === String(c.value); };
-  return {set: changes.filter(stuck), pending: changes.filter(c => !stuck(c)), reply: reply};
+  const bad = changes.filter(c => { const f = back.filter(x => x.id === c.id)[0]; return !f || String(f.value) !== String(c.value); });
+  if (bad.length) throw new Error('not marked Done: ' + bad.map(c => '"' + c.name + '"').join(', ') + ' did not read back (' + reply + ')');
+  return changes.map(c => c.name + ' = ' + (c.valueText || c.value)).join(', ');
 }
 
 /** The task's Sales Order as {id, number} (empty when none). */
