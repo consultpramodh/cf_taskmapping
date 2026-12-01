@@ -1039,7 +1039,8 @@ function cwcEmailDetails_(r) {
     }
   }
   const points = cwcDescriptionPoints_(body, msg.getSubject() || '', files.map(f => f.getName()), invoiceLines);
-  return {description: cwcDescriptionHtml_(points), files: files, text: points.join(' | ')};
+  const meta = {contractor: r[0], date: r[1], subject: msg.getSubject() || ''};
+  return {description: cwcDescriptionHtml_(points, meta), files: files, text: points.join(' | ')};
 }
 
 /**
@@ -1141,10 +1142,50 @@ function cwcInvoiceLines_(text) {
   }).filter(x => x.length > 3);
 }
 
-/** Same style as task 19671: the contractor's notes as an HTML bullet list. */
-function cwcDescriptionHtml_(points) {
+/**
+ * Task description as simple HTML Striven displays (p, b, ul, li, br only):
+ *   heading (email subject) / Work completed / Notes & warnings / Contractor's message /
+ *   Invoice & files / source line.
+ * points come from cwcDescriptionPoints_: 'Invoice notes: …', 'Invoice total: …',
+ * 'Attached from the email: …', the subject (QuickBooks emails) and the contractor's text.
+ */
+function cwcDescriptionHtml_(points, meta) {
+  meta = meta || {};
   const esc = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  return points.length ? '<ul>\n' + points.map(x => '<li>' + esc(x) + '</li>').join('\n') + '</ul>' : '';
+  const subject = String(meta.subject || '').trim();
+  const work = [], notes = [], warnings = [], message = [], details = [];
+  for (const raw of points || []) {
+    const pt = String(raw).trim();
+    if (!pt || pt === subject) continue;
+    let m;
+    if ((m = pt.match(/^Invoice notes:\s*([\s\S]+)$/))) {
+      let text = m[1];
+      // "** … **" = the contractor's compliance warning.
+      text = text.replace(/\*\*\s*([^*]+?)\s*\*\*/g, (x, w) => { warnings.push(w.trim()); return ' '; });
+      // "NOTE: …" parts are job notes; the text before the first one is the work done.
+      const parts = text.split(/\bNOTE:\s*/i).map(x => x.replace(/\s{2,}/g, ' ').trim());
+      if (parts[0]) work.push(parts[0]);
+      parts.slice(1).filter(Boolean).forEach(x => notes.push(x));
+    } else if ((m = pt.match(/^Invoice total:\s*(.+)$/))) details.push(['Invoice total', m[1]]);
+    else if ((m = pt.match(/^Attached from the email:\s*(.+)$/))) details.push(['Attached', m[1]]);
+    else message.push(pt);
+  }
+  // A work list "a; b; c" (Steve's invoice) becomes one bullet per item; "Service date: list" puts the date first.
+  const bullets = t => {
+    const m = t.match(/^([^:;]{4,80}):\s+(.+;.+)$/);
+    const items = (m ? m[2] : t).split(/\s*;\s*/).map(x => x.trim()).filter(Boolean);
+    return (m ? [m[1].trim()] : []).concat(items.length > 1 ? items : [m ? m[2] : t]);
+  };
+  const list = items => '<ul>' + items.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul>';
+  const html = [];
+  if (subject) html.push('<p><b>' + esc(subject) + '</b></p>');
+  if (work.length) html.push('<p><b>Work completed</b></p>' + list([].concat.apply([], work.map(bullets))));
+  if (warnings.length) html.push('<p><b>⚠ Warning from contractor</b></p>' + list(warnings));
+  if (notes.length) html.push('<p><b>Notes</b></p>' + list(notes));
+  if (message.length) html.push('<p><b>' + (work.length ? 'Email message' : 'Contractor\'s notes') + '</b></p>' + list(message));
+  if (details.length) html.push('<p>' + details.map(d => '<b>' + esc(d[0]) + ':</b> ' + esc(d[1])).join('<br>') + '</p>');
+  if (meta.contractor || meta.date) html.push('<p><i>From ' + esc(meta.contractor || 'contractor') + '\'s email' + (meta.date ? ' of ' + esc(meta.date) : '') + ' (added by Contractor automation)</i></p>');
+  return (work.length || notes.length || message.length || warnings.length) ? html.join('\n') : (html.length > 1 ? html.join('\n') : '');
 }
 
 /**
@@ -1203,7 +1244,7 @@ function contractorCleanTaskDescriptions() {
         const t = cwcStrivenTask_(id, ctx);
         const cur = String((t && t.description) || '');
         // Email clutter, or this script's own earlier summary (refreshed to add invoice notes).
-        if (!/https?:\/\/|intuit\.com|quickbooks|Attached from the email:/i.test(cur)) continue;
+        if (!/https?:\/\/|intuit\.com|quickbooks|Attached from the email:|added by Contractor automation/i.test(cur)) continue;
         const desc = cwcEmailDetails_(rows[i]).description;
         if (!desc || desc === cur) continue;
         cwcStrivenUpdateTask_(t, {description: desc}, ctx);

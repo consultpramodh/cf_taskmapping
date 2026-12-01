@@ -60,4 +60,14 @@ assert.deepStrictEqual(Array.from(ctx.cwcInvoiceLines_(sj)), ['Completed Nov. 16
 // Kawartha receipt: nothing.
 const rc = "Kawartha Home and Hearth Ltd.\nReceipt\nBILL TO\nClassic Fireplace\nInvoice Number Invoice Date Payment\n1 11092026 11/09/2026 1356.00\nMemo: BALANCE DUE $0.00\n";
 assert.strictEqual(ctx.cwcInvoiceLines_(rc).length, 0);
+// HTML layout
+const html = ctx.cwcDescriptionHtml_(['Invoice 14201MarshHill from Kawartha Home and Hearth Ltd.', 'Invoice notes: ' + want, 'Invoice total: $1,356.00', 'Attached from the email: 1 PDF, 9 photos'],
+  {contractor: 'Kawartha / Jamie', date: '2026-11-30 4:12 PM', subject: 'Invoice 14201MarshHill from Kawartha Home and Hearth Ltd.'});
+assert.ok(/^<p><b>Invoice 14201MarshHill/.test(html));
+assert.ok(/<b>Work completed<\/b><\/p><ul><li>14201 Marsh Hill Rd Toronto Install Hearthstone GM40[^<]*flue pipe\.<\/li><\/ul>/.test(html));
+assert.ok(/<b>Notes<\/b><\/p><ul><li>The home owner gave approval/.test(html));
+assert.ok(/<b>Invoice total:<\/b> \$1,356\.00<br><b>Attached:<\/b> 1 PDF, 9 photos/.test(html));
+assert.ok(!/<(?!\/?(p|b|i|ul|li|br)>)/.test(html), 'only simple tags');
+const sjHtml = ctx.cwcDescriptionHtml_(['Invoice notes: ' + ctx.cwcInvoiceLines_(sj)[0]], {subject: 'Completed: 14 Warwick'});
+assert.ok(/<li>Completed Nov\. 16\/26 @ 14 Warwick Ave\., Ajax<\/li><li>Frame &amp; Board<\/li><li>Stone Work<\/li>/.test(sjHtml));
 console.log('contractor_description: all passed');
