@@ -38,7 +38,14 @@ const CWC = Object.freeze({
     'sales order': 'salesOrder',
     'installation status': /^(?!.*\b(not|in|un|partial|pending)\b)(?!.*incomplete).*\b(complete|completed|done|finished)\b/i
   },
-  lookbackDays: 7,            // rolling period ending at execution time
+  // Emails are checked from the end of the last COMPLETED check for that contractor up to
+  // now (stored in Script Properties as cwcLastChecked:<contractor>). The first run, or a
+  // run after cwcResetLastChecked, looks back lookbackDays instead. A search that stops
+  // early (error, runtime or thread limit) does not move the marker, so the next run
+  // re-checks the same period. overlapMinutes re-reads a little before the marker so a
+  // late-arriving email is not missed; emails already on the tracker are never added twice.
+  lookbackDays: 7,
+  overlapMinutes: 60,
   calendarWindowDays: 30,
   pageSize: 100,
   maxThreadsPerContractor: 1000,
@@ -119,7 +126,8 @@ function contractorWeeklyCheck() {
   cwcAcquire_();
   try {
     const started = new Date();
-    const from = new Date(started.getTime() - CWC.lookbackDays * 86400000);
+    const props = PropertiesService.getScriptProperties();
+    const windows = [];
     const book = SpreadsheetApp.getActiveSpreadsheet();
     if (!book) throw new Error('Run from a spreadsheet-bound Apps Script project.');
     // One permanent tracker tab. New emails are appended; emails already on the
@@ -150,30 +158,63 @@ function contractorWeeklyCheck() {
       const remaining = CWC.maxRuntimeMs - (Date.now() - started.getTime());
       const deadline = Date.now() + Math.max(0, remaining / (list.length - i));
       let rows;
+      const from = cwcCheckFrom_(contractor, started, props);
+      windows.push(contractor.name + ' ' + cwcFormat_(from) + (from.sinceLast ? ' (since last check)' : ' (first check: ' + CWC.lookbackDays + ' days)'));
+      let complete = false;
       try {
         const result = cwcCheckContractor_(contractor, from, started, deadline);
+        complete = result.status === 'SEARCH COMPLETE';
         rows = result.rows;
         // Summary rows (no matches / incomplete) go to the log and the header note,
         // not into the tracker, so the tab only ever holds real emails.
         const fresh = rows.filter(r => r[4] && !known.has(String(r[4]).split('/').pop()));
         const notes = rows.filter(r => !r[4]).map(r => r[13] + ': ' + r[14]);
-        totals.push({contractor: contractor.name, emailsFound: result.count, newRows: fresh.length, status: result.status, notes: notes});
+        totals.push({contractor: contractor.name, from: from.toISOString(), sinceLastCheck: from.sinceLast, emailsFound: result.count, newRows: fresh.length, status: result.status, notes: notes});
         rows = fresh;
       } catch (err) {
         const msg = String(err && err.message || err);
         rows = [];
-        totals.push({contractor: contractor.name, status: 'ERROR / INCOMPLETE', error: msg});
+        totals.push({contractor: contractor.name, from: from.toISOString(), status: 'ERROR / INCOMPLETE', error: msg});
       }
       cwcWriteRows_(sheet, rows);   // write per contractor so partial results survive
       added += rows.length;
+      // Move the marker only after a complete search whose rows are written.
+      if (complete) props.setProperty(cwcLastCheckedKey_(contractor), started.toISOString());
     }
     if (added) sheet.autoResizeColumns(1, CWC.headers.length);
-    sheet.getRange(1, 1).setNote('Last run ' + cwcFormat_(started) + ' (emails since ' + cwcFormat_(from) + '):\n' +
+    sheet.getRange(1, 1).setNote('Last run ' + cwcFormat_(started) + ' (emails since: ' + windows.join('; ') + '):\n' +
       totals.map(t => t.contractor + ': ' + t.status + (t.error ? ' - ' + t.error : ', ' + t.newRows + ' new of ' + t.emailsFound)).join('\n'));
     Logger.log(JSON.stringify({tracker: sheet.getName(), url: book.getUrl() + '#gid=' + sheet.getSheetId(),
-      from: from.toISOString(), to: started.toISOString(), newRows: added, totals: totals}));
+      to: started.toISOString(), newRows: added, totals: totals}));
     if (totals.some(t => t.error)) throw new Error('Some contractors failed: ' + totals.filter(t => t.error).map(t => t.contractor + ' - ' + t.error).join('; '));
   } finally { cwcRelease_(); }
+}
+
+function cwcLastCheckedKey_(contractor) { return 'cwcLastChecked:' + contractor.name; }
+
+/** Start of this run's email window: last completed check minus the overlap, else lookbackDays. */
+function cwcCheckFrom_(contractor, now, props) {
+  const last = new Date(String((props || PropertiesService.getScriptProperties()).getProperty(cwcLastCheckedKey_(contractor)) || ''));
+  let from;
+  if (!isNaN(last.getTime()) && last < now) { from = new Date(last.getTime() - CWC.overlapMinutes * 60000); from.sinceLast = true; }
+  else { from = new Date(now.getTime() - CWC.lookbackDays * 86400000); from.sinceLast = false; }
+  return from;
+}
+
+/** Run manually: forget the last-checked markers so the next run looks back lookbackDays again. */
+function cwcResetLastChecked() {
+  const props = PropertiesService.getScriptProperties();
+  CWC.contractors.forEach(c => props.deleteProperty(cwcLastCheckedKey_(c)));
+  Logger.log('Last-checked markers cleared; the next run checks the last ' + CWC.lookbackDays + ' days.');
+}
+
+/** Run manually (read-only): shows each contractor's last completed check and the next window. */
+function cwcShowLastChecked() {
+  const props = PropertiesService.getScriptProperties(), now = new Date();
+  Logger.log(CWC.contractors.map(c => {
+    const v = props.getProperty(cwcLastCheckedKey_(c)), from = cwcCheckFrom_(c, now, props);
+    return c.name + ': last completed check ' + (v ? cwcFormat_(new Date(v)) : 'never') + '; next run checks emails from ' + cwcFormat_(from);
+  }).join('\n'));
 }
 
 function cwcCheckContractor_(contractor, from, to, deadline) {
@@ -241,7 +282,7 @@ function cwcCheckContractor_(contractor, from, to, deadline) {
     if (incomplete || threads.length < CWC.pageSize) break;
   }
   if (hitLimit) rows.push(cwcMarker_(contractor.name, 'INCOMPLETE', 'Stopped at ' + CWC.maxThreadsPerContractor + ' threads; some emails may be missing.'));
-  if (incomplete) rows.push(cwcMarker_(contractor.name, 'INCOMPLETE', 'Stopped at the runtime limit; some emails may be missing. Re-run or shorten lookbackDays.'));
+  if (incomplete) rows.push(cwcMarker_(contractor.name, 'INCOMPLETE', 'Stopped at the runtime limit; some emails may be missing. The next run re-checks this period.'));
   if (!count && !incomplete && !hitLimit) rows.push(cwcMarker_(contractor.name, 'NO MATCHING EMAILS', 'Search completed for this configured query; other aliases may not be covered. ' + calendarNote));
   return {rows: rows, count: count, status: (incomplete || hitLimit) ? 'INCOMPLETE' : 'SEARCH COMPLETE'};
 }
