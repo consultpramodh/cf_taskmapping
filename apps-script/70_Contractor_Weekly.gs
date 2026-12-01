@@ -1047,7 +1047,9 @@ function cwcEmailDetails_(r) {
  * Cached 6 h per email file. Returns '' (and logs why) on any failure, so a task is
  * never blocked by an unreadable invoice.
  */
+let cwcPdfOff_ = '';   // set when Drive cannot be used, so one run does not retry every PDF
 function cwcPdfText_(blob, cacheKey) {
+  if (cwcPdfOff_) return '';
   const cache = CacheService.getScriptCache(), key = 'cwcPdf_' + Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, String(cacheKey))).slice(0, 22);
   const hit = cache.get(key);
   if (hit !== null) return hit;
@@ -1070,8 +1072,15 @@ function cwcPdfText_(blob, cacheKey) {
     cache.put(key, text.slice(0, 90000), 21600);
     return text;
   } catch (e) {
-    Logger.log('Invoice PDF "' + blob.getName() + '" not read: ' + (e && e.message || e) +
-      (/HTTP 403|insufficient|scope/i.test(String(e)) ? ' — add the drive.file scope to appsscript.json and re-authorize' : ''));
+    const msg = String(e && e.message || e);
+    const project = (msg.match(/project (\d+)/) || [])[1];
+    let hint = '';
+    if (/has not been used in project|is disabled|SERVICE_DISABLED|accessNotConfigured/i.test(msg))
+      hint = 'Enable the Google Drive API for this script\'s Cloud project: https://console.cloud.google.com/apis/library/drive.googleapis.com' + (project ? '?project=' + project : '') + ' (then wait a few minutes)';
+    else if (/insufficient|scope|PERMISSION_DENIED/i.test(msg))
+      hint = 'Add "https://www.googleapis.com/auth/drive.file" to oauthScopes in appsscript.json, then run any function from the editor and click Allow';
+    if (hint) cwcPdfOff_ = hint;
+    Logger.log('Invoice PDF "' + blob.getName() + '" not read: ' + (hint || msg.slice(0, 300)) + (hint ? ' — invoice notes skipped for this run' : ''));
     return '';
   } finally {
     if (fileId) try { UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files/' + fileId, {method: 'delete', headers: {Authorization: 'Bearer ' + ScriptApp.getOAuthToken()}, muteHttpExceptions: true}); } catch (e) {}
