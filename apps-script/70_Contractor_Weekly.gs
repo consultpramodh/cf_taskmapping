@@ -27,7 +27,40 @@ const CWC = Object.freeze({
   // body is the task type's "mark done" custom fields [{Id, Value, ValueText}]; Custom Work
   // has none (task 19671: markDoneCustomFields null), so an empty list is sent.
   strivenStatusUpdate: {method: 'post', path: 'v2/tasks/{id}/mark-done', body: []},
-  lookbackDays: 7,            // rolling period ending at execution time
+  // Some task types will not go to Done until their "mark done" custom fields are filled:
+  // Wood Fireplace Installation answers HTTP 400 "Sales Order is required, Installation
+  // Status is required" (task 20266, 2026-12-01). Values by field name (case-insensitive):
+  //   'salesOrder' = the task's own Sales Order (linked from the SO# in the title if missing);
+  //   a RegExp     = the one list option it matches (several or none matching stops the task).
+  // A required field with no rule here is never guessed: the task stays open and the run
+  // reports the field so it can be added.
+  // Task info custom fields filled before Done (POST v2/tasks/{id}/custom-fields),
+  // only when the task has the field and it is still empty ("0" = no list item picked).
+  // Wood Fireplace Installation (from tasks 19676/19677, probe 2026-12-01):
+  //   #861 Installation Status, custom list 88: 447 "Completely Done", 448 "Partially Completed/BackOrder"
+  //   #865 Invoice Attached? / #866 Photos Attached? (Yes/No): "True" only if Striven shows such a file on the task.
+  // A value someone already picked (e.g. Partially Completed/BackOrder) is never overwritten.
+  infoFieldsOnDone: {
+    'installation status': {value: '447', valueText: 'Completely Done'},
+    'invoice attached?': {when: 'pdf', value: 'True'},
+    'photos attached?': {when: 'photo', value: 'True'}
+  },
+  // QuickBooks "Product or service" names stripped from the front of invoice line notes.
+  invoiceProductNames: ['Construction Income'],
+  // Standard terms printed on every Kawartha invoice line: the note is cut where they start.
+  invoiceNoteStops: [/\bnote to customer\b/i, /\ba 50% deposit\b/i, /\bdeposit payments acknowledge\b/i, /\bwett inspections must be paid\b/i],
+  markDoneValues: {
+    'sales order': 'salesOrder',
+    'installation status': /^(?!.*\b(not|in|un|partial|pending)\b)(?!.*incomplete).*\b(complete|completed|done|finished)\b/i
+  },
+  // Emails are checked from the end of the last COMPLETED check for that contractor up to
+  // now (stored in Script Properties as cwcLastChecked:<contractor>). The first run, or a
+  // run after cwcResetLastChecked, looks back lookbackDays instead. A search that stops
+  // early (error, runtime or thread limit) does not move the marker, so the next run
+  // re-checks the same period. overlapMinutes re-reads a little before the marker so a
+  // late-arriving email is not missed; emails already on the tracker are never added twice.
+  lookbackDays: 7,
+  overlapMinutes: 60,
   calendarWindowDays: 30,
   pageSize: 100,
   maxThreadsPerContractor: 1000,
@@ -66,9 +99,15 @@ function cwcContractorMenu_(ui) {
     .addSeparator()
     .addItem('Run automation now (Steve + Jamie)', 'contractorAutoRun')
     .addItem('Check Striven setup only (no changes)', 'contractorPreflightReport')
+    .addItem('Show mark-done fields of unfinished tasks (no changes)', 'contractorShowMarkDoneFields')
+    .addItem('Show email check window (no changes)', 'contractorShowLastChecked')
+    .addItem('Show invoice notes read from PDFs (no changes)', 'contractorShowInvoiceNotes')
+    .addItem('Clean / refresh task descriptions (adds invoice notes)', 'contractorCleanTaskDescriptions')
+    .addItem('Reset email check window to ' + CWC.lookbackDays + ' days', 'contractorResetLastChecked')
     .addItem('Jamie: analyse Wood Fireplace Installation tasks (no changes)', 'contractorJamieReport')
     .addItem('Jamie: fix Requested By and mark all existing tasks Done', 'contractorJamieCloseExisting')
-    .addItem('Start schedule (Steve + Jamie)', 'contractorInstallSchedule')
+    .addItem('Start daily schedule (Steve + Jamie)', 'contractorInstallSchedule')
+    .addItem('Show schedule (no changes)', 'contractorShowSchedule')
     .addItem('Stop schedule', 'contractorRemoveSchedule');
 }
 function cwcAddContractorMenu_() { cwcContractorMenu_().addToUi(); }
@@ -107,7 +146,8 @@ function contractorWeeklyCheck() {
   cwcAcquire_();
   try {
     const started = new Date();
-    const from = new Date(started.getTime() - CWC.lookbackDays * 86400000);
+    const props = PropertiesService.getScriptProperties();
+    const windows = [];
     const book = SpreadsheetApp.getActiveSpreadsheet();
     if (!book) throw new Error('Run from a spreadsheet-bound Apps Script project.');
     // One permanent tracker tab. New emails are appended; emails already on the
@@ -138,31 +178,70 @@ function contractorWeeklyCheck() {
       const remaining = CWC.maxRuntimeMs - (Date.now() - started.getTime());
       const deadline = Date.now() + Math.max(0, remaining / (list.length - i));
       let rows;
+      const from = cwcCheckFrom_(contractor, started, props);
+      windows.push(contractor.name + ' ' + cwcFormat_(from) + (from.sinceLast ? ' (since last check)' : ' (first check: ' + CWC.lookbackDays + ' days)'));
+      let complete = false;
       try {
         const result = cwcCheckContractor_(contractor, from, started, deadline);
+        complete = result.status === 'SEARCH COMPLETE';
         rows = result.rows;
         // Summary rows (no matches / incomplete) go to the log and the header note,
         // not into the tracker, so the tab only ever holds real emails.
         const fresh = rows.filter(r => r[4] && !known.has(String(r[4]).split('/').pop()));
         const notes = rows.filter(r => !r[4]).map(r => r[13] + ': ' + r[14]);
-        totals.push({contractor: contractor.name, emailsFound: result.count, newRows: fresh.length, status: result.status, notes: notes});
+        totals.push({contractor: contractor.name, from: from.toISOString(), sinceLastCheck: from.sinceLast, emailsFound: result.count, newRows: fresh.length, status: result.status, notes: notes});
         rows = fresh;
       } catch (err) {
         const msg = String(err && err.message || err);
         rows = [];
-        totals.push({contractor: contractor.name, status: 'ERROR / INCOMPLETE', error: msg});
+        totals.push({contractor: contractor.name, from: from.toISOString(), status: 'ERROR / INCOMPLETE', error: msg});
       }
       cwcWriteRows_(sheet, rows);   // write per contractor so partial results survive
       added += rows.length;
+      // Move the marker only after a complete search whose rows are written.
+      if (complete) props.setProperty(cwcLastCheckedKey_(contractor), started.toISOString());
     }
     if (added) sheet.autoResizeColumns(1, CWC.headers.length);
-    sheet.getRange(1, 1).setNote('Last run ' + cwcFormat_(started) + ' (emails since ' + cwcFormat_(from) + '):\n' +
+    sheet.getRange(1, 1).setNote('Last run ' + cwcFormat_(started) + ' (emails since: ' + windows.join('; ') + '):\n' +
       totals.map(t => t.contractor + ': ' + t.status + (t.error ? ' - ' + t.error : ', ' + t.newRows + ' new of ' + t.emailsFound)).join('\n'));
     Logger.log(JSON.stringify({tracker: sheet.getName(), url: book.getUrl() + '#gid=' + sheet.getSheetId(),
-      from: from.toISOString(), to: started.toISOString(), newRows: added, totals: totals}));
+      to: started.toISOString(), newRows: added, totals: totals}));
     if (totals.some(t => t.error)) throw new Error('Some contractors failed: ' + totals.filter(t => t.error).map(t => t.contractor + ' - ' + t.error).join('; '));
   } finally { cwcRelease_(); }
 }
+
+function cwcLastCheckedKey_(contractor) { return 'cwcLastChecked:' + contractor.name; }
+
+/** Start of this run's email window: last completed check minus the overlap, else lookbackDays. */
+function cwcCheckFrom_(contractor, now, props) {
+  const last = new Date(String((props || PropertiesService.getScriptProperties()).getProperty(cwcLastCheckedKey_(contractor)) || ''));
+  let from;
+  if (!isNaN(last.getTime()) && last < now) { from = new Date(last.getTime() - CWC.overlapMinutes * 60000); from.sinceLast = true; }
+  else { from = new Date(now.getTime() - CWC.lookbackDays * 86400000); from.sinceLast = false; }
+  return from;
+}
+
+/** Run manually: forget the last-checked markers so the next run looks back lookbackDays again. */
+function cwcResetLastChecked() {
+  const props = PropertiesService.getScriptProperties();
+  CWC.contractors.forEach(c => props.deleteProperty(cwcLastCheckedKey_(c)));
+  const text = 'Last-checked markers cleared; the next run checks the last ' + CWC.lookbackDays + ' days.';
+  Logger.log(text);
+  cwcTryAlert_(text);
+}
+function contractorResetLastChecked() { cwcResetLastChecked(); }   // menu / editor name
+
+/** Run manually (read-only): shows each contractor's last completed check and the next window. */
+function cwcShowLastChecked() {
+  const props = PropertiesService.getScriptProperties(), now = new Date();
+  const text = CWC.contractors.map(c => {
+    const v = props.getProperty(cwcLastCheckedKey_(c)), from = cwcCheckFrom_(c, now, props);
+    return c.name + ': last completed check ' + (v ? cwcFormat_(new Date(v)) : 'never') + '; next run checks emails from ' + cwcFormat_(from);
+  }).join('\n');
+  Logger.log(text);
+  cwcTryAlert_(text);
+}
+function contractorShowLastChecked() { cwcShowLastChecked(); }   // menu / editor name
 
 function cwcCheckContractor_(contractor, from, to, deadline) {
   const rows = [];
@@ -229,7 +308,7 @@ function cwcCheckContractor_(contractor, from, to, deadline) {
     if (incomplete || threads.length < CWC.pageSize) break;
   }
   if (hitLimit) rows.push(cwcMarker_(contractor.name, 'INCOMPLETE', 'Stopped at ' + CWC.maxThreadsPerContractor + ' threads; some emails may be missing.'));
-  if (incomplete) rows.push(cwcMarker_(contractor.name, 'INCOMPLETE', 'Stopped at the runtime limit; some emails may be missing. Re-run or shorten lookbackDays.'));
+  if (incomplete) rows.push(cwcMarker_(contractor.name, 'INCOMPLETE', 'Stopped at the runtime limit; some emails may be missing. The next run re-checks this period.'));
   if (!count && !incomplete && !hitLimit) rows.push(cwcMarker_(contractor.name, 'NO MATCHING EMAILS', 'Search completed for this configured query; other aliases may not be covered. ' + calendarNote));
   return {rows: rows, count: count, status: (incomplete || hitLimit) ? 'INCOMPLETE' : 'SEARCH COMPLETE'};
 }
@@ -783,19 +862,32 @@ function contractorCreateMissingTasks() {
             startDateTime: startDate + 'T09:00:00', dueDateTime: endDate + 'T17:00:00', description: email.description
           };
         }   // status is set to Done only at the end, after details and files
-        plan.push({row: i, contractor: contractor, templateId: templateId, ids: ids, body: body, api: api, email: r[2], files: email.files, text: email.text, requested: requested,
+        // The template task may have no Sales Order (Done then fails with "Sales Order is
+        // required"): link the SO number from the title / email / calendar instead.
+        let soNote = '';
+        const hasSo = api === 'v1' ? body.orderId : body.salesOrder;
+        if (!hasSo) {
+          const num = cwcOrders_(String(body.taskName || body.title || ''))[0] || String(r[9] || '').split(/[,\s]+/).filter(x => /^\d{4,8}$/.test(x))[0] || cwcOrders_(String(r[11] || ''))[0];
+          const custId = api === 'v1' ? body.accountId : (body.customer && body.customer.id);
+          try {
+            const soId = cwcFindSalesOrder_(num, custId, ctx);
+            if (api === 'v1') body.orderId = soId; else body.salesOrder = {id: soId};
+            soNote = 'Sales Order ' + num + ' (#' + soId + ') found by number, as task ' + templateId + ' has none';
+          } catch (e) { soNote = 'NO Sales Order: task ' + templateId + ' has none and ' + e.message + ' (Done may be refused)'; }
+        } else soNote = 'Sales Order copied from task ' + templateId;
+        plan.push({row: i, contractor: contractor, templateId: templateId, ids: ids, body: body, api: api, email: r[2], files: email.files, text: email.text, requested: requested, soNote: soNote,
           title: body.taskName || body.title, start: startDate + ' 9:00 AM to ' + endDate + ' 5:00 PM',
           who: ids.vendorId ? 'subcontractor ' + ids.vendorName + ' (#' + ids.vendorId + ')' : 'assigned to ' + ids.assignments.map(a => a.name + ' (' + (a.type || '') + ' #' + a.id + ')').join(', ')});
       } catch (e) { skipped.push(r[2] + ': ' + (e && e.message || e)); }
     }
     if (!plan.length) {
       Logger.log('Nothing to create. ' + (skipped.length ? 'Skipped:\n• ' + skipped.join('\n• ') : 'No rows need a new task. Run "Verify Striven tasks" first.'));
-      return;
+      return {total: 0, failed: 0, skipped: skipped.length};
     }
 
     // 2. Ask before writing anything.
     const text = plan.map(p => '• ' + p.contractor.taskType + ' task "' + p.title + '"\n   type ' + p.ids.typeName + ' (#' + p.ids.typeId + '), ' + p.who + ', status ' + (p.ids.statusName || 'Striven default') +
-      ', start ' + p.start + '\n   customer, location and Sales Order copied from task ' + p.templateId +
+      ', start ' + p.start + '\n   customer and location copied from task ' + p.templateId + '; ' + p.soNote +
       ', requested by ' + p.requested.name + ' (calendar event created by ' + p.requested.email + ')' +
       '\n   description: ' + (p.text ? '"' + p.text.slice(0, 200) + '"' : '(empty)') + '\n   attach ' + p.files.length + ' file(s): ' + p.files.map(f => f.getName()).join(', ') + '\n   for email: ' + p.email).join('\n\n') +
       (skipped.length ? '\n\nSkipped:\n• ' + skipped.join('\n• ') : '');
@@ -829,6 +921,18 @@ function contractorCreateMissingTasks() {
           const got = (back.assignments || []).map(a => a.id);
           if (p.body.assignments.some(a => got.indexOf(a.id) < 0)) problems.push('assignee');
         }
+        // Description: confirm Striven stored it; otherwise write a simpler form.
+        if (p.api === 'v2' && p.body.description) {
+          try {
+            const nowT = cwcStrivenTask_(String(newId), ctx) || {};
+            const vis = h => String(h || '').replace(/<[^>]+>/g, ' ').replace(/&[a-z#0-9]+;/gi, ' ').replace(/\s+/g, ' ').trim();
+            if (vis(nowT.description) !== vis(p.body.description)) {
+              const w = cwcWriteDescription_(nowT, p.body.description, ctx);
+              if (!w.ok) problems.push('description not stored');
+            }
+          } catch (e) { problems.push('description: ' + (e && e.message || e)); }
+          delete ctx.task[String(newId)];
+        }
         // Attach the email's photos/invoice, then confirm the status.
         const up = p.files.map(f => { try { cwcStrivenUpload_(String(newId), f, ctx); return null; } catch (e) { return f.getName() + ' (' + (e && e.message || e) + ')'; } }).filter(Boolean);
         // Mark Done last, only if the details read back correctly and every file attached.
@@ -842,6 +946,7 @@ function contractorCreateMissingTasks() {
         }
         const st = String(cwcPick_(cwcStrivenTask_(String(newId), ctx) || {}, ['Status']) || '');
         if (p.ids.statusName && st.toLowerCase() !== p.ids.statusName.toLowerCase()) problems.push('status is "' + st + '"');
+        try { const left = cwcInfoFieldChanges_(cwcStrivenTask_(String(newId), ctx) || {}, ctx); if (left.length) problems.push('still empty in Striven: ' + left.map(c => c.name).join(', ')); } catch (e) {}
         msg = 'CREATED: ' + p.contractor.taskType + ' task ' + newId + ' (' + (st || '?') + '), ' + (p.files.length - up.length) + '/' + p.files.length + ' files attached' +
           (up.length ? '; NOT attached: ' + up.join(', ') : '') + (problems.length ? '; check in Striven: ' + problems.join(', ') : '; read back OK') + '. Run Verify to confirm.';
         sh.getRange(p.row + 2, start).setValue(String(newId));
@@ -853,6 +958,7 @@ function contractorCreateMissingTasks() {
     }
     cwcLinkTasks_(sh.getRange(2, start, n, 2));
     Logger.log(results.join('\n'));
+    return {total: results.length, failed: results.filter(x => /→ (ERROR|CREATED: .*check in Striven)/.test(x)).length, skipped: skipped.length};
   } finally { cwcRelease_(); }
 }
 
@@ -937,12 +1043,260 @@ function cwcEmailDetails_(r) {
   if (body.length > 3500) body = body.slice(0, 3500) + '…';
   const files = msg.getAttachments({includeInlineImages: true, includeAttachments: true})
     .filter(a => !(/^image\//i.test(a.getContentType()) && a.getSize() < 15000));
-  // Same style as task 19671: the contractor's notes as an HTML bullet list.
-  const esc = t => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  const points = body.split(/\n\s*\n|\n(?=\s*[-•*]\s)/).map(x => x.replace(/^\s*[-•*]\s*/, '').replace(/\s*\n\s*/g, ' ').trim())
-    .filter(x => x && !/^(thanks|thank you|regards|cheers|sent from my)/i.test(x) && !/^steve\s*(jensen)?$/i.test(x));
-  const description = points.length ? '<ul>\n' + points.map(x => '<li>' + esc(x) + '</li>').join('\n') + '</ul>' : '';
-  return {description: description, files: files, text: points.join(' | ')};
+  // Invoice PDFs (QuickBooks) carry the job notes in their line-item descriptions.
+  let invoiceLines = [];
+  if (/intuit\.com|powered by quickbooks|^\s*quickbooks\s*$/im.test(body) || /invoice/i.test(msg.getSubject() || '')) {
+    for (const f of files.filter(f => /\.pdf$/i.test(f.getName() || '') || f.getContentType() === 'application/pdf')) {
+      const text = cwcPdfText_(f, id + ':' + f.getName());
+      invoiceLines = invoiceLines.concat(cwcInvoiceLines_(text));
+    }
+  }
+  const points = cwcDescriptionPoints_(body, msg.getSubject() || '', files.map(f => f.getName()), invoiceLines);
+  const meta = {contractor: r[0], date: r[1], subject: msg.getSubject() || ''};
+  return {description: cwcDescriptionHtml_(points, meta), files: files, text: points.join(' | ')};
+}
+
+/**
+ * Text of a PDF: uploads it to the script owner's Drive as a temporary Google Doc
+ * (Drive converts the PDF), exports plain text, then deletes the copy. Needs the
+ * https://www.googleapis.com/auth/drive.file scope (only files this script creates).
+ * Cached 6 h per email file. Returns '' (and logs why) on any failure, so a task is
+ * never blocked by an unreadable invoice.
+ */
+let cwcPdfOff_ = '';   // set when Drive cannot be used, so one run does not retry every PDF
+function cwcPdfText_(blob, cacheKey) {
+  if (cwcPdfOff_) return '';
+  const cache = CacheService.getScriptCache(), key = 'cwcPdf_' + Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, String(cacheKey))).slice(0, 22);
+  const hit = cache.get(key);
+  if (hit !== null) return hit;
+  let fileId = '';
+  try {
+    const token = ScriptApp.getOAuthToken(), boundary = 'cwc' + Date.now();
+    const meta = JSON.stringify({name: 'cwc-temp-' + (blob.getName() || 'invoice'), mimeType: 'application/vnd.google-apps.document'});
+    const payload = Utilities.newBlob('--' + boundary + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' + meta +
+      '\r\n--' + boundary + '\r\nContent-Type: application/pdf\r\n\r\n').getBytes()
+      .concat(blob.getBytes(), Utilities.newBlob('\r\n--' + boundary + '--').getBytes());
+    const up = UrlFetchApp.fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', {
+      method: 'post', contentType: 'multipart/related; boundary=' + boundary, payload: payload,
+      headers: {Authorization: 'Bearer ' + token}, muteHttpExceptions: true});
+    if (up.getResponseCode() !== 200) throw new Error('Drive upload HTTP ' + up.getResponseCode() + ' ' + up.getContentText().slice(0, 150));
+    fileId = JSON.parse(up.getContentText()).id;
+    const ex = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files/' + fileId + '/export?mimeType=text%2Fplain',
+      {headers: {Authorization: 'Bearer ' + token}, muteHttpExceptions: true});
+    if (ex.getResponseCode() !== 200) throw new Error('Drive export HTTP ' + ex.getResponseCode());
+    const text = ex.getContentText().replace(/^\uFEFF/, '');
+    cache.put(key, text.slice(0, 90000), 21600);
+    return text;
+  } catch (e) {
+    const msg = String(e && e.message || e);
+    const project = (msg.match(/project (\d+)/) || [])[1];
+    let hint = '';
+    if (/has not been used in project|is disabled|SERVICE_DISABLED|accessNotConfigured/i.test(msg))
+      hint = 'Enable the Google Drive API for this script\'s Cloud project: https://console.cloud.google.com/apis/library/drive.googleapis.com' + (project ? '?project=' + project : '') + ' (then wait a few minutes)';
+    else if (/insufficient|scope|PERMISSION_DENIED/i.test(msg))
+      hint = 'Add "https://www.googleapis.com/auth/drive.file" to oauthScopes in appsscript.json, then run any function from the editor and click Allow';
+    if (hint) cwcPdfOff_ = hint;
+    Logger.log('Invoice PDF "' + blob.getName() + '" not read: ' + (hint || msg.slice(0, 300)) + (hint ? ' — invoice notes skipped for this run' : ''));
+    return '';
+  } finally {
+    if (fileId) try { UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files/' + fileId, {method: 'delete', headers: {Authorization: 'Bearer ' + ScriptApp.getOAuthToken()}, muteHttpExceptions: true}); } catch (e) {}
+  }
+}
+
+/**
+ * Invoices without a QuickBooks table (Steve's SJ Finishing invoice): the "- item" lines
+ * under "Description", up to the cost / tax / total lines, as one note. Lines naming the
+ * customer or holding a phone number are left out.
+ */
+function cwcInvoiceWorkList_(t) {
+  const m = t.match(/^\s*Description\b[^\n]*\n([\s\S]*?)(?=^\s*(?:Material|Labour|HST|GST|TOTAL|Subtotal|Payments?)\b)/im);
+  if (!m) return [];
+  const items = m[1].split('\n').map(x => x.replace(/\t/g, ' ').trim())
+    .filter(x => /^[-•*]\s*\S/.test(x)).map(x => x.replace(/^[-•*]\s*/, '').replace(/[,;]\s*$/, '').replace(/\s{2,}/g, ' ').trim())
+    .filter(x => x && !/^customer\b/i.test(x) && !/\+?\d[\d\s().-]{8,}\d/.test(x));
+  const date = (t.match(/Service Date:\s*([^\n]+)/i) || [])[1];
+  return items.length ? [(date ? date.trim().replace(/\s{2,}/g, ' ') + ': ' : '') + items.join('; ')] : [];
+}
+
+/**
+ * Line-item descriptions from QuickBooks invoice text (between the "Description" column
+ * header and "Subtotal"), without row numbers, dates, product name, qty, rate, amount
+ * and tax code. One string per line item.
+ */
+function cwcInvoiceLines_(text) {
+  const t = String(text || '').replace(/\r/g, '');
+  const startM = t.match(/Product or service[\s\S]*?\bTax\b[^\n]*\n/i) || t.match(/\bDescription\b[^\n]*\n[\s\S]{0,40}?\bAmount\b[^\n]*\n/i);
+  if (!startM) return cwcInvoiceWorkList_(t);
+  const from = startM.index + startM[0].length;
+  const endI = t.slice(from).search(/\n\s*(Subtotal|Total)\b/i);
+  const block = endI >= 0 ? t.slice(from, from + endI) : t.slice(from, from + 4000);
+  // Split into items at "1." / "2." row numbers (own line or line start).
+  const items = block.split(/\n\s*(?=\d{1,2}\.\s)|^\s*(?=\d{1,2}\.\s)/m).map(x => x.trim()).filter(Boolean);
+  const money = /^\$?-?[\d,]+\.\d{2}$/, date = /^\d{4}-\d{2}-\d{2}$/;
+  return items.map(item => {
+    let lines = item.split(/\n|\t/).map(x => x.trim()).filter(Boolean);
+    if (lines.length && /^\d{1,2}\.\s*/.test(lines[0])) lines[0] = lines[0].replace(/^\d{1,2}\.\s*/, '');
+    // Row number, date and product name may share the first line: "2026-11-30 Construction Income".
+    if (lines.length && date.test(lines[0].split(/\s+/)[0])) {
+      const rest = lines[0].split(/\s+/).slice(1).join(' ');
+      lines[0] = rest;
+    }
+    lines = lines.filter(x => x && !money.test(x) && !date.test(x) && !/^\d+(\.\d+)?$/.test(x) && !/^[A-Z]{1,3}$/.test(x));
+    // Trailing "1 $1,200.00 $1,200.00 H" on the last line.
+    if (lines.length) lines[lines.length - 1] = lines[lines.length - 1].replace(/\s+\d+(\.\d+)?\s+\$?[\d,]+\.\d{2}\s+\$?[\d,]+\.\d{2}(\s+[A-Z]{1,3})?\s*$/, '');
+    // Product name: a short first line with no digits (e.g. "Construction Income").
+    if (lines.length > 1 && lines[0].split(/\s+/).length <= 4 && !/\d/.test(lines[0])) lines.shift();
+    let out = lines.join(' ').replace(/\s{2,}/g, ' ').trim();
+    for (const name of CWC.invoiceProductNames || []) if (out.toLowerCase().indexOf(name.toLowerCase() + ' ') === 0) out = out.slice(name.length).trim();
+    // Cut the standard terms, then any qty / rate / amount / tax left at the end.
+    for (const re of CWC.invoiceNoteStops || []) { const m = out.search(re); if (m > 0) out = out.slice(0, m).trim(); }
+    out = out.replace(/(\s+\d+(\.\d+)?)?(\s+\$\s?[\d,]+\.\d{2}){1,2}(\s+[A-Z]{1,3})?\s*$/, '').trim();
+    return out;
+  }).filter(x => x.length > 3);
+}
+
+/**
+ * Task description as simple HTML Striven displays (p, b, ul, li, br only):
+ *   heading (email subject) / Work completed / Notes & warnings / Contractor's message /
+ *   Invoice & files / source line.
+ * points come from cwcDescriptionPoints_: 'Invoice notes: …', 'Invoice total: …',
+ * 'Attached from the email: …', the subject (QuickBooks emails) and the contractor's text.
+ */
+function cwcDescriptionHtml_(points, meta) {
+  meta = meta || {};
+  const esc = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const subject = String(meta.subject || '').trim();
+  const work = [], notes = [], warnings = [], message = [], details = [];
+  for (const raw of points || []) {
+    const pt = String(raw).trim();
+    if (!pt || pt === subject) continue;
+    let m;
+    if ((m = pt.match(/^Invoice notes:\s*([\s\S]+)$/))) {
+      let text = m[1];
+      // "** … **" = the contractor's compliance warning.
+      text = text.replace(/\*\*\s*([^*]+?)\s*\*\*/g, (x, w) => { warnings.push(w.trim()); return ' '; });
+      // "NOTE: …" parts are job notes; the text before the first one is the work done.
+      const parts = text.split(/\bNOTE:\s*/i).map(x => x.replace(/\s{2,}/g, ' ').trim());
+      if (parts[0]) work.push(parts[0]);
+      parts.slice(1).filter(Boolean).forEach(x => notes.push(x));
+    } else if ((m = pt.match(/^Invoice total:\s*(.+)$/))) details.push(['Invoice total', m[1]]);
+    else if ((m = pt.match(/^Attached from the email:\s*(.+)$/))) details.push(['Attached', m[1]]);
+    else message.push(pt);
+  }
+  // A work list "a; b; c" (Steve's invoice) becomes one bullet per item; "Service date: list" puts the date first.
+  const bullets = t => {
+    const m = t.match(/^([^:;]{4,80}):\s+(.+;.+)$/);
+    const items = (m ? m[2] : t).split(/\s*;\s*/).map(x => x.trim()).filter(Boolean);
+    return (m ? [m[1].trim()] : []).concat(items.length > 1 ? items : [m ? m[2] : t]);
+  };
+  const list = items => '<ul>' + items.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul>';
+  const html = [];
+  if (subject) html.push('<p><b>' + esc(subject) + '</b></p>');
+  if (work.length) html.push('<p><b>Work completed</b></p>' + list([].concat.apply([], work.map(bullets))));
+  if (warnings.length) html.push('<p><b>⚠ Warning from contractor</b></p>' + list(warnings));
+  if (notes.length) html.push('<p><b>Notes</b></p>' + list(notes));
+  if (message.length) html.push('<p><b>' + (work.length ? 'Email message' : 'Contractor\'s notes') + '</b></p>' + list(message));
+  if (details.length) html.push('<p>' + details.map(d => '<b>' + esc(d[0]) + ':</b> ' + esc(d[1])).join('<br>') + '</p>');
+  if (meta.contractor || meta.date) html.push('<p><i>From ' + esc(meta.contractor || 'contractor') + '\'s email' + (meta.date ? ' of ' + esc(meta.date) : '') + ' (added by Contractor automation)</i></p>');
+  return (work.length || notes.length || message.length || warnings.length) ? html.join('\n') : (html.length > 1 ? html.join('\n') : '');
+}
+
+/**
+ * The contractor's own words for the task description, without email clutter.
+ * QuickBooks / Intuit invoice emails (Kawartha) are all template text, so they become a
+ * short summary: subject, invoice total, attached files. Other emails (Steve) keep their
+ * text, minus links, image placeholders, sign-offs and email/legal footers.
+ */
+function cwcDescriptionPoints_(body, subject, fileNames, invoiceLines) {
+  body = String(body || '');
+  const names = fileNames || [];
+  const pdfs = names.filter(n => /\.pdf$/i.test(n)).length, photos = names.length - pdfs;
+  const attached = names.length ? 'Attached from the email: ' + [pdfs ? pdfs + ' PDF' + (pdfs > 1 ? 's' : '') : '', photos ? photos + ' photo' + (photos > 1 ? 's' : '') : ''].filter(Boolean).join(', ') : '';
+  if (/intuit\.com|powered by quickbooks|^\s*quickbooks\s*$/im.test(body)) {
+    const total = (body.match(/\btotal\s*:?\s*(\$\s?[\d,]+(?:\.\d{2})?)/i) || [])[1];
+    const due = (body.match(/balance\s*due\s*:?\s*(\$\s?[\d,]+(?:\.\d{2})?)/i) || [])[1];
+    return [String(subject).trim()].concat((invoiceLines || []).map(x => 'Invoice notes: ' + x),
+      [total ? 'Invoice total: ' + total.replace(/\s/g, '') + (due && due !== total ? ', balance due ' + due.replace(/\s/g, '') : '') : '', attached]).filter(Boolean);
+  }
+  const footer = /^(thanks|thank you|regards|best|cheers|sent from my|get outlook)|unsubscribe|privacy|terms of service|all rights reserved|©|copyright|if you receive an email that seems fraudulent|confidential/i;
+  const points = body
+    .replace(/<\s*(?:https?:\/\/|mailto:)[^>]*>/gi, ' ')           // <https://...> link targets
+    .replace(/\bhttps?:\/\/\S+/gi, ' ')                              // bare links
+    .replace(/\[image:[^\]]*\]/gi, ' ')                               // [image: logo]
+    .replace(/^[ \t]*[-_=*]{4,}[ \t]*$/gm, ' ')                          // ----- separators
+    .split(/\n\s*\n|\n(?=\s*[-•*]\s)/)
+    .map(x => x.replace(/^\s*[-•*]\s*/, '').replace(/\s*\n\s*/g, ' ').replace(/\s{2,}/g, ' ').replace(/\s+([.,;:])/g, '$1').trim())
+    .filter(x => x && x.length > 1 && !footer.test(x) && !/^steve\s*(jensen)?$/i.test(x) && /[a-z]{2}/i.test(x));
+  return points.concat((invoiceLines || []).map(x => 'Invoice notes: ' + x), attached && !points.length ? [attached] : []);
+}
+
+/**
+ * Writes a task Description with PATCH v2/tasks/{id} and reads it back. Striven may
+ * rewrite HTML, so the check compares the visible text. If the full layout is not stored,
+ * simpler forms are tried: <div> instead of <p>/<br>/<i>, then the <ul> list Striven
+ * already accepted on 2026-12-01, then plain text. Returns {ok, variant, stored, note}.
+ */
+function cwcWriteDescription_(t, html, ctx) {
+  const id = String(t.id);
+  const text = h => String(h || '').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&#39;|&apos;/g, "'").replace(/&quot;/g, '"').replace(/\s+/g, ' ').trim();
+  const asDiv = html.replace(/<\/?i>/g, '').replace(/<p>/g, '<div>').replace(/<\/p>/g, '</div>').replace(/<br>/g, '</div><div>');
+  const asList = '<ul>\n' + html.replace(/<\/?(ul|i)>/g, '').replace(/<br>/g, '</p><p>').split(/<\/?p>|<\/?li>/).map(x => x.trim()).filter(x => x && text(x))
+    .map(x => '<li>' + x + '</li>').join('\n') + '\n</ul>';
+  const plain = html.replace(/<\/(p|li)>|<br>/g, '\n').replace(/<li>/g, '• ').replace(/<[^>]+>/g, '').replace(/\n{2,}/g, '\n').trim();
+  const tries = [['formatted', html], ['div layout', asDiv], ['bullet list', asList], ['plain text', plain]];
+  const notes = [];
+  let stored = '';
+  for (const [variant, body] of tries) {
+    const res = cwcStriven_('patch', 'v2/tasks/' + id, {Description: body}, ctx);
+    delete ctx.task[id];
+    stored = String((cwcStrivenTask_(id, ctx) || {}).description || '');
+    if ((res.code === 200 || res.code === 204) && text(stored) === text(body)) return {ok: true, variant: variant, stored: stored, note: ''};
+    notes.push(variant + ': HTTP ' + res.code + (res.code === 200 || res.code === 204 ? ' but not stored' : ' ' + JSON.stringify(res.json || '').slice(0, 150)));
+  }
+  Logger.log('Task ' + id + ' description: ' + notes.join('; '));
+  return {ok: false, variant: '', stored: stored, note: notes.join('; ')};
+}
+
+/**
+ * One-off clean-up (run from the editor or menu): rewrites the description of contractor
+ * tasks on the tracker that still carry email clutter (QuickBooks/Intuit links), using the
+ * same cleaning as new tasks. Only the Description is changed (PATCH v2/tasks/{id}), and
+ * only when the current text has links or QuickBooks template text. Logs each change.
+ */
+function contractorCleanTaskDescriptions() {
+  cwcAcquire_();
+  try {
+    const sh = cwcFindTracker_(SpreadsheetApp.getActiveSpreadsheet());
+    const n = sh.getLastRow() - 1;
+    if (n <= 0) return;
+    const head = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0];
+    const start = head.indexOf(CWC_AUDIT_HEADERS[0]) + 1;
+    if (!start) throw new Error('Run "Verify Striven tasks" first.');
+    const rows = sh.getRange(2, 1, n, 15).getDisplayValues();
+    const audit = sh.getRange(2, start, n, CWC_AUDIT_HEADERS.length).getDisplayValues();
+    const ctx = {auth: {token: null}, search: Object.create(null), task: Object.create(null), v1: Object.create(null)};
+    const out = [], done = {};
+    for (let i = 0; i < n; i++) {
+      const id = String(audit[i][0] || '').split('\n')[0].trim();
+      if (!/^\d+$/.test(id) || done[id] || !rows[i][4]) continue;
+      done[id] = true;
+      try {
+        const t = cwcStrivenTask_(id, ctx);
+        const cur = String((t && t.description) || '');
+        // Email clutter, or this script's own earlier summary (refreshed to add invoice notes).
+        if (!/https?:\/\/|intuit\.com|quickbooks|Attached from the email:|added by Contractor automation/i.test(cur)) continue;
+        const desc = cwcEmailDetails_(rows[i]).description;
+        if (!desc || desc === cur) continue;
+        const r = cwcWriteDescription_(t, desc, ctx);
+        out.push('Task ' + id + ': ' + (r.ok ? 'description updated (' + r.variant + ', read back OK)' : 'description NOT stored by Striven — ' + r.note) +
+          '\n  Striven now has: ' + r.stored.slice(0, 400));
+      } catch (e) { out.push('Task ' + id + ': ERROR ' + (e && e.message || e)); }
+    }
+    const text = out.length ? out.join('\n') : 'No contractor task descriptions needed cleaning.';
+    Logger.log(text);
+    cwcTryAlert_(text);
+  } finally { cwcRelease_(); }
 }
 
 /** Uploads one file to a task (multipart form). The working endpoint is remembered. */
@@ -1103,7 +1457,7 @@ function contractorCompleteTasks() {
         plan.push({row: i, taskId: taskId, task: t, want: want, missing: missing, changes: changes, email: r[2], description: email.description});
       } catch (e) { skipped.push(r[2] + ': ' + (e && e.message || e)); }
     }
-    if (!plan.length) { Logger.log('Nothing to change. ' + (skipped.length ? '\n• ' + skipped.join('\n• ') : 'No contractor tasks need changes.')); return; }
+    if (!plan.length) { Logger.log('Nothing to change. ' + (skipped.length ? '\n• ' + skipped.join('\n• ') : 'No contractor tasks need changes.')); return {total: 0, failed: 0, skipped: skipped.length}; }
     const text = plan.map(p => '• Task ' + p.taskId + ' "' + p.task.title + '"\n   ' + p.changes.join('\n   ')).join('\n\n') + (skipped.length ? '\n\nSkipped:\n• ' + skipped.join('\n• ') : '');
     Logger.log('Updating ' + plan.length + ' Striven task(s):\n' + text);
 
@@ -1134,12 +1488,14 @@ function contractorCompleteTasks() {
         if (String(back.dueDateTime || '').slice(0, 19) !== p.want.due) problems.push('end is ' + back.dueDateTime);
         if (!back.requestedBy || back.requestedBy.id !== p.want.requested.id) problems.push('requested by is ' + (back.requestedBy && back.requestedBy.name));
         if (failed.length) problems.push('not attached: ' + failed.join(', '));
+        try { const left = cwcInfoFieldChanges_(back, ctx); if (left.length) problems.push('still empty in Striven: ' + left.map(c => c.name).join(', ')); } catch (e) {}
         msg = (problems.length ? 'PARTLY UPDATED: task ' + p.taskId + '; check: ' + problems.join('; ') : 'UPDATED: task ' + p.taskId + ' is ' + back.status.name + ', dates/requested by/files set (read back OK)') + '. Run Verify to confirm.';
       } catch (e) { msg = 'ERROR updating task ' + p.taskId + ': ' + (e && e.message || e); }
       sh.getRange(p.row + 2, start + CWC_VERDICT).setValue(cwcSafe_(msg));
       results.push(p.email + ' → ' + msg);
     }
     Logger.log(results.join('\n'));
+    return {total: results.length, failed: results.filter(x => /→ (ERROR|PARTLY)/.test(x)).length, skipped: skipped.length};
   } finally { cwcRelease_(); }
 }
 
@@ -1151,7 +1507,8 @@ function contractorCompleteTasks() {
 function cwcStrivenUpdateTask_(t, changes, ctx) {
   const body = {};
   const map = {title: 'Title', startDateTime: 'StartDateTime', dueDateTime: 'DueDateTime', description: 'Description',
-    priority: 'Priority', customer: 'Customer', location: 'Location', salesOrder: 'SalesOrder', useSubContractor: 'UseSubContractor'};
+    priority: 'Priority', customer: 'Customer', location: 'Location', salesOrder: 'SalesOrder', useSubContractor: 'UseSubContractor',
+  };
   Object.keys(changes).forEach(k => {
     if (k === 'status') return;
     if (k === 'requestedBy') body.RequestedBy = {Id: changes.requestedBy.id, Type: changes.requestedBy.type || 'employee'};
@@ -1165,9 +1522,336 @@ function cwcStrivenUpdateTask_(t, changes, ctx) {
   if (changes.status) {
     const su = CWC.strivenStatusUpdate;
     if (!su) throw new Error('details updated, but Striven\'s status (mark Done) endpoint is not confirmed yet; task left as "' + (t.status && t.status.name) + '"');
-    const res = cwcStriven_(su.method, su.path.replace('{id}', t.id), changes.markDoneFields || su.body, ctx);
-    if (res.code !== 200 && res.code !== 204) throw new Error(su.method.toUpperCase() + ' ' + su.path + ' HTTP ' + res.code + ' ' + JSON.stringify(res.json || '').slice(0, 200));
+    if (changes.markDoneFields) {
+      const res = cwcStriven_(su.method, su.path.replace('{id}', t.id), changes.markDoneFields, ctx);
+      if (res.code !== 200 && res.code !== 204) throw new Error(su.method.toUpperCase() + ' ' + su.path + ' HTTP ' + res.code + ' ' + JSON.stringify(res.json || '').slice(0, 200));
+      return;
+    }
+    cwcMarkDone_(t, ctx);
   }
+}
+
+/**
+ * POST v2/tasks/{id}/mark-done with the task type's "mark done" custom fields filled
+ * (see CWC.markDoneValues). Re-reads the task first so the fields and Sales Order are
+ * current. If the task has no Sales Order and Striven needs one, the SO# in the task
+ * title is linked first (exact number AND same customer, exactly one match), then the
+ * call is retried once. Anything it cannot fill safely stops with the reason; the task
+ * is then left in its current status.
+ */
+function cwcMarkDone_(t, ctx) {
+  const su = CWC.strivenStatusUpdate, id = String(t.id);
+  let soLinked = '';
+  const infoSet = cwcFillInfoFields_(t, ctx);   // Installation Status etc.; throws (task untouched) if not stored
+  for (let attempt = 0; attempt < 2; attempt++) {
+    delete ctx.task[id];
+    const now = cwcStrivenTask_(id, ctx) || t;
+    const md = cwcMarkDoneFields_(now);
+    if (md.needsSalesOrder && !soLinked) { soLinked = cwcLinkSalesOrder_(now, ctx); continue; }
+    if (md.problems.length) throw new Error('not marked Done: ' + md.problems.join('; ') + soNote());
+    const body = md.fields.length ? md.fields : su.body;
+    const res = cwcStriven_(su.method, su.path.replace('{id}', id), body, ctx);
+    if (res.code === 200 || res.code === 204) return;
+    const text = JSON.stringify(res.json || '');
+    // Striven says it needs a Sales Order the task does not have: link it from the title, retry once.
+    if (res.code === 400 && /sales\s*order is required/i.test(text) && !cwcSoOf_(now).id && !soLinked) { soLinked = cwcLinkSalesOrder_(now, ctx); continue; }
+    throw new Error(su.method.toUpperCase() + ' ' + su.path + ' HTTP ' + res.code + ' ' + text.slice(0, 200) +
+      '; sent ' + JSON.stringify(body).slice(0, 300) + '; mark-done fields on the task: ' + cwcDescribeMarkDone_(now) + soNote());
+  }
+  throw new Error('not marked Done after linking the Sales Order' + soNote());
+  function soNote() { return (soLinked ? ' (Sales Order ' + soLinked + ' was linked to the task)' : '') + (infoSet ? ' (set: ' + infoSet + ')' : ''); }
+}
+
+/** Info custom fields as listed on GET v2/tasks/{id}: [{id, name, value, valueText}]. */
+function cwcInfoFields_(t) {
+  const raw = (t && (t.infoCustomFields || t.InfoCustomFields)) || [];
+  return (Array.isArray(raw) ? raw : []).filter(f => f && (f.id || f.Id)).map(f => ({
+    id: f.id || f.Id, name: String(f.name || f.Name || ''),
+    value: f.value !== undefined ? f.value : f.Value, valueText: f.valueText !== undefined ? f.valueText : f.ValueText}));
+}
+
+/** What cwcFillInfoFields_ would change: [{id, name, from, value, valueText}]. Read-only. */
+function cwcInfoFieldChanges_(t, ctx) {
+  const rules = {};
+  Object.keys(CWC.infoFieldsOnDone || {}).forEach(k => rules[k.toLowerCase().replace(/\s+/g, ' ').trim()] = CWC.infoFieldsOnDone[k]);
+  const fields = cwcInfoFields_(t), changes = [];
+  let att = null;
+  const files = () => att || (att = (cwcStrivenAttachments_(String(t.id), null, ctx) || []).map(a => String(a.name + ' ' + a.alt).toLowerCase()));
+  for (const f of fields) {
+    const rule = rules[f.name.toLowerCase().replace(/\s+/g, ' ').trim()];
+    if (!rule) continue;
+    const empty = f.value === null || f.value === undefined || String(f.value).trim() === '' || String(f.value) === '0';
+    if (!empty) continue;
+    if (rule.when === 'pdf' && !files().some(n => /\.pdf\b/.test(n))) continue;
+    if (rule.when === 'photo' && !files().some(n => /\.(jpe?g|png|heic|webp|gif)\b/.test(n))) continue;
+    changes.push({id: f.id, name: f.name, from: f.value, value: rule.value, valueText: rule.valueText || null});
+  }
+  return changes;
+}
+
+/**
+ * Fills the task's empty info custom fields from CWC.infoFieldsOnDone with
+ * POST v2/tasks/{id}/custom-fields, body [{Id, Value, ValueText}] (Striven OpenAPI,
+ * api.striven.com/swagger/v1/swagger.json). PATCH v2/tasks/{id} has no custom-field
+ * property (it answered 200 and stored nothing, 2026-12-01) and the mark-done body only
+ * takes the type's mark-done fields. The task's whole info-field list is sent, unchanged
+ * fields as they are, then read back. Returns a note of what was set; throws, before
+ * anything is marked Done, if a value does not read back.
+ */
+function cwcFillInfoFields_(t, ctx) {
+  const id = String(t.id);
+  delete ctx.task[id];
+  const now = cwcStrivenTask_(id, ctx) || t;
+  const changes = cwcInfoFieldChanges_(now, ctx);
+  if (!changes.length) return '';
+  const byId = {};
+  changes.forEach(c => byId[c.id] = c);
+  const list = cwcInfoFields_(now).map(f => byId[f.id]
+    ? {Id: f.id, Value: byId[f.id].value, ValueText: byId[f.id].valueText}
+    : {Id: f.id, Value: f.value, ValueText: f.valueText});
+  const res = cwcStriven_('post', 'v2/tasks/' + id + '/custom-fields', list, ctx);
+  const reply = 'POST v2/tasks/' + id + '/custom-fields HTTP ' + res.code + ' ' + JSON.stringify(res.json || '').slice(0, 200);
+  if (res.code !== 200 && res.code !== 204) throw new Error('not marked Done: ' + reply);
+  delete ctx.task[id];
+  const back = cwcInfoFields_(cwcStrivenTask_(id, ctx) || {});
+  const bad = changes.filter(c => { const f = back.filter(x => x.id === c.id)[0]; return !f || String(f.value) !== String(c.value); });
+  if (bad.length) throw new Error('not marked Done: ' + bad.map(c => '"' + c.name + '"').join(', ') + ' did not read back (' + reply + ')');
+  return changes.map(c => c.name + ' = ' + (c.valueText || c.value)).join(', ');
+}
+
+/** The task's Sales Order as {id, number} (empty when none). */
+function cwcSoOf_(t) {
+  const so = (t && (t.salesOrder || t.SalesOrder)) || {};
+  return {id: so.id || so.Id || null, number: String(so.number || so.Number || so.name || so.Name || '').replace(/^\D*/, '')};
+}
+
+/** Mark-done custom fields as Striven lists them on GET v2/tasks/{id}, normalised. */
+function cwcMarkDoneList_(t) {
+  const raw = (t && (t.markDoneCustomFields || t.MarkDoneCustomFields)) || [];
+  return (Array.isArray(raw) ? raw : []).filter(f => f && (f.id || f.Id)).map(f => {
+    const pick = keys => { for (const k of keys) if (f[k] !== undefined && f[k] !== null) return f[k]; return null; };
+    const opts = pick(['options', 'Options', 'listItems', 'ListItems', 'items', 'Items', 'values', 'Values', 'selectOptions', 'SelectOptions', 'choices', 'Choices']);
+    return {
+      id: f.id || f.Id, name: String(pick(['name', 'Name', 'label', 'Label']) || ''),
+      required: pick(['isRequired', 'IsRequired', 'required', 'Required']) !== false,
+      type: String(pick(['fieldType', 'FieldType', 'dataType', 'DataType', 'type', 'Type', 'fieldTypeName', 'FieldTypeName']) || ''),
+      value: pick(['value', 'Value']), valueText: pick(['valueText', 'ValueText']),
+      options: (Array.isArray(opts) ? opts : []).map(o => (o && typeof o === 'object')
+        ? {id: o.id !== undefined ? o.id : (o.Id !== undefined ? o.Id : (o.value !== undefined ? o.value : o.Value)), text: String(o.name || o.Name || o.text || o.Text || o.valueText || o.ValueText || o.label || o.Label || o.value || o.Value || '')}
+        : {id: o, text: String(o)})
+    };
+  });
+}
+
+/** Short, value-free description of the task's mark-done fields for error messages. */
+function cwcDescribeMarkDone_(t) {
+  const list = cwcMarkDoneList_(t);
+  if (!list.length) return 'none listed by Striven';
+  return list.map(f => '"' + f.name + '" #' + f.id + (f.required ? ' required' : '') + (f.type ? ' ' + f.type : '') +
+    (f.options.length ? ' options [' + f.options.map(o => o.text).join(' | ').slice(0, 200) + ']' : '')).join(', ');
+}
+
+/**
+ * Builds the mark-done body [{Id, Value, ValueText}] from the task's own fields and
+ * CWC.markDoneValues. Returns {fields, problems, needsSalesOrder}; never writes.
+ */
+function cwcMarkDoneFields_(t) {
+  const fields = [], problems = [];
+  let needsSalesOrder = false;
+  const rules = {};
+  Object.keys(CWC.markDoneValues || {}).forEach(k => rules[k.toLowerCase().replace(/\s+/g, ' ').trim()] = CWC.markDoneValues[k]);
+  const so = cwcSoOf_(t);
+  for (const f of cwcMarkDoneList_(t)) {
+    const has = f.value !== null && f.value !== '' && !(Array.isArray(f.value) && !f.value.length);
+    if (has) { fields.push({Id: f.id, Value: f.value, ValueText: f.valueText}); continue; }
+    const rule = rules[f.name.toLowerCase().replace(/\s+/g, ' ').trim()];
+    if (rule === 'salesOrder') {
+      if (!so.id) { needsSalesOrder = true; problems.push('"' + f.name + '": task has no Sales Order'); continue; }
+      // A text field gets the SO number; a lookup/list field gets the Sales Order id.
+      const asText = /text|string|memo|char/i.test(f.type);
+      fields.push({Id: f.id, Value: asText ? so.number : so.id, ValueText: so.number});
+    } else if (rule instanceof RegExp) {
+      const hits = f.options.filter(o => rule.test(o.text));
+      if (hits.length === 1) fields.push({Id: f.id, Value: hits[0].id, ValueText: hits[0].text});
+      else if (f.required) problems.push('"' + f.name + '": ' + (f.options.length
+        ? (hits.length ? 'several options match (' + hits.map(o => o.text).join(', ') + ')' : 'no option matches; options are ' + f.options.map(o => o.text).join(', '))
+        : 'Striven lists no options for it') + ' — set CWC.markDoneValues');
+    } else if (f.required) {
+      problems.push('"' + f.name + '" (#' + f.id + (f.type ? ', ' + f.type : '') + ') is required and has no rule in CWC.markDoneValues' +
+        (f.options.length ? '; options are ' + f.options.map(o => o.text).join(', ') : ''));
+    }
+  }
+  return {fields: fields, problems: problems, needsSalesOrder: needsSalesOrder};
+}
+
+/**
+ * Links the Sales Order named in the task title ("SO#585219 - ...") when the task has
+ * none. Only an exact number match owned by the task's customer, and only when exactly
+ * one exists. Returns the SO number linked; throws (task unchanged) otherwise.
+ */
+function cwcLinkSalesOrder_(t, ctx) {
+  const id = String(t.id);
+  if (cwcSoOf_(t).id) return '';
+  const nums = cwcOrders_(String(t.title || ''));
+  const customerId = t.customer && (t.customer.id || t.customer.Id);
+  if (nums.length !== 1) throw new Error('not marked Done: task ' + id + ' has no Sales Order and its title has ' + (nums.length ? 'several SO numbers (' + nums.join(', ') + ')' : 'no SO number') + '; link the Sales Order in Striven');
+  let soId;
+  try { soId = cwcFindSalesOrder_(nums[0], customerId, ctx); }
+  catch (e) { throw new Error('not marked Done: task ' + id + ' has no Sales Order and ' + e.message + '; link it in Striven'); }
+  cwcStrivenUpdateTask_(t, {salesOrder: {id: soId}}, ctx);
+  delete ctx.task[id];
+  const back = cwcStrivenTask_(id, ctx) || {};
+  if (String(cwcSoOf_(back).id) !== String(soId)) throw new Error('not marked Done: Sales Order ' + nums[0] + ' did not read back on task ' + id);
+  return nums[0];
+}
+
+/**
+ * Sales Order id for an SO number owned by the customer: exact number, same customer,
+ * exactly one match (same rule as the main Task Mapping order lookup). Throws the reason.
+ */
+function cwcFindSalesOrder_(number, customerId, ctx) {
+  number = String(number || '');
+  if (!/^\d{4,9}$/.test(number)) throw new Error('no valid SO number');
+  if (!customerId) throw new Error('no customer to match SO ' + number + ' against');
+  const key = number + ':' + customerId;
+  ctx.so = ctx.so || Object.create(null);
+  if (ctx.so[key]) return ctx.so[key];
+  const res = cwcStriven_('post', 'v1/sales-orders/search', {Number: number, CustomerId: Number(customerId), PageIndex: 0, PageSize: 100}, ctx);
+  if (res.code !== 200) throw new Error('Sales Order search HTTP ' + res.code + ' for SO ' + number);
+  const hits = (cwcList_(res.json) || []).filter(o => String(o.Number !== undefined ? o.Number : o.number) === number &&
+    String(((o.Customer || o.customer || {}).Id) || ((o.Customer || o.customer || {}).id) || '') === String(customerId));
+  if (hits.length !== 1) throw new Error('SO ' + number + ' ' + (hits.length ? 'matches ' + hits.length + ' orders' : 'was not found for this customer'));
+  return (ctx.so[key] = hits[0].Id !== undefined ? hits[0].Id : hits[0].id);
+}
+
+/**
+ * Read-only: shows each task's Sales Order, its mark-done fields and what Done would send.
+ * Works from the Apps Script editor (Run) and from the menu. With no task number it checks
+ * every contractor task on the tracker that is not finished (verdict not OK/SKIPPED).
+ * From the editor, pass one task with contractorShowMarkDoneFields(20266) in a scratch
+ * function, or just run it as is. Output: View > Execution log.
+ */
+function contractorShowMarkDoneFields(taskId) {
+  const ids = [];
+  if (taskId && /^\d+$/.test(String(taskId))) ids.push(String(taskId));
+  else {
+    const sh = cwcFindTracker_(SpreadsheetApp.getActiveSpreadsheet());
+    const n = sh.getLastRow() - 1;
+    const head = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0];
+    const start = head.indexOf(CWC_AUDIT_HEADERS[0]) + 1;
+    if (n > 0 && start) sh.getRange(2, start, n, CWC_AUDIT_HEADERS.length).getDisplayValues().forEach(a => {
+      const id = String(a[0] || '').split('\n')[0].trim();
+      if (/^\d+$/.test(id) && !/^(OK|SKIPPED)/.test(String(a[CWC_VERDICT] || '')) && ids.indexOf(id) < 0) ids.push(id);
+    });
+  }
+  const ctx = {auth: {token: null}, search: Object.create(null), task: Object.create(null), v1: Object.create(null)};
+  const out = ids.map(id => {
+    const t = cwcStrivenTask_(id, ctx);
+    if (!t) return 'Task ' + id + ': not readable';
+    const so = cwcSoOf_(t), md = cwcMarkDoneFields_(t), titleSo = cwcOrders_(String(t.title || ''));
+    return 'Task ' + id + ' "' + t.title + '" — ' + (t.type && t.type.name) + ', status ' + (t.status && t.status.name) +
+      '\n  Sales Order: ' + (so.id ? so.number + ' (#' + so.id + ')' : 'none' + (titleSo.length ? ' (title has SO ' + titleSo.join(', ') + '; Done will link it)' : '')) +
+      '\n  Mark-done fields: ' + cwcDescribeMarkDone_(t) +
+      '\n  Before Done, would set: ' + (cwcInfoFieldChanges_(t, ctx).map(c => c.name + ' = ' + (c.valueText || c.value)).join(', ') || 'nothing') +
+      '\n  Done would send: ' + JSON.stringify(md.fields) +
+      (md.problems.length ? '\n  Would stop: ' + md.problems.join('; ') : '') +
+      '\n  Raw markDoneCustomFields: ' + JSON.stringify(t.markDoneCustomFields || t.MarkDoneCustomFields || null).slice(0, 1500);
+  });
+  const text = out.length ? out.join('\n\n') : 'No unfinished contractor tasks on the tracker.';
+  Logger.log(text);
+  cwcTryAlert_(text);
+  return text;
+}
+
+/**
+ * Read-only probe (run from the editor): where does Striven keep "Installation Status"?
+ * GET mark-done fields come back null, yet mark-done answers "Installation Status is
+ * required". This reads the open task 20266, the Done reference tasks 19676/19677, their
+ * Sales Orders and a few likely definition endpoints (GET only, nothing is written), and
+ * logs every place a key or value mentions "installation" / "status" custom fields, with
+ * its path, plus HTTP codes. Send the execution log to Claude.
+ */
+function contractorProbeInstallationStatus() {
+  const ctx = {auth: {token: null}, search: Object.create(null), task: Object.create(null), v1: Object.create(null)};
+  const out = [], seenSo = {};
+  const hunt = (label, json) => {
+    const hits = [];
+    const walk = (o, path, depth) => {
+      if (depth > 8 || o === null || o === undefined) return;
+      if (Array.isArray(o)) { o.forEach((x, i) => walk(x, path + '[' + i + ']', depth + 1)); return; }
+      if (typeof o === 'object') {
+        const named = String(o.name || o.Name || o.label || o.Label || o.fieldName || o.FieldName || '');
+        if (/install|custom\s*field|status/i.test(named) && /install/i.test(named + JSON.stringify(o).slice(0, 300)))
+          hits.push(path + ' = ' + JSON.stringify(o).slice(0, 700));
+        Object.keys(o).forEach(k => {
+          if (/customfield|markdone|install/i.test(k) && o[k] !== null && !(Array.isArray(o[k]) && !o[k].length))
+            hits.push(path + '.' + k + ' = ' + JSON.stringify(o[k]).slice(0, 1500));
+          walk(o[k], path + '.' + k, depth + 1);
+        });
+      }
+    };
+    walk(json, '', 0);
+    out.push(label + (hits.length ? '\n  ' + cwcUnique_(hits).slice(0, 25).join('\n  ') : '  (no installation / custom-field data)'));
+  };
+  const get = path => { const r = cwcStriven_('get', path, null, ctx); return r; };
+  for (const id of ['20266', '19676', '19677']) {
+    for (const path of ['v2/tasks/' + id, 'v1/tasks/' + id]) {
+      const r = get(path);
+      if (r.code !== 200) { out.push('GET ' + path + ' → HTTP ' + r.code); continue; }
+      const t = r.json && (r.json.data || r.json.Data) || r.json;
+      out.push('GET ' + path + ' → 200; top-level keys: ' + Object.keys(t || {}).join(', '));
+      hunt('  search in ' + path + ':', t);
+      const soId = (t.salesOrder && (t.salesOrder.id || t.salesOrder.Id)) || t.orderId;
+      if (soId && !seenSo[soId]) {
+        seenSo[soId] = true;
+        for (const sp of ['v1/sales-orders/' + soId, 'v2/sales-orders/' + soId]) {
+          const so = get(sp);
+          out.push('GET ' + sp + ' → HTTP ' + so.code);
+          if (so.code === 200) hunt('  search in ' + sp + ':', so.json);
+        }
+      }
+    }
+  }
+  const typeId = ((cwcStrivenTask_('20266', ctx) || {}).type || {}).id || 115;
+  for (const path of ['v2/task-types/' + typeId, 'v1/task-types/' + typeId, 'v2/task-types', 'v1/task-types',
+                      'v2/tasks/20266/custom-fields', 'v2/tasks/20266/mark-done-custom-fields', 'v2/custom-fields', 'v1/custom-fields']) {
+    const r = get(path);
+    out.push('GET ' + path + ' → HTTP ' + r.code);
+    if (r.code === 200) hunt('  search in ' + path + ':', r.json);
+  }
+  const text = out.join('\n');
+  for (let i = 0; i < text.length; i += 7000) Logger.log(text.slice(i, i + 7000));
+  return text;
+}
+
+/**
+ * Read-only: for every tracker email with a PDF, shows the invoice notes read from it
+ * (and the start of the raw PDF text when no notes were found). Nothing is written to
+ * Striven. Run from the editor or the menu; output in the execution log.
+ */
+function contractorShowInvoiceNotes() {
+  const sh = cwcFindTracker_(SpreadsheetApp.getActiveSpreadsheet());
+  const n = sh.getLastRow() - 1;
+  const out = [];
+  if (n > 0) sh.getRange(2, 1, n, 15).getDisplayValues().forEach(r => {
+    if (!r[4] || !(Number(r[6]) > 0)) return;
+    try {
+      const msg = GmailApp.getMessageById(String(r[4]).split('/').pop());
+      msg.getAttachments().filter(f => /\.pdf$/i.test(f.getName() || '') || f.getContentType() === 'application/pdf').forEach(f => {
+        const text = cwcPdfText_(f, msg.getId() + ':' + f.getName()), lines = cwcInvoiceLines_(text);
+        out.push(r[0] + ' – ' + r[2] + ' – ' + f.getName() + ':\n  ' + (lines.length ? lines.map(x => 'Invoice notes: ' + x).join('\n  ')
+          : (text ? 'no line items found; PDF text starts: ' + text.slice(0, 1500).replace(/\n/g, ' ⏎ ') : 'PDF not readable (see log above)')));
+      });
+    } catch (e) { out.push(r[2] + ': ERROR ' + (e && e.message || e)); }
+  });
+  const text = out.length ? out.join('\n\n') : 'No tracker emails with PDFs.';
+  for (let i = 0; i < text.length; i += 7000) Logger.log(text.slice(i, i + 7000));
+  cwcTryAlert_(text);
+}
+
+/** Shows a message box when run from the menu; does nothing when run from the editor or a trigger. */
+function cwcTryAlert_(text) {
+  try { SpreadsheetApp.getUi().alert(String(text).slice(0, 1800)); } catch (e) { /* editor / trigger: log only */ }
 }
 
 /**
@@ -1203,8 +1887,10 @@ function cwcListStrivenTaskEndpoints() {
 const CWC_SCHEDULE = Object.freeze({
   handler: 'contractorAutoRun',
   contractors: ['Steve Jensen', 'Kawartha / Jamie'],   // who the scheduled run handles
-  everyHours: 2,                   // how often it runs (1, 2, 4, 6, 8 or 12)
-  startHour: 7, endHour: 20,       // only between these hours, Toronto time
+  // Once a day. Apps Script starts a daily trigger at some minute within runHour (Toronto).
+  // Each run checks emails since the last completed check, so nothing between runs is missed.
+  runHour: 7,
+  startHour: 6, endHour: 22,       // safety guard: a scheduled run outside these hours does nothing
   notifyEveryRun: false            // false: email only when something changed or failed
 });
 
@@ -1228,7 +1914,11 @@ function contractorAutoRun(e) {
   try { before = cwcSnapshot_(); } catch (e) {}
   try {
     const step = (name, fn) => {
-      try { fn(); log.push(name + ': ok'); }
+      try {
+        const res = fn();
+        if (res && res.failed) log.push(name + ': ' + res.failed + ' of ' + res.total + ' FAILED (see tracker)');
+        else log.push(name + ': ok' + (res && res.total ? ' (' + res.total + ')' : ''));
+      }
       catch (e) { log.push(name + ': ' + (e && e.message || e)); throw e; }
     };
     step('1 weekly check', contractorWeeklyCheck);
@@ -1336,9 +2026,25 @@ function cwcSendNotice_(subject, headline, attention, blocks) {
 /** Run once: installs the schedule (replaces any earlier copy of it). */
 function contractorInstallSchedule() {
   contractorRemoveSchedule();
-  ScriptApp.newTrigger(CWC_SCHEDULE.handler).timeBased().everyHours(CWC_SCHEDULE.everyHours).create();
-  Logger.log('Scheduled ' + CWC_SCHEDULE.handler + ' every ' + CWC_SCHEDULE.everyHours + ' h (' +
-    CWC_SCHEDULE.startHour + ':00–' + CWC_SCHEDULE.endHour + ':00 Toronto) for ' + CWC_SCHEDULE.contractors.join(', ') + '.');
+  ScriptApp.newTrigger(CWC_SCHEDULE.handler).timeBased().everyDays(1).atHour(CWC_SCHEDULE.runHour).inTimezone(CWC.timezone).create();
+  const text = 'Scheduled ' + CWC_SCHEDULE.handler + ' once a day between ' + CWC_SCHEDULE.runHour + ':00 and ' + (CWC_SCHEDULE.runHour + 1) +
+    ':00 Toronto for ' + CWC_SCHEDULE.contractors.join(', ') + '. Any older contractor schedule was removed.';
+  Logger.log(text);
+  cwcTryAlert_(text);
+}
+
+/** Read-only: lists this project's contractor triggers and the next email check window. */
+function contractorShowSchedule() {
+  const mine = ScriptApp.getProjectTriggers().filter(t => ['contractorAutoRun', 'contractorAutoRunSteve'].indexOf(t.getHandlerFunction()) >= 0);
+  const props = PropertiesService.getScriptProperties(), now = new Date();
+  const text = (mine.length ? mine.map(t => 'Trigger ' + t.getUniqueId() + ': ' + t.getHandlerFunction() + ' (' + t.getEventType() + ')').join('\n') +
+      '\nSet to: once a day, ' + CWC_SCHEDULE.runHour + ':00–' + (CWC_SCHEDULE.runHour + 1) + ':00 Toronto' +
+      (mine.length > 1 ? '\n⚠ More than one contractor trigger: run contractorInstallSchedule to keep only the daily one.' : '')
+    : 'No contractor schedule installed. Run contractorInstallSchedule (menu: Start schedule).') +
+    '\n' + CWC.contractors.map(c => c.name + ': next run checks emails from ' + cwcFormat_(cwcCheckFrom_(c, now, props))).join('\n') +
+    '\nNote: the schedule runs as the account that installed it; that account must have approved the Drive permission.';
+  Logger.log(text);
+  cwcTryAlert_(text);
 }
 /** Stops the schedule. */
 function contractorRemoveSchedule() {
@@ -1382,12 +2088,13 @@ function cwcPreflight_(c) {
       else notes.push('assigned to ' + (asg.map(a => a.name + ' (' + a.type + ')').join(', ') || t1.assignedVendorName + ' (subcontractor)'));
       if (c.assignTo) notes.push('new tasks assigned to ' + (c.assignTo.name || c.assignTo.id) + ' (' + c.assignTo.type + ') from settings');
       else if (asg.length && asg.every(a => /pool/i.test(a.type))) notes.push('new tasks go to the "' + asg[0].name + '" pool, as on the reference task');
-      const md = (t2.markDoneCustomFields || []).filter(f => f && (f.id || f.Id));
+      const md = cwcMarkDoneList_(t2);
       if (md.length) {
-        const req = md.filter(f => f.isRequired !== false);
-        if (req.length) problems.push('marking Done needs custom fields: ' + req.map(f => f.name || f.Name || f.id).join(', ') + ' (tell Claude what to fill in)');
-        else notes.push('optional mark-done fields left blank: ' + md.map(f => f.name).join(', '));
-      }
+        const rules = Object.keys(CWC.markDoneValues || {}).map(k => k.toLowerCase().replace(/\s+/g, ' ').trim());
+        const req = md.filter(f => f.required), noRule = req.filter(f => rules.indexOf(f.name.toLowerCase().replace(/\s+/g, ' ').trim()) < 0);
+        if (noRule.length) problems.push('marking Done needs custom fields with no rule in CWC.markDoneValues: ' + noRule.map(f => f.name || f.id).join(', ') + ' (tell Claude what to fill in)');
+        notes.push('mark-done fields: ' + cwcDescribeMarkDone_(t2));
+      } else notes.push('model task lists no mark-done fields (Done tasks may not show them); required ones are filled from CWC.markDoneValues when marking Done');
       if (/^done$/i.test(CWC.createStatus) && !(t2.status && /^done$/i.test(t2.status.name)))
         notes.push('model task is not Done; Done status id taken from other tasks');
       const att = cwcStriven_('get', 'v2/tasks/' + id + '/attachments', null, ctx);
