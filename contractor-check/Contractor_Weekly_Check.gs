@@ -719,7 +719,11 @@ function cwcStriven_(method, path, payload, ctx) {
   });
   let res = call(), code = res.getResponseCode();
   if (code === 401) { ctx.auth.token = cwcStrivenToken_(true); res = call(); code = res.getResponseCode(); }
-  if (code === 429) { Utilities.sleep(2000); res = call(); code = res.getResponseCode(); }
+  for (let wait = 2000; code === 429 && wait <= 16000; wait *= 2) {
+    const after = Number((res.getHeaders() || {})['Retry-After'] || (res.getHeaders() || {})['retry-after'] || 0);
+    Utilities.sleep(Math.min(20000, after > 0 ? after * 1000 : wait));
+    res = call(); code = res.getResponseCode();
+  }
   let json = null; try { json = JSON.parse(res.getContentText()); } catch (e) {}
   return {code: code, json: json};
 }
@@ -2249,7 +2253,9 @@ function contractorCalendarBackfill(opts) {
           street = String(v1.locationName || '').replace(/^[^-]*-\s*/, '').split(',')[0].trim();
           if (!/^\d/.test(street)) street = '';
         }
-        tasks.push({id: id, title: title || ('Task ' + id), status: String((t.status && t.status.name) || '?'), so: so, street: street,
+        // Customer name from the title: the part that is not the SO number or the address.
+        const name = (title.split(/\s+-\s+/).map(x => x.trim()).filter(x => x.length >= 3 && !/\bSO\s*#?\s*\d|^\d/i.test(x))[0] || '').split(/\s+c\/o\s+/i)[0];
+        tasks.push({id: id, name: name, title: title || ('Task ' + id), status: String((t.status && t.status.name) || '?'), so: so, street: street,
           start: cwcDate_(t.startDateTime), due: cwcDate_(t.dueDateTime) || cwcDate_(t.startDateTime)});
       }
       if (!tasks.length) { lines.push(head + ': no tasks of this type'); continue; }
@@ -2277,6 +2283,18 @@ function contractorCalendarBackfill(opts) {
           const n = cwcNormalize_(t.street);
           hits = events.filter(ev => (' ' + cwcNormalize_((ev.location || '') + ' ' + (ev.summary || '')) + ' ').indexOf(' ' + n + ' ') >= 0);
           how = 'address ' + t.street;
+        }
+        // Last: the customer's name in the event title/description. Full name within 60 days of
+        // the task's start; surname alone only within 3 days of it.
+        if (!hits.length && t.name && t.start) {
+          const evText = ev => ' ' + cwcNormalize_((ev.summary || '') + ' ' + String(ev.description || '').replace(/<[^>]+>/g, ' ')) + ' ';
+          const within = (ev, days) => { const s0 = new Date((ev.start && (ev.start.dateTime || ev.start.date)) || 0).getTime();
+            return Math.abs(s0 - t.start.getTime()) <= days * 86400000; };
+          const full = cwcNormalize_(t.name);
+          hits = events.filter(ev => full.length >= 6 && within(ev, 60) && evText(ev).indexOf(' ' + full + ' ') >= 0);
+          how = 'name ' + t.name;
+          const sur = (full.split(' ').filter(w => w.length >= 3 && !/^(and|inc|ltd|the|construction|homes?)$/.test(w)).pop() || '');
+          if (!hits.length && sur) { hits = events.filter(ev => within(ev, 3) && evText(ev).indexOf(' ' + sur + ' ') >= 0); how = 'surname ' + sur + ' within 3 days of the task date'; }
         }
         if (hits.length > 1) { const close = hits.filter(ev => near(ev, t)); if (close.length) hits = close; }
         const label = 'Task ' + t.id + ' "' + t.title + '" (' + t.status + ')';
@@ -2315,8 +2333,16 @@ function contractorCalendarBackfill(opts) {
                           : 'ONE-TIME calendar links: ' + counts.done + ' events updated') +
     ', ' + counts.same + ' already up to date, ' + counts.skipped + ' skipped, ' + counts.failed + ' errors' +
     (counts.left ? '. STOPPED at the time limit with ' + counts.left + ' tasks left: run it again to continue' : '') +
-    '.\nFull list: Extensions > Apps Script > Executions (or View > Execution log).\n\n' + lines.join('\n');
+    '.\nFull list: the "Calendar Links Report" tab (also in Extensions > Apps Script > Executions).\n\n' + lines.join('\n');
   for (let i = 0; i < summary.length; i += 7000) Logger.log(summary.slice(i, i + 7000));
+  try {
+    const book = SpreadsheetApp.getActiveSpreadsheet();
+    const tab = book.getSheetByName('Calendar Links Report') || book.insertSheet('Calendar Links Report');
+    tab.clear();
+    const rows = summary.split('\n').filter(x => x.trim()).map(x => [x]);
+    tab.getRange(1, 1, rows.length, 1).setValues(rows.map(r => [cwcSafe_(r[0])])).setWrap(false);
+    tab.getRange(1, 1).setFontWeight('bold');
+  } catch (e) { Logger.log('Report tab not written: ' + e); }
   return {summary: summary, counts: counts};
 }
 
