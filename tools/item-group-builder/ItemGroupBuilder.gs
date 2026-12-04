@@ -24,8 +24,12 @@
  *   Logs Striven's JSON for an existing Item Group (schema reference).
  *
  * Steps 1-3 only read. Step 4 (create) writes to Striven and is switched off
- * until script property TMIG_ALLOW_CREATE = YES - see the Create section.
+ * only while the TMIG_ALLOW_* switches at the top are true.
  */
+
+// One-time job switches. Set to false to block writes to Striven.
+const TMIG_ALLOW_CREATE = true;     // create Item Groups
+const TMIG_ALLOW_SO_UPDATE = true;  // add Item Groups to the Sales Order
 
 const TMIG = {
   API_BASE: 'https://api.striven.com',
@@ -153,12 +157,12 @@ function tmig_inspectItem(itemId) {
  * Step 3: tmig_planItemGroupCreation()      read only. Builds the "Create
  *         Plan" tab from the Lines tab and checks Striven for items that
  *         already use each name. Edit Create? / Name / Item Number there.
- * Step 4: set script property TMIG_ALLOW_CREATE = YES, then
+ * Step 4: (TMIG_ALLOW_CREATE at the top must be true)
  *         tmig_createFirstItemGroupOnly()   creates ONE group, reads it back.
  *         Check it in Striven, then
  *         tmig_createAllPlannedItemGroups() creates the remaining rows.
  * Rows that already have a Created Item ID, or whose name already exists in
- * Striven, are never created again. Delete TMIG_ALLOW_CREATE when finished.
+ * Striven, are never created again.
  */
 
 const TMIG_PLAN_SHEET = 'Create Plan';
@@ -213,8 +217,8 @@ function tmig_createAllPlannedItemGroups() {
 }
 
 function tmig_createPlanned_(limit) {
-  if (PropertiesService.getScriptProperties().getProperty('TMIG_ALLOW_CREATE') !== 'YES') {
-    throw new Error('Creating is switched off. Set script property TMIG_ALLOW_CREATE = YES first.');
+  if (!TMIG_ALLOW_CREATE) {
+    throw new Error('Creating is switched off: set TMIG_ALLOW_CREATE = true at the top of the script.');
   }
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(5000)) throw new Error('Another create run is in progress.');
@@ -363,12 +367,11 @@ function tmig_idFromResponse_(response) {
  *         "SO Add Plan": one new line per created Item Group (Created Item ID
  *         on the Create Plan tab) that is not already on the order. Qty,
  *         Price and Add? are editable.
- * Step 6: set script property TMIG_ALLOW_SO_UPDATE = YES, then
+ * Step 6: (TMIG_ALLOW_SO_UPDATE at the top must be true)
  *         tmig_addPackagesToSalesOrder29267()
  *         Re-reads the order, appends the planned lines, keeps EVERY existing
  *         line (with its id) unchanged, saves, then reads the order back and
- *         checks that all original lines are still there. Delete the property
- *         when finished.
+ *         checks that all original lines are still there.
  */
 
 const TMIG_SO_PLAN_SHEET = 'SO Add Plan';
@@ -429,8 +432,8 @@ function tmig_planAddPackagesToSalesOrder(orderId) {
 
 function tmig_addPackagesToSalesOrder(orderId) {
   const id = tmig_orderIdOrDefault_(orderId);
-  if (PropertiesService.getScriptProperties().getProperty('TMIG_ALLOW_SO_UPDATE') !== 'YES') {
-    throw new Error('Order updates are switched off. Set script property TMIG_ALLOW_SO_UPDATE = YES first.');
+  if (!TMIG_ALLOW_SO_UPDATE) {
+    throw new Error('Order updates are switched off: set TMIG_ALLOW_SO_UPDATE = true at the top of the script.');
   }
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(5000)) throw new Error('Another update is in progress.');
