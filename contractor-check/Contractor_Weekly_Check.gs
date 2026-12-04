@@ -1926,9 +1926,25 @@ function contractorShowInvoiceNotes() {
   cwcTryAlert_(text);
 }
 
-/** Shows a message box when run from the menu; does nothing when run from the editor or a trigger. */
+/**
+ * No pop-ups: the result of a menu run goes to the execution log and to the
+ * "Contractor Check Report" tab (rewritten on each run, newest result only).
+ */
 function cwcTryAlert_(text) {
-  try { SpreadsheetApp.getUi().alert(String(text).slice(0, 1800)); } catch (e) { /* editor / trigger: log only */ }
+  Logger.log(String(text));
+  cwcReportTab_('Contractor Check Report', String(text));
+}
+/** Rewrites a report tab with one line per row; never throws. */
+function cwcReportTab_(name, text) {
+  try {
+    const book = SpreadsheetApp.getActiveSpreadsheet();
+    if (!book) return;
+    const tab = book.getSheetByName(name) || book.insertSheet(name);
+    tab.clear();
+    const rows = [['Last run ' + cwcFormat_(new Date())]].concat(String(text).split('\n').filter(x => x.trim()).map(x => [cwcSafe_(x)]));
+    tab.getRange(1, 1, rows.length, 1).setValues(rows).setWrap(false);
+    tab.getRange(1, 1, 2, 1).setFontWeight('bold');
+  } catch (e) { Logger.log('Report tab "' + name + '" not written: ' + e); }
 }
 
 /**
@@ -2185,20 +2201,9 @@ function cwcCalendarBlock_(info, url, html) {
 /* ============ CALENDAR: ONE-TIME LINKS FOR ALL EXISTING TASKS ============ */
 
 /** Menu: one-time run, DRY RUN. Shows which event every existing task would be linked to. Changes nothing. */
-function contractorCalendarBackfillDryRun() {
-  cwcTryAlert_(contractorCalendarBackfill({dryRun: true}).summary);
-}
-/** Menu: one-time run, LIVE. Adds the task lines to every matched event; asks first when run from the menu. */
-function contractorCalendarBackfillLive() {
-  let ui = null;
-  try { ui = SpreadsheetApp.getUi(); } catch (e) {}
-  if (ui && ui.alert('Add Striven task links to calendar events',
-      'This adds the task lines to the calendar event of EVERY existing ' +
-      CWC.contractors.map(c => c.taskType).join(' / ') + ' task it can match to exactly one event.\n' +
-      'Only event descriptions change; no one is notified. Run the dry run first.\n\nContinue?',
-      ui.ButtonSet.YES_NO) !== ui.Button.YES) return;
-  cwcTryAlert_(contractorCalendarBackfill({dryRun: false}).summary);
-}
+function contractorCalendarBackfillDryRun() { contractorCalendarBackfill({dryRun: true}); }
+/** Menu: one-time run, LIVE (no confirmation pop-up). Result: "Calendar Links Report" tab. */
+function contractorCalendarBackfillLive() { contractorCalendarBackfill({dryRun: false}); }
 
 /**
  * ONE-TIME: links every existing Striven task of each contractor's task type (Kawartha:
@@ -2337,14 +2342,7 @@ function contractorCalendarBackfill(opts) {
     (counts.left ? '. STOPPED at the time limit with ' + counts.left + ' tasks left: run it again to continue' : '') +
     '.\nFull list: the "Calendar Links Report" tab (also in Extensions > Apps Script > Executions).\n\n' + lines.join('\n');
   for (let i = 0; i < summary.length; i += 7000) Logger.log(summary.slice(i, i + 7000));
-  try {
-    const book = SpreadsheetApp.getActiveSpreadsheet();
-    const tab = book.getSheetByName('Calendar Links Report') || book.insertSheet('Calendar Links Report');
-    tab.clear();
-    const rows = summary.split('\n').filter(x => x.trim()).map(x => [x]);
-    tab.getRange(1, 1, rows.length, 1).setValues(rows.map(r => [cwcSafe_(r[0])])).setWrap(false);
-    tab.getRange(1, 1).setFontWeight('bold');
-  } catch (e) { Logger.log('Report tab not written: ' + e); }
+  cwcReportTab_('Calendar Links Report', summary);
   return {summary: summary, counts: counts};
 }
 
