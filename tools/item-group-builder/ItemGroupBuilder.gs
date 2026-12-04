@@ -311,6 +311,22 @@ function tmig_createPlanned_(limit) {
   }
 }
 
+/**
+ * Read-only sanity check for the duplicate-name guard: "Venting Package"
+ * (item 42686) exists, so it must be found. Run before creating anything.
+ */
+function tmig_testNameCheck() {
+  const raw = tmig_send_('post', '/v1/items/search', { Name: 'Venting Package', PageIndex: 0, PageSize: 100 });
+  const list = Array.isArray(raw) ? raw : (raw && (raw.data || raw.Data || raw.items || raw.Items)) || [];
+  Logger.log('Search returned ' + list.length + ' item(s); keys: ' + Object.keys(raw || {}).join(', '));
+  Logger.log('First results: ' + JSON.stringify(list.slice(0, 5)).slice(0, 1500));
+  const found = tmig_findItemsByName_('Venting Package');
+  const ok = found.some(function(i) { return Number(i.id) === 42686; });
+  Logger.log(ok ? 'NAME CHECK OK - found 42686 Venting Package.'
+    : 'NAME CHECK NOT WORKING - 42686 was not found. Do not create yet.');
+  return ok;
+}
+
 /** Exact (case-insensitive) name or item number matches among Striven items. */
 function tmig_findItemsByName_(name) {
   const json = tmig_send_('post', '/v1/items/search', {
