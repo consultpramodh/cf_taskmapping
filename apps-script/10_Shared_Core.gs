@@ -18931,6 +18931,14 @@ function onOpen() {
         .addItem('Clear Selected Acknowledgement', 'tmv3_clearAcknowledgementSelectedMorningOps')
     )
     .addToUi();
+
+  // Contractor check menu (contractor-check/Contractor_Weekly_Check.gs). Guarded so the
+  // Task Mapping V3 menu above is never affected if that file is missing or fails.
+  try {
+    if (typeof cwcAddContractorMenu_ === 'function') cwcAddContractorMenu_();
+  } catch (err) {
+    console.error('Contractor check menu not added: ' + (err && err.message || err));
+  }
 }
 
 function tmv3_managedTriggerHandlers_() {
