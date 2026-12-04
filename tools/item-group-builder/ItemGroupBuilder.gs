@@ -355,6 +355,184 @@ function tmig_idFromResponse_(response) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Add the new Item Groups to the Sales Order (writes - guarded)       */
+/* ------------------------------------------------------------------ */
+/*
+ * Step 5: tmig_planAddPackagesToSalesOrder29267()   read only.
+ *         Saves a full backup of the order to "SO <id> Backup" and writes
+ *         "SO Add Plan": one new line per created Item Group (Created Item ID
+ *         on the Create Plan tab) that is not already on the order. Qty,
+ *         Price and Add? are editable.
+ * Step 6: set script property TMIG_ALLOW_SO_UPDATE = YES, then
+ *         tmig_addPackagesToSalesOrder29267()
+ *         Re-reads the order, appends the planned lines, keeps EVERY existing
+ *         line (with its id) unchanged, saves, then reads the order back and
+ *         checks that all original lines are still there. Delete the property
+ *         when finished.
+ */
+
+const TMIG_SO_PLAN_SHEET = 'SO Add Plan';
+const TMIG_SO_PLAN_HEADER = ['Add?', 'Item Group ID', 'Item Group Name', 'Description',
+  'Qty', 'Price', 'Components (JSON)', 'Status'];
+
+function tmig_planAddPackagesToSalesOrder29267() {
+  return tmig_planAddPackagesToSalesOrder(29267);
+}
+
+function tmig_addPackagesToSalesOrder29267() {
+  return tmig_addPackagesToSalesOrder(29267);
+}
+
+function tmig_planAddPackagesToSalesOrder(orderId) {
+  const id = Number(orderId);
+  const ss = tmig_spreadsheet_();
+  const order = tmig_get_('/v1/sales-orders/' + id) || {};
+  tmig_backupOrder_(ss, id, order);
+
+  const onOrder = {};
+  tmig_lineItemsOf_(order).forEach(function(l) {
+    const itemId = tmig_clean_(tmig_first_(tmig_objOf_(l.item), ['id']));
+    if (itemId) onOrder[itemId] = true;
+  });
+
+  const plan = ss.getSheetByName(TMIG_PLAN_SHEET);
+  if (!plan) throw new Error('No Create Plan tab - create the Item Groups first.');
+  const values = plan.getDataRange().getValues();
+  const header = values.shift();
+  const c = function(n) { return header.indexOf(n); };
+
+  const rows = [];
+  values.forEach(function(r) {
+    const groupId = tmig_clean_(r[c('Created Item ID')]);
+    if (!groupId) return;
+    const components = JSON.parse(r[c('Components (JSON)')] || '[]');
+    const total = Math.round(components.reduce(function(sum, x) {
+      return sum + (Number(x.price) || 0) * (Number(x.qty) || 1);
+    }, 0) * 100) / 100;
+    const already = !!onOrder[groupId];
+    rows.push([already ? 'NO' : 'YES', groupId, r[c('New Item Group Name')],
+      r[c('New Item Group Name')], 1, total, JSON.stringify(components),
+      already ? 'ALREADY ON ORDER' : 'PLANNED']);
+  });
+  if (!rows.length) throw new Error('No created Item Groups (Created Item ID) on the Create Plan tab.');
+
+  const sheet = tmig_resetSheet_(ss, TMIG_SO_PLAN_SHEET);
+  sheet.getRange(1, 1, 1, TMIG_SO_PLAN_HEADER.length).setValues([TMIG_SO_PLAN_HEADER]).setFontWeight('bold');
+  sheet.getRange(2, 1, rows.length, TMIG_SO_PLAN_HEADER.length).setValues(rows);
+  sheet.setFrozenRows(1);
+  sheet.getRange(2, 1, rows.length, 1).setBackground('#fff8e1');
+  sheet.getRange(2, 4, rows.length, 3).setBackground('#fff8e1');
+  Logger.log('Order ' + id + ' has ' + tmig_lineItemsOf_(order).length + ' lines. Planned ' +
+    rows.filter(function(r) { return r[0] === 'YES'; }).length + ' new line(s). ' + ss.getUrl());
+  return rows.length;
+}
+
+function tmig_addPackagesToSalesOrder(orderId) {
+  const id = Number(orderId);
+  if (PropertiesService.getScriptProperties().getProperty('TMIG_ALLOW_SO_UPDATE') !== 'YES') {
+    throw new Error('Order updates are switched off. Set script property TMIG_ALLOW_SO_UPDATE = YES first.');
+  }
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) throw new Error('Another update is in progress.');
+  try {
+    const ss = tmig_spreadsheet_();
+    const sheet = ss.getSheetByName(TMIG_SO_PLAN_SHEET);
+    if (!sheet) throw new Error('Run tmig_planAddPackagesToSalesOrder29267 first.');
+    const values = sheet.getDataRange().getValues();
+    const header = values.shift();
+    const c = function(n) {
+      const i = header.indexOf(n);
+      if (i < 0) throw new Error('SO Add Plan is missing column: ' + n);
+      return i;
+    };
+
+    // Fresh copy of the order right before writing; back it up again.
+    const order = tmig_get_('/v1/sales-orders/' + id) || {};
+    if (Number(tmig_first_(order, ['id', 'Id'])) !== id) throw new Error('Order ' + id + ' not returned.');
+    tmig_backupOrder_(ss, id, order);
+    const existing = tmig_lineItemsOf_(order);
+    const onOrder = {};
+    existing.forEach(function(l) { if (l.item && l.item.id) onOrder[String(l.item.id)] = true; });
+    const template = existing[0] || {};
+
+    const toAdd = [];
+    const rowsAdded = [];
+    values.forEach(function(r, i) {
+      if (String(r[c('Add?')]).toUpperCase() !== 'YES') return;
+      const groupId = tmig_clean_(r[c('Item Group ID')]);
+      if (onOrder[groupId]) {
+        sheet.getRange(i + 2, c('Status') + 1).setValue('ALREADY ON ORDER - skipped');
+        return;
+      }
+      const components = JSON.parse(r[c('Components (JSON)')] || '[]');
+      toAdd.push({
+        item: { id: Number(groupId) },
+        description: tmig_clean_(r[c('Description')]) || tmig_clean_(r[c('Item Group Name')]),
+        qty: Number(r[c('Qty')]) || 1,
+        price: Number(r[c('Price')]) || 0,
+        taxable: template.taxable !== undefined ? template.taxable : true,
+        class: template.class || null,
+        itemGroupLineItems: components.map(function(x) {
+          return {
+            item: { id: x.itemId },
+            qty: x.qty,
+            price: x.price,
+            class: template.class || null,
+            inventoryLocation: x.locationId ? { id: x.locationId } : null
+          };
+        })
+      });
+      rowsAdded.push(i + 2);
+    });
+    if (!toAdd.length) { Logger.log('Nothing to add.'); return 0; }
+
+    // Whole order back, existing lines untouched, new lines appended.
+    const payload = JSON.parse(JSON.stringify(order));
+    const key = ['lineItems', 'LineItems'].filter(function(k) { return Array.isArray(payload[k]); })[0] || 'lineItems';
+    payload[key] = existing.concat(toAdd);
+
+    const saved = tmig_send_('post', '/v1/sales-orders', payload);
+    const savedId = tmig_idFromResponse_(saved);
+    if (savedId && savedId !== id) {
+      throw new Error('STOP: Striven saved to a different order ID ' + savedId +
+        ' instead of updating ' + id + '. Check Striven; backup is on the "SO ' + id + ' Backup" tab.');
+    }
+
+    // Read back: every original line must still exist unchanged; new ones present.
+    const after = tmig_lineItemsOf_(tmig_get_('/v1/sales-orders/' + id) || {});
+    const afterById = {};
+    after.forEach(function(l) { afterById[String(l.id)] = l; });
+    const missing = existing.filter(function(l) {
+      const a = afterById[String(l.id)];
+      return !a || String(a.item && a.item.id) !== String(l.item && l.item.id) ||
+        Number(a.qty) !== Number(l.qty) || Number(a.price) !== Number(l.price);
+    });
+    const afterItems = after.map(function(l) { return String(l.item && l.item.id); });
+    const status = missing.length
+      ? 'CHECK ORDER - ' + missing.length + ' original line(s) changed/missing (backup tab has the originals)'
+      : 'ADDED + VERIFIED (' + existing.length + ' original lines intact)';
+    toAdd.forEach(function(line, n) {
+      const present = afterItems.indexOf(String(line.item.id)) >= 0;
+      sheet.getRange(rowsAdded[n], c('Status') + 1).setValue(present ? status : 'NOT FOUND ON ORDER AFTER SAVE');
+    });
+    Logger.log('Order ' + id + ': ' + existing.length + ' lines before, ' + after.length + ' after. ' + status);
+    return toAdd.length;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function tmig_backupOrder_(ss, id, order) {
+  const sheet = ss.getSheetByName('SO ' + id + ' Backup') || ss.insertSheet('SO ' + id + ' Backup');
+  const json = JSON.stringify(order);
+  const chunks = [];
+  for (let i = 0; i < json.length; i += 45000) chunks.push([json.slice(i, i + 45000)]);
+  sheet.insertRowsBefore(1, chunks.length + 1);
+  sheet.getRange(1, 1).setValue('Backup ' + new Date().toISOString() + ' (' + chunks.length + ' part(s), read top-down)');
+  sheet.getRange(2, 1, chunks.length, 1).setValues(chunks);
+}
+
+/* ------------------------------------------------------------------ */
 /* Grouping                                                            */
 /* ------------------------------------------------------------------ */
 
