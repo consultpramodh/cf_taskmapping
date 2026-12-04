@@ -77,12 +77,12 @@ const CWC = Object.freeze({
      taskType:'Wood Fireplace Installation', taskTypeMatch:/^wood\s*(fireplace\s*)?install(ation)?$/i, exampleTaskId:19676, alsoExampleIds:[19677],
      // Structure copied from reference task 19676: same type, assigned to the same pool
      // ("To Be Assigned"). Title includes street and city, like Steve's.
-     assignTo: null, titleAddressParts: 2},   // Striven task this contractor's work belongs on
+     assignTo: null, titleAddressParts: 2, calLabel: 'Wood Installation Task'},   // Striven task this contractor's work belongs on
     {name:'Steve Jensen',
      get calendarId() { return cwcPrivate_('CWC_STEVE_CALENDAR_ID'); },
      get query() { return '{' + cwcPrivateList_('CWC_STEVE_EMAILS').map(e => 'from:' + e).join(' ') + ' "Steve Jensen"} -in:trash -in:spam'; },
      get identity() { return cwcIdentity_('steve\\s+jensen', 'CWC_STEVE_EMAILS'); },
-     taskType:'Custom Work', taskTypeMatch:/^custom\s*work$/i, exampleTaskId:19671}
+     taskType:'Custom Work', taskTypeMatch:/^custom\s*work$/i, exampleTaskId:19671, calLabel: 'Custom Work Task'}
   ]
 });
 
@@ -2010,16 +2010,21 @@ function contractorLinkTasksOnCalendar(opts) {
       if (/^(REVIEW|NOT FOUND|SKIPPED|ERROR|INCOMPLETE)/.test(verdict)) { why(i, verdict.slice(0, 120)); continue; }
       const taskId = ids[0], msgId = String(r[4]).split('/').pop();
       const doneKey = 'cwcCalLink:' + msgId;
-      if (props.getProperty(doneKey) === taskId) { why(i, 'link already added on ' + 'an earlier run'); continue; }
+      const contractorCfg = CWC.contractors.filter(c => c.name === r[0])[0] || {};
+      const info = {label: contractorCfg.calLabel || ((contractorCfg.taskType || 'Striven') + ' Task'),
+        status: String(a[2] || '').split('\n')[0].split(' / ')[0].trim() || '?',
+        title: String(a[1] || '').split('\n')[0].trim() || ('Task ' + taskId)};
+      const sig = [taskId, info.status, info.title].join('|');   // re-written when status or title changes
+      if (props.getProperty(doneKey) === sig) { why(i, 'calendar already shows task ' + taskId + ' as ' + info.status); continue; }
       const label = r[0] + ' – ' + r[2] + ' (task ' + taskId + ')';
       const contractor = CWC.contractors.filter(c => c.name === r[0])[0];
       if (!contractor) continue;
       if (noEdit[contractor.calendarId]) { skipped.push(label + ': ' + noEdit[contractor.calendarId]); continue; }
       try {
-        const res = cwcAddTaskLinkToEvent_(contractor.calendarId, r, taskId, dryRun);
+        const res = cwcAddTaskLinkToEvent_(contractor.calendarId, r, taskId, dryRun, info);
         if (res.readOnly) { noEdit[contractor.calendarId] = res.note; skipped.push(label + ': ' + res.note); continue; }
         if (res.skip) { skipped.push(label + ': ' + res.note); continue; }
-        if (!dryRun) props.setProperty(doneKey, taskId);
+        if (!dryRun) props.setProperty(doneKey, sig);
         out.push(label + ': ' + res.note);
       } catch (e) {
         failed++;
@@ -2038,8 +2043,9 @@ function contractorLinkTasksOnCalendar(opts) {
  * Adds the Striven task link to the description of the row's calendar event.
  * Returns {note, skip?, readOnly?}; throws on unexpected API errors.
  */
-function cwcAddTaskLinkToEvent_(calendarId, r, taskId, dryRun) {
+function cwcAddTaskLinkToEvent_(calendarId, r, taskId, dryRun, info) {
   const url = CWC.strivenTaskUrl.replace('{id}', taskId);
+  info = info || {label: 'Striven Task', status: '?', title: 'Task ' + taskId};
   const titles = cwcUnique_(String(r[11] || '').split('\n').map(l => l.split(' | ')[0].trim()));
   if (!titles.length) return {skip: true, note: 'no calendar event matched this email'};
   if (titles.length > 1) return {skip: true, note: titles.length + ' calendar events match (' + titles.join('; ') + '); add the link by hand'};
@@ -2062,18 +2068,38 @@ function cwcAddTaskLinkToEvent_(calendarId, r, taskId, dryRun) {
   const hits = (body.items || []).filter(it => it.status !== 'cancelled' && String(it.summary || '').trim() === titles[0]);
   if (hits.length !== 1) return {skip: true, note: (hits.length ? hits.length + ' events' : 'no event') + ' titled "' + titles[0] + '" on ' + days.start + (days.end !== days.start ? ' to ' + days.end : '') + '; add the link by hand'};
   const ev = hits[0], desc = String(ev.description || '');
-  if (desc.indexOf(url) >= 0 || new RegExp('TaskID=' + taskId + '\\b').test(desc)) return {note: 'event "' + ev.summary + '" already links to this task (no change)'};
-  const other = (desc.match(/TaskID=(\d+)/) || [])[1];
+  const other = cwcUnique_((desc.match(/TaskID=(\d+)/g) || []).map(x => x.slice(7))).filter(x => x !== String(taskId))[0];
   if (other) return {skip: true, note: 'event "' + ev.summary + '" already links to Striven task ' + other + '; left as it is, check which task is right'};
-  // Keep the existing text; add the link after it, in the same style (HTML or plain).
+  // The block this script writes (and the one-line form of the first version):
+  //   Wood Installation Task: Done
+  //   <task name, linked to the Striven task>
   const isHtml = /<(br|p|div|a|b|i|u|ul|li|span)\b[^>]*>/i.test(desc);
-  const line = isHtml ? 'Striven task ' + taskId + ': <a href="' + url + '">' + url + '</a>' : 'Striven task ' + taskId + ': ' + url;
-  const newDesc = desc.trim() ? desc.replace(/\s+$/, '') + (isHtml ? '<br><br>' : '\n\n') + line : line;
+  const block = cwcCalendarBlock_(info, url, isHtml);
+  const id = String(taskId);
+  const ours = [
+    new RegExp('<b>[^<]*Task: [^<]*</b>\\s*<br\\s*/?>\\s*<a [^>]*href="[^"]*TaskID=' + id + '"[^>]*>[^<]*</a>', 'i'),
+    new RegExp('[^\\n<>]*Task: [^\\n]*\\n[^\\n]*\\nhttps?://\\S*TaskID=' + id + '\\b'),
+    new RegExp('Striven task ' + id + ': (<a [^>]*TaskID=' + id + '"[^>]*>[^<]*</a>|https?://\\S*TaskID=' + id + '\\b)')];
+  const found = ours.map(re => desc.match(re)).filter(Boolean)[0];
+  let newDesc, action;
+  if (found) {
+    if (found[0] === block) return {note: 'event "' + ev.summary + '" already shows ' + info.label + ': ' + info.status + ' (no change)'};
+    newDesc = desc.replace(found[0], block);          // only this script's own lines are rewritten
+    action = 'update';
+  } else if (desc.indexOf('TaskID=' + id) >= 0) {
+    return {note: 'event "' + ev.summary + '" already links to task ' + id + ' (written by hand; left as it is)'};
+  } else {
+    // Keep the existing text; add the block after it, in the same style (HTML or plain).
+    newDesc = desc.trim() ? desc.replace(/\s+$/, '') + (isHtml ? '<br><br>' : '\n\n') + block : block;
+    action = 'add';
+  }
+  const shown = info.label + ': ' + info.status + ' / ' + info.title;
   if (dryRun) {
     const when = (ev.start && (ev.start.dateTime || ev.start.date)) || days.start;
-    const tail = desc.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-    return {note: 'WOULD add to event "' + ev.summary + '" (' + String(when).slice(0, 16) + '): "Striven task ' + taskId + ': ' + url + '"' +
-      '\n     description now ' + (tail ? 'ends: "…' + tail.slice(-120) + '"' : 'is empty') + '; nothing else on the event would change'};
+    const tail = (found ? desc.replace(found[0], ' ') : desc).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    return {note: 'WOULD ' + (action === 'add' ? 'add to' : 'update the task lines on') + ' event "' + ev.summary + '" (' + String(when).slice(0, 16) + '):' +
+      '\n     ' + info.label + ': ' + info.status + '\n     ' + info.title + '  (linked to task ' + id + ')' +
+      '\n     description ' + (tail ? 'otherwise ends: "…' + tail.slice(-120) + '"' : 'has no other text') + '; nothing else on the event would change'};
   }
   const res = UrlFetchApp.fetch(base + '/' + encodeURIComponent(ev.id) + '?sendUpdates=none', {
     method: 'patch', contentType: 'application/json', muteHttpExceptions: true,
@@ -2085,7 +2111,14 @@ function cwcAddTaskLinkToEvent_(calendarId, r, taskId, dryRun) {
   if (code !== 200) throw new Error('calendar update HTTP ' + code + ' ' + text.slice(0, 200));
   const back = String(JSON.parse(text).description || '');
   if (back.indexOf(url) < 0) throw new Error('link did not read back on event "' + ev.summary + '"');
-  return {note: 'link added to event "' + ev.summary + '" (' + days.start + ')'};
+  return {note: (action === 'add' ? 'added to' : 'updated on') + ' event "' + ev.summary + '" (' + days.start + '): ' + shown};
+}
+
+/** The task lines written to the event: "<label>: <status>" then the task name (linked). */
+function cwcCalendarBlock_(info, url, html) {
+  if (!html) return info.label + ': ' + info.status + '\n' + info.title + '\n' + url;
+  const esc = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  return '<b>' + esc(info.label) + ': ' + esc(info.status) + '</b><br><a href="' + esc(url) + '">' + esc(info.title) + '</a>';
 }
 
 /* ===================== SCHEDULED END-TO-END RUN ===================== */
