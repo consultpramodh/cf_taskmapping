@@ -439,7 +439,7 @@ function tmig_assignGroups_(lines) {
 
 function tmig_groupNameOf_(line) {
   // First line of the description; Striven item names should stay short.
-  return tmig_clean_((line.description || line.itemName).split(/\r?\n/)[0]);
+  return tmig_clean_((line.description || line.itemName).split(/\r?\n/)[0]).replace(/\s+/g, ' ');
 }
 
 /** One proposal per distinct (name + components); repeats are merged. */
