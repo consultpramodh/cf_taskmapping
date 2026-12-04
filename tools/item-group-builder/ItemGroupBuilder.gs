@@ -21,11 +21,10 @@
  *   run tmig_rebuildProposalFromLinesSheet() to refresh the proposal tab.
  *
  * Step 2 (read only):  tmig_inspectItem(<id of an EXISTING item group>)
- *   Logs Striven's JSON for an existing Item Group, so the create payload can
- *   match Striven's real schema. Nothing is created by this file yet.
+ *   Logs Striven's JSON for an existing Item Group (schema reference).
  *
- * Every call here is a GET (plus the token request). Nothing is written to
- * Striven.
+ * Steps 1-3 only read. Step 4 (create) writes to Striven and is switched off
+ * until script property TMIG_ALLOW_CREATE = YES - see the Create section.
  */
 
 const TMIG = {
@@ -88,11 +87,24 @@ function tmig_previewFromSalesOrder(orderId) {
  */
 function tmig_rebuildProposalFromLinesSheet(linesSheetName) {
   const ss = tmig_spreadsheet_();
+  const sheet = tmig_linesSheet_(ss, linesSheetName);
+  const lines = tmig_readLinesSheet_(sheet);
+  const groups = tmig_buildProposal_(lines);
+  const name = sheet.getName().replace(/Lines$/, 'Proposed Groups');
+  tmig_writeProposalSheet_(ss, name, groups);
+  Logger.log('Proposed Item Groups: ' + groups.length + ' -> ' + ss.getUrl());
+  return groups.length;
+}
+
+function tmig_linesSheet_(ss, linesSheetName) {
   const sheet = linesSheetName
     ? ss.getSheetByName(linesSheetName)
     : ss.getSheets().filter(function(s) { return /Lines$/.test(s.getName()); })[0];
   if (!sheet) throw new Error('No "... Lines" tab found.');
+  return sheet;
+}
 
+function tmig_readLinesSheet_(sheet) {
   const values = sheet.getDataRange().getValues();
   const header = values.shift();
   const col = function(name) {
@@ -108,16 +120,13 @@ function tmig_rebuildProposalFromLinesSheet(linesSheetName) {
       description: tmig_clean_(r[col('Description')]),
       qty: r[col('Qty')],
       price: r[col('Price')],
+      locationId: header.indexOf('Inventory Location ID') >= 0 ? tmig_clean_(r[col('Inventory Location ID')]) : '',
       isHeader: String(r[col('Is Header')]).toUpperCase() === 'TRUE',
       groupName: tmig_clean_(r[col('Group Name')])
     };
   });
 
-  const groups = tmig_buildProposal_(lines);
-  const name = sheet.getName().replace(/Lines$/, 'Proposed Groups');
-  tmig_writeProposalSheet_(ss, name, groups);
-  Logger.log('Proposed Item Groups: ' + groups.length + ' -> ' + ss.getUrl());
-  return groups.length;
+  return lines;
 }
 
 /** Run-button wrapper: the existing "Venting Package" Item Group on SO 29267. */
@@ -135,6 +144,198 @@ function tmig_inspectItem(itemId) {
   const item = tmig_get_('/v1/items/' + id);
   Logger.log(JSON.stringify(item, null, 2));
   return item;
+}
+
+/* ------------------------------------------------------------------ */
+/* Create (writes to Striven - guarded)                                */
+/* ------------------------------------------------------------------ */
+/*
+ * Step 3: tmig_planItemGroupCreation()      read only. Builds the "Create
+ *         Plan" tab from the Lines tab and checks Striven for items that
+ *         already use each name. Edit Create? / Name / Item Number there.
+ * Step 4: set script property TMIG_ALLOW_CREATE = YES, then
+ *         tmig_createFirstItemGroupOnly()   creates ONE group, reads it back.
+ *         Check it in Striven, then
+ *         tmig_createAllPlannedItemGroups() creates the remaining rows.
+ * Rows that already have a Created Item ID, or whose name already exists in
+ * Striven, are never created again. Delete TMIG_ALLOW_CREATE when finished.
+ */
+
+const TMIG_PLAN_SHEET = 'Create Plan';
+const TMIG_PLAN_HEADER = ['Create?', 'New Item Group Name', 'Item Number',
+  'Components (JSON)', 'Component Summary', 'Existing Striven Match', 'Note',
+  'Status', 'Created Item ID'];
+const TMIG_ITEM_TYPE_ITEM_GROUP = 5; // from GET /v1/items/42686
+
+function tmig_planItemGroupCreation(linesSheetName) {
+  const ss = tmig_spreadsheet_();
+  const lines = tmig_readLinesSheet_(tmig_linesSheet_(ss, linesSheetName));
+  const groups = tmig_buildProposal_(lines).filter(function(g) { return g.components.length; });
+  if (!groups.length) throw new Error('No combinations with items found on the Lines tab.');
+
+  const rows = groups.map(function(g) {
+    let match = '';
+    try {
+      const found = tmig_findItemsByName_(g.name);
+      match = found.length
+        ? found.map(function(i) { return i.id + ' - ' + i.name; }).join('; ')
+        : 'none';
+    } catch (err) {
+      match = 'CHECK FAILED: ' + String(err.message || err).slice(0, 300);
+    }
+    const components = g.components.map(function(c) {
+      return { itemId: Number(c.itemId), name: c.itemName, qty: Number(c.qty) || 1,
+        price: Number(c.price) || 0, locationId: c.locationId ? Number(c.locationId) : null };
+    });
+    const exists = match !== 'none' && match.indexOf('CHECK FAILED') !== 0;
+    const duplicate = /^Same items as/.test(g.note);
+    return [exists || duplicate ? 'NO' : 'YES', g.name, g.name,
+      JSON.stringify(components),
+      components.map(function(c) { return c.qty + ' x ' + c.name; }).join('\n'),
+      match, g.note, exists ? 'EXISTS - skipped' : 'PLANNED', ''];
+  });
+
+  const sheet = tmig_resetSheet_(ss, TMIG_PLAN_SHEET);
+  sheet.getRange(1, 1, 1, TMIG_PLAN_HEADER.length).setValues([TMIG_PLAN_HEADER]).setFontWeight('bold');
+  sheet.getRange(2, 1, rows.length, TMIG_PLAN_HEADER.length).setValues(rows);
+  sheet.setFrozenRows(1);
+  sheet.getRange(2, 1, rows.length, 3).setBackground('#fff8e1');
+  Logger.log('Planned ' + rows.length + ' Item Groups -> ' + ss.getUrl());
+  return rows.length;
+}
+
+function tmig_createFirstItemGroupOnly() {
+  return tmig_createPlanned_(1);
+}
+
+function tmig_createAllPlannedItemGroups() {
+  return tmig_createPlanned_(Infinity);
+}
+
+function tmig_createPlanned_(limit) {
+  if (PropertiesService.getScriptProperties().getProperty('TMIG_ALLOW_CREATE') !== 'YES') {
+    throw new Error('Creating is switched off. Set script property TMIG_ALLOW_CREATE = YES first.');
+  }
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) throw new Error('Another create run is in progress.');
+  try {
+    const ss = tmig_spreadsheet_();
+    const sheet = ss.getSheetByName(TMIG_PLAN_SHEET);
+    if (!sheet) throw new Error('Run tmig_planItemGroupCreation first.');
+    const values = sheet.getDataRange().getValues();
+    const header = values.shift();
+    const col = function(name) {
+      const i = header.indexOf(name);
+      if (i < 0) throw new Error('Create Plan is missing column: ' + name);
+      return i;
+    };
+
+    let created = 0;
+    for (let r = 0; r < values.length && created < limit; r++) {
+      const row = values[r];
+      const rowNo = r + 2;
+      const setStatus = function(text, id) {
+        sheet.getRange(rowNo, col('Status') + 1).setValue(text);
+        if (id) sheet.getRange(rowNo, col('Created Item ID') + 1).setValue(id);
+        SpreadsheetApp.flush();
+      };
+      if (String(row[col('Create?')]).toUpperCase() !== 'YES') continue;
+      if (tmig_clean_(row[col('Created Item ID')])) continue;
+
+      const name = tmig_clean_(row[col('New Item Group Name')]);
+      const itemNumber = tmig_clean_(row[col('Item Number')]) || name;
+      if (!name) { setStatus('SKIPPED - no name'); continue; }
+
+      // Fresh duplicate check right before writing.
+      let existing;
+      try {
+        existing = tmig_findItemsByName_(name).concat(
+          itemNumber !== name ? tmig_findItemsByName_(itemNumber) : []);
+      } catch (err) {
+        setStatus('NOT CREATED - name check failed: ' + String(err.message || err).slice(0, 200));
+        continue;
+      }
+      if (existing.length) {
+        setStatus('EXISTS - skipped (' + existing[0].id + ')', existing[0].id);
+        continue;
+      }
+
+      const components = JSON.parse(row[col('Components (JSON)')] || '[]');
+      if (!components.length) { setStatus('SKIPPED - no components'); continue; }
+
+      const payload = {
+        name: name,
+        itemNumber: itemNumber,
+        itemType: { id: TMIG_ITEM_TYPE_ITEM_GROUP },
+        taxable: true,
+        price: 0,
+        cost: 0,
+        active: true,
+        groupItems: components.map(function(c) {
+          return {
+            item: { id: c.itemId },
+            qty: c.qty,
+            price: c.price,
+            inventoryLocation: c.locationId ? { id: c.locationId } : null
+          };
+        })
+      };
+
+      let response;
+      try {
+        response = tmig_send_('post', '/v1/items', payload);
+      } catch (err) {
+        setStatus('FAILED - ' + String(err.message || err).slice(0, 400));
+        continue;
+      }
+      const newId = tmig_idFromResponse_(response);
+      created++;
+      if (!newId) {
+        setStatus('CREATED? - no ID returned: ' + JSON.stringify(response).slice(0, 300));
+        continue;
+      }
+
+      // Read back and verify the components landed.
+      const check = tmig_get_('/v1/items/' + newId) || {};
+      const got = (check.groupItems || []).map(function(g) {
+        return (g.item && g.item.id) + 'x' + g.qty;
+      }).sort().join('|');
+      const want = components.map(function(c) { return c.itemId + 'x' + c.qty; }).sort().join('|');
+      setStatus(got === want ? 'CREATED + VERIFIED' : 'CREATED - components differ: ' + got, newId);
+      Logger.log('Created ' + newId + ' ' + name);
+    }
+    Logger.log('Created ' + created + ' Item Group(s). ' + ss.getUrl());
+    return created;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** Exact (case-insensitive) name or item number matches among Striven items. */
+function tmig_findItemsByName_(name) {
+  const json = tmig_send_('post', '/v1/items/search', {
+    Name: name, PageIndex: 0, PageSize: 100
+  });
+  const list = Array.isArray(json) ? json
+    : (json && (json.data || json.Data || json.items || json.Items)) || [];
+  if (!Array.isArray(list)) throw new Error('Unexpected search response: ' + JSON.stringify(json).slice(0, 200));
+  const target = tmig_clean_(name).toLowerCase();
+  return list.filter(function(i) {
+    return [i.name, i.Name, i.itemNumber, i.ItemNumber].some(function(v) {
+      return tmig_clean_(v).toLowerCase() === target;
+    });
+  }).map(function(i) {
+    return { id: i.id || i.Id, name: i.name || i.Name };
+  });
+}
+
+function tmig_idFromResponse_(response) {
+  if (typeof response === 'number') return response;
+  if (/^\d+$/.test(tmig_clean_(response))) return Number(response);
+  if (response && typeof response === 'object') {
+    return Number(tmig_first_(response, ['id', 'Id', 'itemId', 'ItemId'])) || 0;
+  }
+  return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -190,6 +391,7 @@ function tmig_normalizeLine_(raw, index) {
     description: tmig_clean_(tmig_first_(raw, ['description', 'Description'])),
     qty: tmig_first_(raw, ['qty', 'Qty', 'quantity', 'Quantity']),
     price: tmig_first_(raw, ['price', 'Price', 'unitPrice', 'UnitPrice']),
+    locationId: tmig_clean_(tmig_first_(tmig_objOf_(tmig_first_(raw, ['inventoryLocation', 'InventoryLocation'])), ['id', 'Id'])),
     typeName: typeName,
     isHeader: false,
     groupName: ''
@@ -302,10 +504,10 @@ function tmig_resetSheet_(ss, name) {
 function tmig_writeLinesSheet_(ss, name, lines) {
   const sheet = tmig_resetSheet_(ss, name);
   const header = ['Line #', 'Line ID', 'Parent Line ID', 'Item ID', 'Item Name',
-    'Description', 'Qty', 'Price', 'Line Type', 'Is Header', 'Group Name'];
+    'Description', 'Qty', 'Price', 'Line Type', 'Inventory Location ID', 'Is Header', 'Group Name'];
   const rows = lines.map(function(l) {
     return [l.lineNo, l.lineId, l.parentLineId, l.itemId, l.itemName,
-      l.description, l.qty, l.price, l.typeName, l.isHeader, l.groupName];
+      l.description, l.qty, l.price, l.typeName, l.locationId, l.isHeader, l.groupName];
   });
   sheet.getRange(1, 1, 1, header.length).setValues([header]).setFontWeight('bold');
   if (rows.length) sheet.getRange(2, 1, rows.length, header.length).setValues(rows);
@@ -387,6 +589,22 @@ function tmig_get_(path) {
     throw new Error('Striven GET ' + path + ' failed HTTP ' + code + ': ' + text.slice(0, 600));
   }
   return text ? JSON.parse(text) : null;
+}
+
+function tmig_send_(method, path, body) {
+  const response = UrlFetchApp.fetch(TMIG.API_BASE + path, {
+    method: method,
+    headers: { Authorization: 'Bearer ' + tmig_token_(), Accept: 'application/json' },
+    contentType: 'application/json',
+    payload: JSON.stringify(body),
+    muteHttpExceptions: true
+  });
+  const code = response.getResponseCode();
+  const text = response.getContentText();
+  if (code < 200 || code >= 300) {
+    throw new Error('Striven ' + method.toUpperCase() + ' ' + path + ' failed HTTP ' + code + ': ' + text.slice(0, 600));
+  }
+  try { return text ? JSON.parse(text) : null; } catch (err) { return text; }
 }
 
 /* ------------------------------------------------------------------ */
