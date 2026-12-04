@@ -513,6 +513,15 @@ function cwcVerifyRow_(r, ctx) {
     const rel = keys.some(k => k && (' ' + blob + ' ').indexOf(' ' + cwcNormalize_(k) + ' ') >= 0 || (/^\d+$/.test(k) && blob.indexOf(k) >= 0));
     if (rel) { const t = cwcTaskSummary_(id, found[id].title, detail); t.detail = detail; tasks.push(t); }
   }
+  // Nothing by SO number / address in task titles: the job's tasks may carry the Sales
+  // Order only in their Sales Order field, under a title like "Sharon Gun Club". Look up
+  // the Sales Order's customer, search tasks by that name (and by the customer name at the
+  // start of the calendar title) and keep only tasks whose Sales Order IS this SO number.
+  let soInfo = null;
+  if (!tasks.length && sos.length) {
+    soInfo = cwcJobTasksBySalesOrder_(sos, calText, ctx);
+    soInfo.tasks.forEach(t => tasks.push(t));
+  }
   // Each contractor's work belongs on a specific task type (Steve: Custom Work,
   // Jamie: Wood Installation). Other tasks for the job (e.g. the install) are shown
   // for reference but do not count.
@@ -540,7 +549,7 @@ function cwcVerifyRow_(r, ctx) {
   if (!req.length) {
     return cwcAuditRow_(others, 'NO ' + label + ' task', 'n/a',
       (tasks.length ? 'ACTION: create a ' + label + ' task' : 'NOT FOUND: no Striven task matches') +
-      ' for SO ' + (sos.join(', ') || '-') + ' / ' + (addresses.join(', ') || '-') + '.' + otherNote);
+      ' for SO ' + (sos.join(', ') || '-') + ' / ' + (addresses.join(', ') || '-') + '.' + otherNote + (soInfo && !tasks.length ? ' ' + soInfo.note : ''));
   }
   tasks.length = 0; req.forEach(t => tasks.push(t));
   // Attachments on the task, compared with the files in the contractor's email.
@@ -571,6 +580,40 @@ function cwcVerifyRow_(r, ctx) {
   else if (tasks[0].isDone) verdict = 'ACTION: task is already marked "' + tasks[0].status + '" but was not updated after the contractor\'s email. Add the email\'s photos/invoice to the task (or confirm they were added earlier).';
   else verdict = 'ACTION: task exists but is still "' + tasks[0].status + '". Mark it complete and add the photos/invoice.';
   return cwcAuditRow_(tasks, 'YES: ' + label + (tasks.length > 1 ? ' (' + tasks.length + ')' : ''), verdicts.join('\n'), verdict + otherNote);
+}
+
+/**
+ * Tasks linked to the job's Sales Order (by the task's Sales Order field, not its title).
+ * Searches task titles by the Sales Order's customer name and by the customer name at the
+ * start of the calendar title, and keeps only tasks whose Sales Order number is one of sos.
+ * Read-only. Returns {tasks, note}; note says what was found in Striven for the SO.
+ */
+function cwcJobTasksBySalesOrder_(sos, calText, ctx) {
+  const names = [], seen = [];
+  for (const so of sos.slice(0, 3)) {
+    const res = cwcStriven_('post', 'v1/sales-orders/search', {Number: so, PageIndex: 0, PageSize: 20}, ctx);
+    if (res.code !== 200) { seen.push('SO ' + so + ': Sales Order search HTTP ' + res.code); continue; }
+    const hits = (cwcList_(res.json) || []).filter(o => String(o.Number !== undefined ? o.Number : o.number).replace(/^\D*/, '') === so);
+    if (!hits.length) { seen.push('SO ' + so + ' is not in Striven'); continue; }
+    hits.forEach(o => { const c = o.Customer || o.customer || {}; const nm = c.Name || c.name; if (nm) names.push(String(nm)); });
+    seen.push('SO ' + so + ' is in Striven (customer ' + (cwcUnique_(hits.map(o => (o.Customer || o.customer || {}).Name || (o.Customer || o.customer || {}).name)).join(', ') || '?') + ')');
+  }
+  String(calText || '').split('\n').forEach(l => {
+    const first = l.split(' | ')[0].split(/\s+-\s+/)[0].trim();
+    if (first.length >= 4 && !/\d{4,}/.test(first)) names.push(first);
+  });
+  const out = [];
+  for (const name of cwcUnique_(names).slice(0, 3)) {
+    for (const hit of cwcStrivenSearch_(name, ctx).slice(0, 30)) {
+      if (out.some(t => t.id === hit.id)) continue;
+      const d = cwcStrivenTask_(hit.id, ctx) || {};
+      if (sos.indexOf(cwcSoOf_(d).number) < 0) continue;     // must be THIS job's Sales Order
+      const t = cwcTaskSummary_(hit.id, hit.title, d); t.detail = d; out.push(t);
+    }
+  }
+  return {tasks: out, note: seen.join('; ') + (seen.length ? '; ' : '') + 'no task has this Sales Order' +
+    (names.length ? ' (searched task titles for ' + cwcUnique_(names).slice(0, 3).join(', ') + ')' : '') +
+    '. Nothing to copy from: create the first task for this job in Striven, then run Verify.'};
 }
 
 function cwcAuditRow_(tasks, created, updated, verdict) {
@@ -2163,7 +2206,8 @@ function contractorCalendarBackfillLive() {
  *   2. else events carrying the task's SO number (title, description or location);
  *   3. else events whose title/location contain the task's street address;
  *   several matches -> only those overlapping the task's start..due dates; still not
- *   exactly one -> skipped and listed. An event matched by two tasks is skipped for both.
+ *   exactly one -> skipped and listed, unless they all have the same title (a job booked
+ *   as one event per day), in which case each of those events gets the lines. An event matched by two tasks is skipped for both.
  * Done tasks are remembered (cwcCalTask:<task id>), so if the 6-minute limit stops a run,
  * running it again continues where it stopped. Full report: View > Execution log.
  */
@@ -2236,20 +2280,24 @@ function contractorCalendarBackfill(opts) {
         }
         if (hits.length > 1) { const close = hits.filter(ev => near(ev, t)); if (close.length) hits = close; }
         const label = 'Task ' + t.id + ' "' + t.title + '" (' + t.status + ')';
-        if (hits.length !== 1) {
+        // A job booked as one event per day (same title on each day): all those events get the lines.
+        const sameJob = hits.length > 1 && hits.length <= 10 && cwcUnique_(hits.map(ev => String(ev.summary || '').trim().toLowerCase())).length === 1;
+        if (hits.length !== 1 && !sameJob) {
           counts.skipped++;
           lines.push(label + ': SKIPPED, ' + (hits.length ? hits.length + ' events match by ' + how + ' (' + hits.slice(0, 4).map(cwcEventLabel_).join('; ') + ')' : 'no event found (SO ' + (t.so.join('/') || '-') + ', address ' + (t.street || '-') + ')'));
           continue;
         }
-        plan.push({t: t, ev: hits[0], how: how, label: label});
-        (byEvent[hits[0].id] = byEvent[hits[0].id] || []).push(t.id);
+        hits.forEach(ev => {
+          plan.push({t: t, ev: ev, how: how + (sameJob ? ', ' + hits.length + ' days of the same job' : ''), label: label});
+          (byEvent[ev.id] = byEvent[ev.id] || []).push(t.id);
+        });
       }
       // 5. Write (or preview).
       for (const p of plan) {
         const shared = byEvent[p.ev.id];
         if (shared.length > 1) { counts.skipped++; lines.push(p.label + ': SKIPPED, event ' + cwcEventLabel_(p.ev) + ' also matches task(s) ' + shared.filter(x => x !== p.t.id).join(', ')); continue; }
         const info = {label: c.calLabel || (c.taskType + ' Task'), status: p.t.status, title: p.t.title};
-        const key = 'cwcCalTask:' + p.t.id, sig = [p.t.id, info.status, info.title, p.ev.id].join('|');
+        const key = 'cwcCalTask:' + p.t.id + ':' + p.ev.id, sig = [p.t.id, info.status, info.title, p.ev.id].join('|');
         if (props.getProperty(key) === sig) { counts.same++; continue; }
         if (cal.readOnly) { counts.skipped++; lines.push(p.label + ': matches ' + cwcEventLabel_(p.ev) + ' by ' + p.how + ', but the calendar is read-only'); continue; }
         if (Date.now() > deadline) { counts.left++; continue; }
