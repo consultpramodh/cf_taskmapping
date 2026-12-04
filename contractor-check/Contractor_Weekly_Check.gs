@@ -124,6 +124,8 @@ function cwcContractorMenu_(ui) {
     .addItem('4. Complete contractor tasks (Done, dates, requested by, files)', 'contractorCompleteTasks')
     .addItem('5a. Calendar links: DRY RUN for selected tracker rows (no changes)', 'contractorCalendarLinksDryRun')
     .addItem('5b. Calendar links: add for selected tracker rows', 'contractorCalendarLinksSelected')
+    .addItem('5c. Calendar links, ONE-TIME for all existing tasks: DRY RUN (no changes)', 'contractorCalendarBackfillDryRun')
+    .addItem('5d. Calendar links, ONE-TIME for all existing tasks: add', 'contractorCalendarBackfillLive')
     .addSeparator()
     .addItem('Run automation now (Steve + Jamie)', 'contractorAutoRun')
     .addItem('Check Striven setup only (no changes)', 'contractorPreflightReport')
@@ -2044,7 +2046,6 @@ function contractorLinkTasksOnCalendar(opts) {
  * Returns {note, skip?, readOnly?}; throws on unexpected API errors.
  */
 function cwcAddTaskLinkToEvent_(calendarId, r, taskId, dryRun, info) {
-  const url = CWC.strivenTaskUrl.replace('{id}', taskId);
   info = info || {label: 'Striven Task', status: '?', title: 'Task ' + taskId};
   const titles = cwcUnique_(String(r[11] || '').split('\n').map(l => l.split(' | ')[0].trim()));
   if (!titles.length) return {skip: true, note: 'no calendar event matched this email'};
@@ -2067,7 +2068,20 @@ function cwcAddTaskLinkToEvent_(calendarId, r, taskId, dryRun, info) {
     return {readOnly: true, note: 'this account has "' + role + '" access to calendar ' + calendarId + ', so links cannot be added there'};
   const hits = (body.items || []).filter(it => it.status !== 'cancelled' && String(it.summary || '').trim() === titles[0]);
   if (hits.length !== 1) return {skip: true, note: (hits.length ? hits.length + ' events' : 'no event') + ' titled "' + titles[0] + '" on ' + days.start + (days.end !== days.start ? ' to ' + days.end : '') + '; add the link by hand'};
-  const ev = hits[0], desc = String(ev.description || '');
+  return cwcWriteTaskBlock_(calendarId, hits[0], taskId, dryRun, info, days.start);
+}
+
+/**
+ * Writes this script's task lines on one calendar event (description only, no
+ * notifications, If-Match on the etag). ev is an item from the Calendar API events list.
+ * Returns {note, skip?, readOnly?}; throws on unexpected API errors.
+ */
+function cwcWriteTaskBlock_(calendarId, ev, taskId, dryRun, info, dayLabel) {
+  const url = CWC.strivenTaskUrl.replace('{id}', taskId);
+  const base = 'https://www.googleapis.com/calendar/v3/calendars/' + encodeURIComponent(calendarId) + '/events';
+  const auth = {Authorization: 'Bearer ' + ScriptApp.getOAuthToken()};
+  const desc = String(ev.description || '');
+  dayLabel = dayLabel || String((ev.start && (ev.start.dateTime || ev.start.date)) || '').slice(0, 10);
   const other = cwcUnique_((desc.match(/TaskID=(\d+)/g) || []).map(x => x.slice(7))).filter(x => x !== String(taskId))[0];
   if (other) return {skip: true, note: 'event "' + ev.summary + '" already links to Striven task ' + other + '; left as it is, check which task is right'};
   // The block this script writes (and the one-line form of the first version):
@@ -2095,7 +2109,7 @@ function cwcAddTaskLinkToEvent_(calendarId, r, taskId, dryRun, info) {
   }
   const shown = info.label + ': ' + info.status + ' / ' + info.title;
   if (dryRun) {
-    const when = (ev.start && (ev.start.dateTime || ev.start.date)) || days.start;
+    const when = (ev.start && (ev.start.dateTime || ev.start.date)) || dayLabel;
     const tail = (found ? desc.replace(found[0], ' ') : desc).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
     return {note: 'WOULD ' + (action === 'add' ? 'add to' : 'update the task lines on') + ' event "' + ev.summary + '" (' + String(when).slice(0, 16) + '):' +
       '\n     ' + info.label + ': ' + info.status + '\n     ' + info.title + '  (linked to task ' + id + ')' +
@@ -2111,7 +2125,7 @@ function cwcAddTaskLinkToEvent_(calendarId, r, taskId, dryRun, info) {
   if (code !== 200) throw new Error('calendar update HTTP ' + code + ' ' + text.slice(0, 200));
   const back = String(JSON.parse(text).description || '');
   if (back.indexOf(url) < 0) throw new Error('link did not read back on event "' + ev.summary + '"');
-  return {note: (action === 'add' ? 'added to' : 'updated on') + ' event "' + ev.summary + '" (' + days.start + '): ' + shown};
+  return {note: (action === 'add' ? 'added to' : 'updated on') + ' event "' + ev.summary + '" (' + dayLabel + '): ' + shown};
 }
 
 /** The task lines written to the event: "<label>: <status>" then the task name (linked). */
@@ -2119,6 +2133,164 @@ function cwcCalendarBlock_(info, url, html) {
   if (!html) return info.label + ': ' + info.status + '\n' + info.title + '\n' + url;
   const esc = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   return '<b>' + esc(info.label) + ': ' + esc(info.status) + '</b><br><a href="' + esc(url) + '">' + esc(info.title) + '</a>';
+}
+
+/* ============ CALENDAR: ONE-TIME LINKS FOR ALL EXISTING TASKS ============ */
+
+/** Menu: one-time run, DRY RUN. Shows which event every existing task would be linked to. Changes nothing. */
+function contractorCalendarBackfillDryRun() {
+  cwcTryAlert_(contractorCalendarBackfill({dryRun: true}).summary);
+}
+/** Menu: one-time run, LIVE. Adds the task lines to every matched event; asks first when run from the menu. */
+function contractorCalendarBackfillLive() {
+  let ui = null;
+  try { ui = SpreadsheetApp.getUi(); } catch (e) {}
+  if (ui && ui.alert('Add Striven task links to calendar events',
+      'This adds the task lines to the calendar event of EVERY existing ' +
+      CWC.contractors.map(c => c.taskType).join(' / ') + ' task it can match to exactly one event.\n' +
+      'Only event descriptions change; no one is notified. Run the dry run first.\n\nContinue?',
+      ui.ButtonSet.YES_NO) !== ui.Button.YES) return;
+  cwcTryAlert_(contractorCalendarBackfill({dryRun: false}).summary);
+}
+
+/**
+ * ONE-TIME: links every existing Striven task of each contractor's task type (Kawartha:
+ * Wood Fireplace Installation, Steve: Custom Work) to its event on that contractor's calendar,
+ * whether or not the job's email is on the tracker. Same lines and same safety as step 6
+ * (description only, sendUpdates=none, If-Match, events linking another task left alone).
+ * Matching, never guessed:
+ *   1. an event whose description already links to the task;
+ *   2. else events carrying the task's SO number (title, description or location);
+ *   3. else events whose title/location contain the task's street address;
+ *   several matches -> only those overlapping the task's start..due dates; still not
+ *   exactly one -> skipped and listed. An event matched by two tasks is skipped for both.
+ * Done tasks are remembered (cwcCalTask:<task id>), so if the 6-minute limit stops a run,
+ * running it again continues where it stopped. Full report: View > Execution log.
+ */
+function contractorCalendarBackfill(opts) {
+  opts = (opts && typeof opts === 'object' && !opts.triggerUid) ? opts : {};
+  const dryRun = opts.dryRun !== false;
+  const deadline = Date.now() + 270000;
+  const props = PropertiesService.getScriptProperties();
+  const lines = [], counts = {done: 0, same: 0, skipped: 0, failed: 0, left: 0};
+  cwcAcquire_();
+  try {
+    const ctx = {auth: {token: null}, search: Object.create(null), task: Object.create(null), v1: Object.create(null)};
+    for (const c of CWC.contractors) {
+      const head = c.name + ' (' + c.taskType + ', calendar ' + c.calendarId + ')';
+      const model = cwcStrivenTask_(String(c.exampleTaskId), ctx);
+      if (!model || !model.type) { lines.push(head + ': model task ' + c.exampleTaskId + ' not readable; skipped'); continue; }
+      // 1. Every task of this type.
+      const ids = [];
+      for (let page = 0; page < 40; page++) {
+        const res = cwcStriven_('post', 'v2/tasks/search', {PageIndex: page, PageSize: 100}, ctx);
+        if (res.code !== 200) throw new Error('Striven task search HTTP ' + res.code);
+        const data = cwcList_(res.json) || [];
+        data.filter(t => t.type && t.type.id === model.type.id).forEach(t => ids.push(String(t.id)));
+        if (data.length < 100) break;
+      }
+      // 2. Task details (SO, street, dates, status, title).
+      const tasks = [];
+      for (const id of cwcUnique_(ids)) {
+        if (Date.now() > deadline) { counts.left++; continue; }
+        let t = null;
+        try { t = cwcStrivenTask_(id, ctx); } catch (e) { counts.failed++; lines.push('Task ' + id + ': ERROR reading it from Striven: ' + (e && e.message || e)); continue; }
+        if (!t) continue;
+        const title = String(t.title || '');
+        const so = cwcUnique_([String((t.salesOrder && t.salesOrder.number) || '').replace(/^\D*/, '')].concat(cwcOrders_(title))).filter(x => /^\d{4,9}$/.test(x));
+        // Street from the title ("SO#… - Name - 12 Main St, City"), else the task's location.
+        let street = (title.split(/\s+-\s+/).filter(x => /^\d{1,5}\s+\S/.test(x.trim()))[0] || '').split(',')[0].trim();
+        if (!street) {
+          const v1 = cwcStrivenV1Task_(id, ctx) || {};
+          street = String(v1.locationName || '').replace(/^[^-]*-\s*/, '').split(',')[0].trim();
+          if (!/^\d/.test(street)) street = '';
+        }
+        tasks.push({id: id, title: title || ('Task ' + id), status: String((t.status && t.status.name) || '?'), so: so, street: street,
+          start: cwcDate_(t.startDateTime), due: cwcDate_(t.dueDateTime) || cwcDate_(t.startDateTime)});
+      }
+      if (!tasks.length) { lines.push(head + ': no tasks of this type'); continue; }
+      // 3. The calendar's events around those tasks (one read; with id, etag and description).
+      const dates = tasks.map(t => t.start).filter(Boolean).map(d => d.getTime());
+      const now = Date.now(), from = new Date(Math.max(Math.min.apply(null, dates.concat([now])) - 90 * 86400000, now - 3 * 365 * 86400000));
+      const to = new Date(Math.max.apply(null, dates.concat([now])) + 90 * 86400000);
+      const cal = cwcListCalendarEvents_(c.calendarId, from, to);
+      if (cal.error) { lines.push(head + ': ' + cal.error + '; ' + tasks.length + ' tasks skipped'); counts.skipped += tasks.length; continue; }
+      if (cal.readOnly) lines.push(head + ': this account has "' + cal.role + '" access, so links cannot be added' + (dryRun ? ' (matches shown anyway)' : '; skipped'));
+      const events = cal.items;
+      // 4. Match each task to one event.
+      const near = (ev, t) => {
+        if (!t.start) return false;
+        const s = new Date((ev.start && (ev.start.dateTime || ev.start.date)) || 0).getTime();
+        const e = new Date((ev.end && (ev.end.dateTime || ev.end.date)) || s).getTime();
+        return s <= t.due.getTime() + 86400000 && e >= t.start.getTime() - 86400000;
+      };
+      const plan = [], byEvent = {};
+      for (const t of tasks) {
+        let hits = events.filter(ev => new RegExp('TaskID=' + t.id + '\\b').test(String(ev.description || '')));
+        let how = 'already linked';
+        if (!hits.length && t.so.length) { hits = events.filter(ev => cwcOrders_([ev.summary, ev.description, ev.location].join(' ')).some(n => t.so.indexOf(n) >= 0)); how = 'SO ' + t.so.join('/'); }
+        if (!hits.length && t.street) {
+          const n = cwcNormalize_(t.street);
+          hits = events.filter(ev => (' ' + cwcNormalize_((ev.location || '') + ' ' + (ev.summary || '')) + ' ').indexOf(' ' + n + ' ') >= 0);
+          how = 'address ' + t.street;
+        }
+        if (hits.length > 1) { const close = hits.filter(ev => near(ev, t)); if (close.length) hits = close; }
+        const label = 'Task ' + t.id + ' "' + t.title + '" (' + t.status + ')';
+        if (hits.length !== 1) {
+          counts.skipped++;
+          lines.push(label + ': SKIPPED, ' + (hits.length ? hits.length + ' events match by ' + how + ' (' + hits.slice(0, 4).map(cwcEventLabel_).join('; ') + ')' : 'no event found (SO ' + (t.so.join('/') || '-') + ', address ' + (t.street || '-') + ')'));
+          continue;
+        }
+        plan.push({t: t, ev: hits[0], how: how, label: label});
+        (byEvent[hits[0].id] = byEvent[hits[0].id] || []).push(t.id);
+      }
+      // 5. Write (or preview).
+      for (const p of plan) {
+        const shared = byEvent[p.ev.id];
+        if (shared.length > 1) { counts.skipped++; lines.push(p.label + ': SKIPPED, event ' + cwcEventLabel_(p.ev) + ' also matches task(s) ' + shared.filter(x => x !== p.t.id).join(', ')); continue; }
+        const info = {label: c.calLabel || (c.taskType + ' Task'), status: p.t.status, title: p.t.title};
+        const key = 'cwcCalTask:' + p.t.id, sig = [p.t.id, info.status, info.title, p.ev.id].join('|');
+        if (props.getProperty(key) === sig) { counts.same++; continue; }
+        if (cal.readOnly) { counts.skipped++; lines.push(p.label + ': matches ' + cwcEventLabel_(p.ev) + ' by ' + p.how + ', but the calendar is read-only'); continue; }
+        if (Date.now() > deadline) { counts.left++; continue; }
+        try {
+          const res = cwcWriteTaskBlock_(c.calendarId, p.ev, p.t.id, dryRun, info);
+          if (res.skip || res.readOnly) { counts.skipped++; lines.push(p.label + ': SKIPPED, ' + res.note); continue; }
+          if (/\(no change\)|written by hand/.test(res.note)) counts.same++; else counts.done++;
+          if (!dryRun) props.setProperty(key, sig);
+          lines.push(p.label + ' [matched by ' + p.how + ']: ' + res.note);
+        } catch (e) { counts.failed++; lines.push(p.label + ': ERROR ' + (e && e.message || e)); }
+      }
+    }
+  } finally { cwcRelease_(); }
+  const summary = (dryRun ? 'ONE-TIME calendar links, DRY RUN (nothing was changed): ' + counts.done + ' events would get task lines'
+                          : 'ONE-TIME calendar links: ' + counts.done + ' events updated') +
+    ', ' + counts.same + ' already up to date, ' + counts.skipped + ' skipped, ' + counts.failed + ' errors' +
+    (counts.left ? '. STOPPED at the time limit with ' + counts.left + ' tasks left: run it again to continue' : '') +
+    '.\nFull list: Extensions > Apps Script > Executions (or View > Execution log).\n\n' + lines.join('\n');
+  for (let i = 0; i < summary.length; i += 7000) Logger.log(summary.slice(i, i + 7000));
+  return {summary: summary, counts: counts};
+}
+
+/** All events of a calendar in a window, through the Calendar API: {items, role, readOnly, error}. */
+function cwcListCalendarEvents_(calendarId, from, to) {
+  const items = [];
+  let pageToken = '', role = '';
+  do {
+    const res = UrlFetchApp.fetch('https://www.googleapis.com/calendar/v3/calendars/' + encodeURIComponent(calendarId) + '/events' +
+      '?singleEvents=true&maxResults=2500&timeMin=' + encodeURIComponent(from.toISOString()) + '&timeMax=' + encodeURIComponent(to.toISOString()) +
+      (pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : ''),
+      {headers: {Authorization: 'Bearer ' + ScriptApp.getOAuthToken()}, muteHttpExceptions: true});
+    if (res.getResponseCode() !== 200) return {items: [], error: 'calendar not readable (HTTP ' + res.getResponseCode() + ')'};
+    const body = JSON.parse(res.getContentText());
+    role = role || String(body.accessRole || '');
+    (body.items || []).filter(it => it.status !== 'cancelled').forEach(it => items.push(it));
+    pageToken = body.nextPageToken || '';
+  } while (pageToken);
+  return {items: items, role: role, readOnly: !!role && role !== 'owner' && role !== 'writer'};
+}
+function cwcEventLabel_(ev) {
+  return '"' + (ev.summary || '(no title)') + '" ' + String((ev.start && (ev.start.dateTime || ev.start.date)) || '').slice(0, 10);
 }
 
 /* ===================== SCHEDULED END-TO-END RUN ===================== */
