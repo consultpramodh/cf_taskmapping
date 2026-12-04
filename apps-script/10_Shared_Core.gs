@@ -3409,7 +3409,8 @@ function tmv3_extractOrderNumberForVertical_(vertical, title, description, locat
   const locationText = tmv3_clean_(location);
 
   if (vertical === 'Install') {
-    return tmv3_extractLegacyInstallOrderNumber_(titleText + ' ' + descriptionText);
+    return tmv3_extractLegacyInstallOrderNumber_(titleText + ' ' + descriptionText) ||
+      tmv3_installBareSoNumber_(titleText);
   }
 
   if (vertical === 'Delivery') {
