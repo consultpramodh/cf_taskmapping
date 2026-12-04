@@ -2245,6 +2245,8 @@ function contractorCalendarBackfill(opts) {
         try { t = cwcStrivenTask_(id, ctx); } catch (e) { counts.failed++; lines.push('Task ' + id + ': ERROR reading it from Striven: ' + (e && e.message || e)); continue; }
         if (!t) continue;
         const title = String(t.title || '');
+        // A canceled task is never linked (it would also block the job's real task on the same event).
+        if (/cancel/i.test(String((t.status && t.status.name) || ''))) { counts.skipped++; lines.push('Task ' + id + ' "' + title + '": SKIPPED, task is ' + t.status.name); continue; }
         const so = cwcUnique_([String((t.salesOrder && t.salesOrder.number) || '').replace(/^\D*/, '')].concat(cwcOrders_(title))).filter(x => /^\d{4,9}$/.test(x));
         // Street from the title ("SO#… - Name - 12 Main St, City"), else the task's location.
         let street = (title.split(/\s+-\s+/).filter(x => /^\d{1,5}\s+\S/.test(x.trim()))[0] || '').split(',')[0].trim();
