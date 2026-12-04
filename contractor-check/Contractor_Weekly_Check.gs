@@ -1925,7 +1925,7 @@ function cwcListStrivenTaskEndpoints() {
  * onlyTaskIds: when not empty, the daily run (dry run or live) only handles these Striven
  *       task numbers, e.g. [20266, 19975]. Leave [] for all rows.
  */
-const CWC_CAL_LINKS = Object.freeze({mode: 'dryRun', onlyTaskIds: []});
+const CWC_CAL_LINKS = Object.freeze({mode: 'live', onlyTaskIds: []});
 
 /** Menu 5a: dry run for the rows selected on the tracker tab. Changes nothing. */
 function contractorCalendarLinksDryRun() {
