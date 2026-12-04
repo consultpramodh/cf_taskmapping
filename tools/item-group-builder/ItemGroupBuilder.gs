@@ -392,11 +392,7 @@ function tmig_planAddPackagesToSalesOrder(orderId) {
   const order = tmig_get_('/v1/sales-orders/' + id) || {};
   tmig_backupOrder_(ss, id, order);
 
-  const onOrder = {};
-  tmig_lineItemsOf_(order).forEach(function(l) {
-    const itemId = tmig_clean_(tmig_first_(tmig_objOf_(l.item), ['id']));
-    if (itemId) onOrder[itemId] = true;
-  });
+  const lineIds = tmig_lineItemsOf_(order).map(function(l) { return String(l.id); });
 
   const plan = ss.getSheetByName(TMIG_PLAN_SHEET);
   if (!plan) throw new Error('No Create Plan tab - create the Item Groups first.');
@@ -412,7 +408,7 @@ function tmig_planAddPackagesToSalesOrder(orderId) {
     const total = Math.round(components.reduce(function(sum, x) {
       return sum + (Number(x.price) || 0) * (Number(x.qty) || 1);
     }, 0) * 100) / 100;
-    const already = !!onOrder[groupId];
+    const already = tmig_appendedLineOnOrder_(id, groupId, lineIds);
     rows.push([already ? 'NO' : 'YES', groupId, r[c('New Item Group Name')],
       r[c('New Item Group Name')], 1, total, JSON.stringify(components),
       already ? 'ALREADY ON ORDER' : 'PLANNED']);
@@ -430,6 +426,17 @@ function tmig_planAddPackagesToSalesOrder(orderId) {
   return rows.length;
 }
 
+/**
+ * Read only. Builds exactly what tmig_addPackagesToSalesOrder29267 would save
+ * and logs it: lines to be appended and any existing line that must be
+ * pointed at a matching new Item Group. Nothing is written to Striven.
+ */
+function tmig_previewOrderSave29267() {
+  const plan = tmig_buildOrderSave_(29267, tmig_spreadsheet_());
+  tmig_logOrderSave_(plan);
+  return plan.toAdd.length;
+}
+
 function tmig_addPackagesToSalesOrder(orderId) {
   const id = tmig_orderIdOrDefault_(orderId);
   if (!TMIG_ALLOW_SO_UPDATE) {
@@ -439,90 +446,181 @@ function tmig_addPackagesToSalesOrder(orderId) {
   if (!lock.tryLock(5000)) throw new Error('Another update is in progress.');
   try {
     const ss = tmig_spreadsheet_();
-    const sheet = ss.getSheetByName(TMIG_SO_PLAN_SHEET);
-    if (!sheet) throw new Error('Run tmig_planAddPackagesToSalesOrder29267 first.');
-    const values = sheet.getDataRange().getValues();
-    const header = values.shift();
-    const c = function(n) {
-      const i = header.indexOf(n);
-      if (i < 0) throw new Error('SO Add Plan is missing column: ' + n);
-      return i;
-    };
+    const plan = tmig_buildOrderSave_(id, ss);
+    tmig_logOrderSave_(plan);
+    if (!plan.toAdd.length) { Logger.log('Nothing to add.'); return 0; }
+    tmig_backupOrder_(ss, id, plan.order);
 
-    // Fresh copy of the order right before writing; back it up again.
-    const order = tmig_get_('/v1/sales-orders/' + id) || {};
-    if (Number(tmig_first_(order, ['id', 'Id'])) !== id) throw new Error('Order ' + id + ' not returned.');
-    tmig_backupOrder_(ss, id, order);
-    const existing = tmig_lineItemsOf_(order);
-    const onOrder = {};
-    existing.forEach(function(l) { if (l.item && l.item.id) onOrder[String(l.item.id)] = true; });
-    const template = existing[0] || {};
-
-    const toAdd = [];
-    const rowsAdded = [];
-    values.forEach(function(r, i) {
-      if (String(r[c('Add?')]).toUpperCase() !== 'YES') return;
-      const groupId = tmig_clean_(r[c('Item Group ID')]);
-      if (onOrder[groupId]) {
-        sheet.getRange(i + 2, c('Status') + 1).setValue('ALREADY ON ORDER - skipped');
-        return;
-      }
-      const components = JSON.parse(r[c('Components (JSON)')] || '[]');
-      toAdd.push({
-        item: { id: Number(groupId) },
-        description: tmig_clean_(r[c('Description')]) || tmig_clean_(r[c('Item Group Name')]),
-        qty: Number(r[c('Qty')]) || 1,
-        price: Number(r[c('Price')]) || 0,
-        taxable: template.taxable !== undefined ? template.taxable : true,
-        class: template.class || null,
-        itemGroupLineItems: components.map(function(x) {
-          return {
-            item: { id: x.itemId },
-            qty: x.qty,
-            price: x.price,
-            class: template.class || null,
-            inventoryLocation: x.locationId ? { id: x.locationId } : null
-          };
-        })
-      });
-      rowsAdded.push(i + 2);
-    });
-    if (!toAdd.length) { Logger.log('Nothing to add.'); return 0; }
-
-    // Whole order back, existing lines untouched, new lines appended.
-    const payload = JSON.parse(JSON.stringify(order));
-    const key = ['lineItems', 'LineItems'].filter(function(k) { return Array.isArray(payload[k]); })[0] || 'lineItems';
-    payload[key] = existing.concat(toAdd);
-
-    const saved = tmig_send_('post', '/v1/sales-orders', payload);
+    const saved = tmig_send_('post', '/v1/sales-orders', plan.payload);
     const savedId = tmig_idFromResponse_(saved);
     if (savedId && savedId !== id) {
       throw new Error('STOP: Striven saved to a different order ID ' + savedId +
         ' instead of updating ' + id + '. Check Striven; backup is on the "SO ' + id + ' Backup" tab.');
     }
 
-    // Read back: every original line must still exist unchanged; new ones present.
+    // Read back: every original line still there with the same description,
+    // qty, price and component items; item id is the original or the
+    // matching new group it was pointed at.
     const after = tmig_lineItemsOf_(tmig_get_('/v1/sales-orders/' + id) || {});
     const afterById = {};
     after.forEach(function(l) { afterById[String(l.id)] = l; });
-    const missing = existing.filter(function(l) {
+    const problems = [];
+    plan.existing.forEach(function(l) {
       const a = afterById[String(l.id)];
-      return !a || String(a.item && a.item.id) !== String(l.item && l.item.id) ||
-        Number(a.qty) !== Number(l.qty) || Number(a.price) !== Number(l.price);
+      const expectedItem = String(plan.repointed[String(l.id)] || (l.item && l.item.id));
+      if (!a) { problems.push('line ' + l.id + ' missing'); return; }
+      if (String(a.item && a.item.id) !== expectedItem) problems.push('line ' + l.id + ' item');
+      if (Number(a.qty) !== Number(l.qty) || Number(a.price) !== Number(l.price)) problems.push('line ' + l.id + ' qty/price');
+      if (tmig_clean_(a.description) !== tmig_clean_(l.description)) problems.push('line ' + l.id + ' description');
+      if (tmig_childKey_(a) !== tmig_childKey_(l)) problems.push('line ' + l.id + ' components');
     });
-    const afterItems = after.map(function(l) { return String(l.item && l.item.id); });
-    const status = missing.length
-      ? 'CHECK ORDER - ' + missing.length + ' original line(s) changed/missing (backup tab has the originals)'
-      : 'ADDED + VERIFIED (' + existing.length + ' original lines intact)';
-    toAdd.forEach(function(line, n) {
-      const present = afterItems.indexOf(String(line.item.id)) >= 0;
-      sheet.getRange(rowsAdded[n], c('Status') + 1).setValue(present ? status : 'NOT FOUND ON ORDER AFTER SAVE');
+    const originalIds = plan.existing.map(function(l) { return String(l.id); });
+    const newLines = after.filter(function(l) { return originalIds.indexOf(String(l.id)) < 0; });
+    const ok = problems.length
+      ? 'CHECK ORDER - ' + problems.join(', ') + ' (originals on the backup tab)'
+      : 'ADDED + VERIFIED (' + plan.existing.length + ' original lines intact)';
+    const sheet = ss.getSheetByName(TMIG_SO_PLAN_SHEET);
+    const statusCol = TMIG_SO_PLAN_HEADER.indexOf('Status') + 1;
+    const props = PropertiesService.getScriptProperties();
+    plan.toAdd.forEach(function(line, n) {
+      const added = newLines.filter(function(l) { return String(l.item && l.item.id) === String(line.item.id); })[0];
+      if (added) props.setProperty(tmig_appendedKey_(id, line.item.id), String(added.id));
+      sheet.getRange(plan.rowsAdded[n], statusCol).setValue(
+        added ? ok + ' - new line ' + added.id : 'NOT FOUND ON ORDER AFTER SAVE');
     });
-    Logger.log('Order ' + id + ': ' + existing.length + ' lines before, ' + after.length + ' after. ' + status);
-    return toAdd.length;
+    Logger.log('Order ' + id + ': ' + plan.existing.length + ' lines before, ' + after.length + ' after. ' + ok);
+    return plan.toAdd.length;
   } finally {
     lock.releaseLock();
   }
+}
+
+/** Remembers which order line this tool appended for each group (no duplicates on re-run). */
+function tmig_appendedKey_(orderId, groupId) {
+  return 'TMIG_APPENDED_' + orderId + '_' + groupId;
+}
+
+function tmig_appendedLineOnOrder_(orderId, groupId, lineIds) {
+  const lineId = PropertiesService.getScriptProperties().getProperty(tmig_appendedKey_(orderId, groupId));
+  return !!lineId && lineIds.indexOf(String(lineId)) >= 0;
+}
+
+/** Sorted "itemId x qty" list of a line's group components. */
+function tmig_childKey_(line) {
+  return (tmig_first_(line, ['itemGroupLineItems', 'groupItems']) || []).map(function(c) {
+    return String(c.item && c.item.id) + 'x' + Number(c.qty);
+  }).sort().join('|');
+}
+
+function tmig_childIds_(list) {
+  return (list || []).map(function(c) { return String(c.item && c.item.id); }).sort().join('|');
+}
+
+/**
+ * Builds the full order payload: every existing line kept as-is, plus the
+ * planned new lines. Striven rejects a save if a group line's component item
+ * ids differ from that group's setup, so a line like that is pointed at the
+ * created Item Group with exactly its components (everything else on the
+ * line unchanged). If no such group exists, it stops.
+ */
+function tmig_buildOrderSave_(id, ss) {
+  const sheet = ss.getSheetByName(TMIG_SO_PLAN_SHEET);
+  if (!sheet) throw new Error('Run tmig_planAddPackagesToSalesOrder29267 first.');
+  const values = sheet.getDataRange().getValues();
+  const header = values.shift();
+  const c = function(n) {
+    const i = header.indexOf(n);
+    if (i < 0) throw new Error('SO Add Plan is missing column: ' + n);
+    return i;
+  };
+
+  const order = tmig_get_('/v1/sales-orders/' + id) || {};
+  if (Number(tmig_first_(order, ['id', 'Id'])) !== id) throw new Error('Order ' + id + ' not returned.');
+  const existing = tmig_lineItemsOf_(order);
+  const template = existing[0] || {};
+
+  // Created groups (from the Create Plan tab), keyed by component signature.
+  const createdByKey = {};
+  const createPlan = ss.getSheetByName(TMIG_PLAN_SHEET);
+  if (createPlan) {
+    const cv = createPlan.getDataRange().getValues();
+    const ch = cv.shift();
+    cv.forEach(function(r) {
+      const gid = tmig_clean_(r[ch.indexOf('Created Item ID')]);
+      if (!gid) return;
+      const comps = JSON.parse(r[ch.indexOf('Components (JSON)')] || '[]');
+      const key = comps.map(function(x) { return x.itemId + 'x' + Number(x.qty); }).sort().join('|');
+      createdByKey[key] = { id: Number(gid), name: r[ch.indexOf('New Item Group Name')] };
+    });
+  }
+
+  // Check each existing group line against its group's setup in Striven.
+  const groupCache = {};
+  const repointed = {};
+  const changes = [];
+  const payloadLines = existing.map(function(l) {
+    const children = l.itemGroupLineItems || [];
+    if (!children.length || !(l.item && l.item.id)) return l;
+    const gid = String(l.item.id);
+    if (!groupCache[gid]) groupCache[gid] = tmig_get_('/v1/items/' + gid) || {};
+    if (tmig_childIds_(groupCache[gid].groupItems) === tmig_childIds_(children)) return l;
+    const match = createdByKey[tmig_childKey_(l)];
+    if (!match) {
+      throw new Error('STOP: line ' + l.id + ' ("' + l.description + '") uses group ' + gid +
+        ' with different items, and no created Item Group has exactly its items. Nothing was saved.');
+    }
+    repointed[String(l.id)] = match.id;
+    changes.push('line ' + l.id + ' "' + l.description + '": item ' + gid + ' -> ' + match.id +
+      ' (' + match.name + '); description, items, qty and prices unchanged');
+    const copy = JSON.parse(JSON.stringify(l));
+    copy.item = { id: match.id };
+    return copy;
+  });
+
+  const toAdd = [];
+  const rowsAdded = [];
+  const existingIds = existing.map(function(l) { return String(l.id); });
+  values.forEach(function(r, i) {
+    if (String(r[c('Add?')]).toUpperCase() !== 'YES') return;
+    const groupId = tmig_clean_(r[c('Item Group ID')]);
+    if (tmig_appendedLineOnOrder_(id, groupId, existingIds)) return; // appended by an earlier run
+    const components = JSON.parse(r[c('Components (JSON)')] || '[]');
+    toAdd.push({
+      item: { id: Number(groupId) },
+      description: tmig_clean_(r[c('Description')]) || tmig_clean_(r[c('Item Group Name')]),
+      qty: Number(r[c('Qty')]) || 1,
+      price: Number(r[c('Price')]) || 0,
+      taxable: template.taxable !== undefined ? template.taxable : true,
+      class: template.class || null,
+      itemGroupLineItems: components.map(function(x) {
+        return {
+          item: { id: x.itemId },
+          qty: x.qty,
+          price: x.price,
+          class: template.class || null,
+          inventoryLocation: x.locationId ? { id: x.locationId } : null
+        };
+      })
+    });
+    rowsAdded.push(i + 2);
+  });
+
+  const payload = JSON.parse(JSON.stringify(order));
+  const key = ['lineItems', 'LineItems'].filter(function(k) { return Array.isArray(payload[k]); })[0] || 'lineItems';
+  payload[key] = payloadLines.concat(toAdd);
+
+  return { order: order, existing: existing, payload: payload, toAdd: toAdd,
+    rowsAdded: rowsAdded, repointed: repointed, changes: changes };
+}
+
+function tmig_logOrderSave_(plan) {
+  Logger.log('Existing lines: ' + plan.existing.length + ' (all kept).');
+  Logger.log(plan.changes.length
+    ? 'Existing lines that must point at a matching group for Striven to accept the save:\n  ' + plan.changes.join('\n  ')
+    : 'No existing line needs changing.');
+  Logger.log('Lines to append: ' + plan.toAdd.length + '\n  ' + plan.toAdd.map(function(l) {
+    return l.item.id + ' ' + l.description + ' qty ' + l.qty + ' @ ' + l.price;
+  }).join('\n  '));
 }
 
 /** Run button passes no ID (or an event object): default to SO 29267. */
