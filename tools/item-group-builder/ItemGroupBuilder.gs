@@ -62,8 +62,8 @@ function tmig_previewFromSalesOrder(orderId) {
       'Order keys are in the log; send them over so the reader can be adjusted.');
   }
 
-  const lines = rawLines.map(tmig_normalizeLine_);
-  tmig_assignGroups_(lines);
+  const lines = tmig_flattenLines_(rawLines);
+  if (!lines.some(function(l) { return l.isHeader; })) tmig_assignGroups_(lines);
 
   const orderNumber = tmig_clean_(tmig_first_(order,
     ['orderNumber', 'OrderNumber', 'number', 'Number'])) || String(id);
@@ -142,6 +142,32 @@ function tmig_lineItemsOf_(order) {
     if (Array.isArray(order[keys[i]])) return order[keys[i]];
   }
   return [];
+}
+
+/**
+ * Striven returns a group line with its components nested in
+ * itemGroupLineItems. Each such line is one combination: its Description is
+ * the new group name and the nested lines are the components. The line's own
+ * item (an existing Item Group) is kept as "Based On" for reference.
+ */
+function tmig_flattenLines_(rawLines) {
+  const out = [];
+  rawLines.forEach(function(raw) {
+    const header = tmig_normalizeLine_(raw, out.length);
+    out.push(header);
+    const children = tmig_first_(raw, ['itemGroupLineItems', 'ItemGroupLineItems']);
+    if (!Array.isArray(children) || !children.length) return;
+    header.isHeader = true;
+    header.groupName = tmig_groupNameOf_(header);
+    children.forEach(function(childRaw) {
+      const child = tmig_normalizeLine_(childRaw, out.length);
+      child.parentLineId = header.lineId;
+      child.groupName = header.groupName;
+      if (!child.description) child.description = child.itemName;
+      out.push(child);
+    });
+  });
+  return out;
 }
 
 function tmig_normalizeLine_(raw, index) {
@@ -284,17 +310,20 @@ function tmig_writeLinesSheet_(ss, name, lines) {
 
 function tmig_writeProposalSheet_(ss, name, groups) {
   const sheet = tmig_resetSheet_(ss, name);
-  const header = ['New Item Group Name', 'Component Item ID', 'Component Item Name',
-    'Component Description', 'Qty', 'Price', 'Source Line #', 'Note'];
+  const header = ['New Item Group Name', 'Based On (existing item)', 'Group Price on SO',
+    'Component Item ID', 'Component Item Name', 'Qty', 'Price', 'Source Line #', 'Note'];
   const rows = [];
   groups.forEach(function(g) {
+    const h = g.header || {};
+    const basedOn = h.itemId ? h.itemId + ' - ' + h.itemName : '';
     if (!g.components.length) {
-      rows.push([g.name, '', '', '', '', '', g.header ? g.header.lineNo : '', g.note]);
+      rows.push([g.name, basedOn, h.price, '', '', '', '', h.lineNo || '', g.note]);
       return;
     }
     g.components.forEach(function(c, i) {
-      rows.push([i === 0 ? g.name : '', c.itemId, c.itemName, c.description,
-        c.qty, c.price, c.lineNo, i === 0 ? g.note : '']);
+      const first = i === 0;
+      rows.push([first ? g.name : '', first ? basedOn : '', first ? h.price : '',
+        c.itemId, c.itemName, c.qty, c.price, c.lineNo, first ? g.note : '']);
     });
   });
   sheet.getRange(1, 1, 1, header.length).setValues([header]).setFontWeight('bold');
