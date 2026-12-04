@@ -20896,9 +20896,12 @@ function tmv3_runLinkFormatRepair(vertical,eventIds) {
 //   then  AUTOMATION: last slot run, sheets, Striven data, held writes
 // =====================================================================
 const TMV3_MORNING_COLORS = Object.freeze({
-  Install:'#1f5fa8', Delivery:'#2e7d32', Service:'#6a1b9a', PreInspection:'#b26a00',
-  ink:'#1f2328', band:'#202020', muted:'#6b7280', line:'#e5e7eb', paper:'#ffffff', section:'#f3f4f6',
-  okBg:'#e7f5ea', okInk:'#1e6b34', warnBg:'#fff4d6', warnInk:'#8a5a00', badBg:'#fde8e8', badInk:'#a11d1d', idleBg:'#f3f4f6'
+  // Workflow accents: muted, used only for small labels and the card's top rule.
+  Install:'#3d6a99', Delivery:'#4b7d5f', Service:'#6d5a8c', PreInspection:'#9a6b2f',
+  ink:'#1e293b', band:'#1e293b', bandSub:'#94a3b8', muted:'#64748b', grid:'#cbd5e1', line:'#e2e8f0',
+  paper:'#ffffff', section:'#f1f5f9', head:'#f8fafc',
+  okBg:'#ffffff', okInk:'#2f7d4f', warnBg:'#fff8e6', warnInk:'#9a5b00', badBg:'#fdf1f1', badInk:'#a33a3a', idleBg:'#ffffff',
+  barOk:'#5f9f78', barWarn:'#d9a845'
 });
 const TMV3_MORNING_LABELS = Object.freeze({Install:'INSTALL', Delivery:'DELIVERY', Service:'SERVICE', PreInspection:'PRE-INSPECTION'});
 
@@ -21022,7 +21025,7 @@ function tmv3_refreshMorningOps() {
   let r = row(['MORNING OPS']);
   style(r, 1, 1, W, {merge:true, bg:C.band, color:'#ffffff', bold:true, size:20, h:44});
   r = row([Utilities.formatDate(now, TMV3_TIMEZONE, 'EEEE, MMMM d') + '   ·   updated ' + fmtTime(now)]);
-  style(r, 1, 1, W, {merge:true, bg:C.band, color:'#c9cdd2', size:11, h:24});
+  style(r, 1, 1, W, {merge:true, bg:C.band, color:C.bandSub, size:11, h:24});
   row([]);
 
   // Status banner
@@ -21033,7 +21036,7 @@ function tmv3_refreshMorningOps() {
     (held ? '  ·  ' + held + ' held write' + (held === 1 ? '' : 's') + ' to reconcile' : '') +
     (behind.length ? '  ·  still checking ' + behind.map(function(x) { return x.vertical; }).join(', ') : '');
   r = row([bannerText]);
-  style(r, 1, 1, W, {merge:true, bg:C[bannerState + 'Bg'], color:C[bannerState + 'Ink'], bold:true, size:13, h:36, pad:true});
+  style(r, 1, 1, W, {merge:true, bg:bannerState === 'ok' ? C.paper : C[bannerState + 'Bg'], color:C[bannerState + 'Ink'], bold:true, size:12, h:36, outline:C[bannerState + 'Ink']});
   row([]);
 
   // Workflow cards: B:C, D:E, F:G, H:I
@@ -21045,23 +21048,27 @@ function tmv3_refreshMorningOps() {
     values[cardTop][col - 1] = s.appointments;
     values[cardTop + 1][col - 1] = s.appointments === 1 ? 'appointment today' : 'appointments today';
     values[cardTop + 2][col - 1] = s.appointments ? '=SPARKLINE({' + ready + ',' + s.attention + '},{"charttype","bar";"max",' + s.appointments +
-      ';"color1","' + C.okInk + '";"color2","#e0a400"})' : '';
+      ';"color1","' + C.barOk + '";"color2","' + C.barWarn + '"})' : '';
     values[cardTop + 3][col - 1] = s.appointments ? '✓ ' + ready + ' ready' + (s.attention ? '   ⚠ ' + s.attention + ' need you' : '') : 'Nothing booked';
-    style(cardTop, col, 1, 2, {merge:true, bg:color, color:'#ffffff', bold:true, size:10, align:'center'});
-    style(cardTop + 1, col, 1, 2, {merge:true, bg:C.paper, color:C.ink, bold:true, size:30, align:'center'});
+    style(cardTop, col, 1, 2, {merge:true, bg:C.head, color:color, bold:true, size:9, align:'center', top:color});
+    style(cardTop + 1, col, 1, 2, {merge:true, bg:C.paper, color:C.ink, bold:true, size:28, align:'center'});
     style(cardTop + 2, col, 1, 2, {merge:true, bg:C.paper, color:C.muted, size:9, align:'center'});
     style(cardTop + 3, col, 1, 2, {merge:true, bg:C.paper, align:'center'});
-    style(cardTop + 4, col, 1, 2, {merge:true, bg:s.attention ? C.warnBg : C.paper, color:s.attention ? C.warnInk : C.okInk, bold:true, size:10, align:'center'});
-    style(cardTop, col, 5, 2, {border:color});
+    style(cardTop + 4, col, 1, 2, {merge:true, bg:C.paper, color:s.attention ? C.warnInk : C.okInk, bold:true, size:9, align:'center'});
+    style(cardTop, col, 5, 2, {outline:C.grid});
   });
   style(cardTop + 1, 1, 1, 1, {h:52});
   row([]);
 
   // Timeline
   r = row(['TODAY']);
-  style(r, 1, 1, W, {merge:true, bg:C.section, color:C.ink, bold:true, size:11, h:28, pad:true});
+  style(r, 1, 1, W, {merge:true, color:C.ink, bold:true, size:11, h:30, bottom:C.ink, valign:'bottom'});
   r = row(['', TMV3_MORNING_LABELS.Install, '', TMV3_MORNING_LABELS.Delivery, '', TMV3_MORNING_LABELS.Service, '', TMV3_MORNING_LABELS.PreInspection, '']);
+  values[r - 1][0] = 'Time';
+  style(r, 1, 1, W, {bg:C.section, color:C.muted, bold:true, size:9, h:24});
+  style(r, 1, 1, 1, {align:'right'});
   verticals.forEach(function(v, i) { style(r, 2 + i * 2, 1, 2, {merge:true, color:C[v], bold:true, size:9, align:'center'}); });
+  const timelineTop = r;
   const timeline = [];
   const hourKeys = Object.keys(hours).sort();
   if (!hourKeys.length) {
@@ -21071,47 +21078,50 @@ function tmv3_refreshMorningOps() {
   hourKeys.forEach(function(hk) {
     const slot = hours[hk];
     r = row([slot.label]);
-    style(r, 1, 1, 1, {color:C.muted, bold:true, align:'right', valign:'top'});
+    style(r, 1, 1, 1, {bg:C.head, color:C.muted, bold:true, align:'right', valign:'top'});
     verticals.forEach(function(v, i) {
       const entries = slot[v];
       const col = 2 + i * 2;
       if (!entries.length) { style(r, col, 1, 2, {merge:true}); return; }
-      const worst = entries.some(function(e) { return e.needsYou; }) ? 'warn' : entries.every(function(e) { return e.hasTask; }) ? 'ok' : 'idle';
-      style(r, col, 1, 2, {merge:true, bg:C[worst + 'Bg'], color:worst === 'warn' ? C.warnInk : C.ink, size:10, valign:'top', wrap:true});
+      const warn = entries.some(function(e) { return e.needsYou; });
+      style(r, col, 1, 2, {merge:true, bg:warn ? C.warnBg : C.paper, color:warn ? C.warnInk : C.ink, size:10, valign:'top', wrap:true});
       timeline.push({r:r, c:col, entries:entries});
     });
   });
+  style(timelineTop, 1, values.length - timelineTop + 1, W, {grid:C.grid});
   row([]);
 
   // Needs you
   r = row(['NEEDS YOU' + (needs.length ? '  (' + needs.length + ')' : '')]);
-  style(r, 1, 1, W, {merge:true, bg:C.section, color:C.ink, bold:true, size:11, h:28, pad:true});
+  style(r, 1, 1, W, {merge:true, color:C.ink, bold:true, size:11, h:30, bottom:C.ink, valign:'bottom'});
   const needsRows = [];
   if (!needs.length) {
     r = row(['', '✅  Nothing needs you today.']);
     style(r, 2, 1, 8, {merge:true, color:C.okInk, bold:true});
   } else {
     r = row(['', 'When', 'Workflow', 'Customer', 'What’s wrong', '', '', 'What to do', '']);
-    style(r, 1, 1, W, {color:C.muted, bold:true, size:9});
+    const needsTop = r;
+    style(r, 1, 1, W, {bg:C.section, color:C.muted, bold:true, size:9, h:24});
     style(r, 5, 1, 3, {merge:true}); style(r, 8, 1, 2, {merge:true});
     needs.forEach(function(n) {
       r = row([n.level === 'ATTENTION' ? '⚠' : '?', n.time, n.vertical, n.customer, n.what, '', '', n.todo, '']);
       const bad = n.level === 'ATTENTION';
-      style(r, 1, 1, 1, {bg:bad ? C.warnBg : C.idleBg, color:bad ? C.warnInk : C.muted, bold:true, align:'center', size:13});
+      style(r, 1, 1, 1, {color:bad ? C.warnInk : C.muted, bold:true, align:'center', size:12});
       style(r, 2, 1, 1, {color:C.muted, size:10});
       style(r, 3, 1, 1, {color:C[n.vertical] || C.ink, bold:true, size:9});
       style(r, 4, 1, 1, {bold:true, wrap:true});
       style(r, 5, 1, 3, {merge:true, wrap:true});
-      style(r, 8, 1, 2, {merge:true, wrap:true, color:C.okInk});
-      style(r, 1, 1, W, {bottom:C.line, valign:'middle'});
+      style(r, 8, 1, 2, {merge:true, wrap:true});
+      style(r, 1, 1, W, {valign:'middle'});
       needsRows.push({r:r, n:n});
     });
+    style(needsTop, 1, values.length - needsTop + 1, W, {grid:C.grid});
   }
   row([]);
 
   // Automation
   r = row(['AUTOMATION']);
-  style(r, 1, 1, W, {merge:true, bg:C.section, color:C.ink, bold:true, size:11, h:28, pad:true});
+  style(r, 1, 1, W, {merge:true, color:C.ink, bold:true, size:11, h:30, bottom:C.ink, valign:'bottom'});
   const chips = [];
   if (chain) {
     const step = chain.step || {};
@@ -21130,9 +21140,10 @@ function tmv3_refreshMorningOps() {
     const col = 2 + i * 2;
     values[r - 1][col - 1] = chip.label.toUpperCase();
     values[r2 - 1][col - 1] = chip.value;
-    style(r, col, 1, 2, {merge:true, bg:C[chip.state + 'Bg'], color:C.muted, size:8, bold:true, align:'center'});
-    style(r2, col, 1, 2, {merge:true, bg:C[chip.state + 'Bg'], color:C[chip.state + 'Ink'], bold:true, size:10, align:'center', wrap:true});
+    style(r, col, 1, 2, {merge:true, bg:C.section, color:C.muted, size:8, bold:true, align:'center'});
+    style(r2, col, 1, 2, {merge:true, bg:chip.state === 'bad' ? C.badBg : C.paper, color:chip.state === 'ok' ? C.ink : C[chip.state + 'Ink'], bold:true, size:10, align:'center', wrap:true, h:30});
   });
+  style(r, 2, 2, chips.length * 2, {grid:C.grid});
   if (sweeps.some(function(x) { return x.state; })) {
     const r3 = row(['', 'Checks today: ' + sweeps.map(function(x) {
       const s = x.state || {};
@@ -21158,7 +21169,8 @@ function tmv3_refreshMorningOps() {
   all.setValues(values.map(function(rw) { return rw.map(function(v) { return typeof v === 'string' && v.charAt(0) === '=' ? '' : v; }); }));
   formulas.forEach(function(rw, i) { rw.forEach(function(f, j) { if (f) sh.getRange(i + 1, j + 1).setFormula(f); }); });
 
-  fmt.forEach(function(f) {
+  // Accent rules (top/bottom) go last so table grids and outlines never paint over them.
+  fmt.filter(function(f) { return !f.top && !f.bottom; }).concat(fmt.filter(function(f) { return f.top || f.bottom; })).forEach(function(f) {
     const rg = sh.getRange(f.r, f.c, f.nr, f.nc);
     if (f.merge && f.nc * f.nr > 1) rg.merge();
     if (f.bg) rg.setBackground(f.bg);
@@ -21169,8 +21181,10 @@ function tmv3_refreshMorningOps() {
     if (f.align) rg.setHorizontalAlignment(f.align);
     if (f.valign) rg.setVerticalAlignment(f.valign);
     if (f.wrap) rg.setWrap(true);
-    if (f.border) rg.setBorder(true, true, true, true, false, false, f.border, SpreadsheetApp.BorderStyle.SOLID_MEDIUM);
-    if (f.bottom) rg.setBorder(null, null, true, null, null, null, f.bottom, SpreadsheetApp.BorderStyle.SOLID);
+    if (f.grid) rg.setBorder(true, true, true, true, true, true, f.grid, SpreadsheetApp.BorderStyle.SOLID);
+    if (f.outline) rg.setBorder(true, true, true, true, null, null, f.outline, SpreadsheetApp.BorderStyle.SOLID);
+    if (f.top) rg.setBorder(true, null, null, null, null, null, f.top, SpreadsheetApp.BorderStyle.SOLID_THICK);
+    if (f.bottom) rg.setBorder(null, null, true, null, null, null, f.bottom, SpreadsheetApp.BorderStyle.SOLID_MEDIUM);
     if (f.h) sh.setRowHeight(f.r, f.h);
   });
 
