@@ -19,6 +19,26 @@ function tmv3_extractLegacyInstallOrderNumber_(text) {
   return match ? match[1] : '';
 }
 
+// Title only: a bare 6-digit Sales Order # written without "SO"/"#", e.g. "Su - H3 Re and Re 587245 289 886 2508"
+// (operator 2026-12-04: these events kept getting "Sales Order # missing" follow-ups).
+// Phones are removed only when the whole match stands alone, so a phone typed straight after
+// the SO ("587245 2898862508") cannot eat the SO. Exactly one distinct 6-digit number is
+// required; two or more are ambiguous and are not guessed. The Striven check
+// (found, unique, Approved) still runs on the result before any Task write.
+function tmv3_installBareSoNumber_(text) {
+  const clean = String(text || '')
+    .replace(/\bTask\s*(?:ID\s*)?#?\s*\d+/gi, ' ')
+    .replace(/(^|[^\d])((?:\+?1[\s\-.]?)?\(?\d{3}\)?[\s\-.]?\d{3}[\s\-.]?\d{4})(?:\s*(?:x|ext\.?)\s*\d+)?(?!\d)/gi,
+      function(all, lead) { return lead + ' '; });
+  const found = [];
+  const rx = /(^|[^\d])(\d{6})(?!\d)/g;
+  let m;
+  while ((m = rx.exec(clean)) !== null) {
+    if (found.indexOf(m[2]) < 0) found.push(m[2]);
+  }
+  return found.length === 1 ? found[0] : '';
+}
+
 // Original: 30_Calendar; Function: tmv3_installLegacyCustomerName_
 function tmv3_installLegacyCustomerName_(title) {
   return tmv3_clean_(title)
@@ -277,7 +297,7 @@ function tmv3_installNoticeAssessment_(record) {
   let so = String(tmv3_clean_(record.orderNumber));
   if (!/^\d{6}$/.test(so)) {
     const m = /SO\s*#?\s*(\d{6})(?!\d)/.exec(String(record.title || '') + ' ' + String(record.descriptionClean || record.rawDescription || ''));
-    so = m ? m[1] : '';
+    so = m ? m[1] : tmv3_installBareSoNumber_(record.title);
   }
   record = Object.assign({}, record, {orderNumber:so});
   const special = TMV3_INSTALL_SPECIAL_PROJECTS.some(function(rx) { return rx.test(String(record.title || '')); });
