@@ -87,7 +87,7 @@ function tmv3_verticalRunSummary_(slot,result,pass) {
   const counts={},items=[];
   (result.results||[]).forEach(function(r){
     counts[r.status]=(counts[r.status]||0)+1;
-    if(['ALREADY_ALIGNED_READ_ONLY','FULFILLED_NO_RECREATE','SKIPPED_CREATOR_UNVERIFIED'].indexOf(r.status)>=0)return;
+    if(['ALREADY_ALIGNED_READ_ONLY','FULFILLED_NO_RECREATE','SKIPPED_CREATOR_UNVERIFIED','SKIPPED_UNCHANGED'].indexOf(r.status)>=0)return;
     if(r.status==='VERIFIED_CONVERGENCE' && !(r.executions||[]).some(function(e){return (e.actions||[]).some(function(a){return a!=='VERIFY_CALENDAR_LINKS';});}))return;
     items.push({eventId:r.eventId,status:r.status,error:String(r.error||'').slice(0,160)||undefined,
       changes:r.executions?r.executions.map(function(e){return (e.actions||[]).filter(function(a){return a!=='VERIFY_CALENDAR_LINKS';}).join('+');}).join(','):undefined});
@@ -191,6 +191,21 @@ const TMV3_SLOT_CHAIN_RECHECK_MS = 5 * 60000;
 // from its cursor), each pass in its own execution, before the chain moves to the next workflow.
 // The cap only stops a sweep that never finishes; hitting it is reported as SLOT_CHAIN/PASS_LIMIT.
 const TMV3_SLOT_CHAIN_MAX_PASSES = 20;
+// Operator 2026-12-04: Morning Ops and the four tabs went 3 days without a refresh, because the
+// 8/13/17 refresh trigger defers (silently) while any sweep is unfinished. Every slot run now ends
+// with its own Sheets step, in its own execution, after every workflow has had its passes, whether
+// or not each sweep finished. It reads the Calendars and the local Striven cache only: no writes.
+const TMV3_SLOT_CHAIN_SHEETS_STEP = 'Sheets';
+
+/** The chain's last step: rebuild the operator tabs and Morning Ops. */
+function tmv3_slotChainRefreshSheets_(slot) {
+  let result;
+  try { result = tmv3_refreshAutomationSheets({force:true}) || {}; }
+  catch (err) { result = {status:'ATTENTION', error:String(err && err.message || err).slice(0, 300)}; }
+  // LOCK_BUSY makes the chain run this step again a minute later (same rule as the workflows).
+  return {status:result.status === 'LOCK_BUSY' ? 'LOCK_BUSY' : (result.status || 'UNKNOWN'),
+    slot:slot, sheets:result.status, error:result.error || undefined, processed:1, scanned:1};
+}
 
 /** Trigger handlers installed by tmv3_installStandardDailyTriggers (one per slot). */
 function tmv3_standardSlot0800() { return tmv3_slotChainStart_('08:00'); }
@@ -239,6 +254,7 @@ function tmv3_slotChainSchedule_(delayMs) {
  * continue the sweep (no second Calendar review, off-shared notices or Install reminders). */
 function tmv3_slotChainRunVertical_(vertical, slot, pass) {
   const options = {inSlotChain:true, pass:pass || 1, continuationPass:(pass || 1) > 1};
+  if (vertical === TMV3_SLOT_CHAIN_SHEETS_STEP) return tmv3_slotChainRefreshSheets_(slot);
   if (vertical === 'PreInspection') return tmv3_runPreInspectionDailySlot_(slot, options);
   return tmv3_standardVerticalSlot_(vertical, slot, options);
 }
@@ -246,6 +262,7 @@ function tmv3_slotChainRunVertical_(vertical, slot, pass) {
 /** Events this workflow's sweep still has to look at after a pass; 0 when its sweep is finished. */
 function tmv3_slotChainRemaining_(vertical, result) {
   result = result || {};
+  if (vertical === TMV3_SLOT_CHAIN_SHEETS_STEP) return 0;
   if (vertical === 'PreInspection') return Number(result.sweep && result.sweep.remaining || 0);
   return Number(result.pending || 0);
 }
@@ -274,7 +291,7 @@ function tmv3_slotChainStart_(slot) {
       skipped:prior.order.slice(prior.index), current:prior.step || null}));
   }
   const state = {slot:slot, day:Utilities.formatDate(new Date(), TMV3_TIMEZONE, 'yyyy-MM-dd'),
-    order:tmv3_standardDailySchedule_().verticals.slice(), index:0, pass:0, status:'RUNNING',
+    order:tmv3_standardDailySchedule_().verticals.concat([TMV3_SLOT_CHAIN_SHEETS_STEP]), index:0, pass:0, status:'RUNNING',
     startedAt:new Date().toISOString(), steps:[]};
   tmv3_slotChainWrite_(state);
   return tmv3_slotChainRunCurrent_(state);

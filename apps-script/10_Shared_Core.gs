@@ -20375,11 +20375,12 @@ function tmv3_verticalProductionCycle_(vertical, options) {
       if(budget.exhausted||budget.remaining<Number(policy.verticalProductionMinApiRemaining||60)){result.status='API_BUDGET_WAIT';break;}
       const id=events[i];result.scanned++;
       const key='TMV3_VERTICAL_EVENT_'+tmv3_hash_(vertical+'|'+id);
-      let writeStarted=false;
+      let writeStarted=false,record=null;
       try {
-        const record=tmv3_findFreshEventRecord_(vertical,id);
+        record=tmv3_findFreshEventRecord_(vertical,id);
         if(weekScope){const freshDay=tmv3_step6LocalDay_(record.start);if(!freshDay||freshDay<weekScope.fromDay||freshDay>=weekScope.toDay){result.results.push({eventId:id,status:'SKIPPED_MOVED_OUTSIDE_REPAIR_RANGE'});continue;}}
         if(vertical==='Install' && !tmv3_installCreatorAllowed_(record)){result.results.push({eventId:id,status:'SKIPPED_CREATOR_UNVERIFIED'});continue;}
+        if(!weekScope && !targetIds && !options.fullCheck && tmv3_verticalUnchangedSinceClean_(vertical,record,props.getProperty(key))){result.results.push({eventId:id,status:'SKIPPED_UNCHANGED'});continue;}
         let plans=tmv3_step7FreshPlansForEvent_(vertical,id);
         const alreadyFulfilled=plans.length>0 && plans.every(function(p){return p.disposition==='FULFILLED_NO_RECREATE' && p.plan==='VERIFY_ONLY_HISTORY_NO_WRITE' && p.readStatus==='FRESH_TASK_GET' && p.actions.length===0 && p.customerCheck==='MATCH' && tmv3_step6IsFulfilledStatus_(p.taskStatus) && tmv3_step6TaskTouchesEventDay_({start:p.calendarStart},{Start:p.taskStart,Due:p.taskDue});});
         if(alreadyFulfilled){result.results.push({eventId:id,status:'FULFILLED_NO_RECREATE'});continue;}
@@ -20455,8 +20456,10 @@ function tmv3_verticalProductionCycle_(vertical, options) {
         if(uncertain)tmv3_verticalAutomationFailureAlert_(vertical,id,message);
       } finally {
         const outcome=result.results[result.results.length-1]||{status:'UNKNOWN'};
+        if(record && outcome.eventId===id)tmv3_verticalMarkCleanIfNoWrite_(vertical,record,outcome);
         state.cursor=i+1;state.scanned++;
-        if(outcome.status==='VERIFIED_CONVERGENCE'||outcome.status==='FULFILLED_NO_RECREATE'||outcome.status==='ALREADY_ALIGNED_READ_ONLY')state.verified++;
+        if(outcome.status==='SKIPPED_UNCHANGED'){state.skipped=Number(state.skipped||0)+1;state.verified++;}
+        else if(outcome.status==='VERIFIED_CONVERGENCE'||outcome.status==='FULFILLED_NO_RECREATE'||outcome.status==='ALREADY_ALIGNED_READ_ONLY')state.verified++;
         else if(outcome.status==='UNCERTAIN_RECONCILIATION_REQUIRED')state.uncertain++;
         else state.review++;
         props.setProperty(stateKey,JSON.stringify(state));
@@ -20480,6 +20483,53 @@ function tmv3_verticalProductionCycle_(vertical, options) {
 
 
 
+
+// ---------------------------------------------------------------------------------------------
+// SKIP UNCHANGED EVENTS (operator 2026-12-04). Every slot used to re-check every event in the
+// window (Service: 223 events, ~2 minutes each), so slots ran until 5 AM and Service never finished.
+// An event is skipped only when ALL of these hold:
+//   - its last full check wrote nothing to Striven or the Calendar and verified clean
+//     (VERIFIED_CONVERGENCE with only VERIFY_CALENDAR_LINKS, or FULFILLED_NO_RECREATE);
+//   - its Calendar fingerprint (title, location, start/end, description, creator, guests) is
+//     identical to the one seen at that check;
+//   - that check was less than TMV3_VERTICAL_CLEAN_TTL_SECONDS ago (Striven-side edits are picked
+//     up when the stamp expires, so every event is fully re-checked at least twice a day);
+//   - it does not start within TMV3_VERTICAL_ALWAYS_CHECK_MS (today/tomorrow are always checked);
+//   - it has no INTENT/UNCERTAIN write hold.
+// Stamps live in CacheService only: losing one simply means a full check, never a skipped write.
+// Pass {fullCheck:true} in a cycle's options to ignore stamps for that run.
+// ---------------------------------------------------------------------------------------------
+const TMV3_VERTICAL_CLEAN_TTL_SECONDS = 6 * 3600;
+const TMV3_VERTICAL_ALWAYS_CHECK_MS = 36 * 3600000;
+
+function tmv3_verticalCleanKey_(vertical,eventId) {
+  return 'TMV3_CLEAN_'+tmv3_hash_(vertical+'|'+eventId);
+}
+
+function tmv3_verticalUnchangedSinceClean_(vertical,record,heldJson) {
+  try {
+    if(!record || !record.fingerprint || !record.eventId)return false;
+    if(heldJson)return false;
+    const start=new Date(record.start).getTime();
+    if(!isFinite(start) || start-Date.now()<TMV3_VERTICAL_ALWAYS_CHECK_MS)return false;
+    const stamp=JSON.parse(CacheService.getScriptCache().get(tmv3_verticalCleanKey_(vertical,record.eventId))||'null');
+    return !!(stamp && stamp.fp===String(record.fingerprint));
+  } catch(ignored) { return false; }
+}
+
+function tmv3_verticalMarkCleanIfNoWrite_(vertical,record,outcome) {
+  try {
+    const cache=CacheService.getScriptCache(),key=tmv3_verticalCleanKey_(vertical,record.eventId);
+    const onlyVerify=outcome.status==='VERIFIED_CONVERGENCE' && (outcome.executions||[]).length>0 &&
+      outcome.executions.every(function(e){return (e.actions||[]).every(function(a){return a==='VERIFY_CALENDAR_LINKS';});});
+    if(outcome.status==='SKIPPED_UNCHANGED')return; // never extend a stamp without a full check
+    if(onlyVerify || outcome.status==='FULFILLED_NO_RECREATE') {
+      cache.put(key,JSON.stringify({fp:String(record.fingerprint),at:new Date().toISOString()}),TMV3_VERTICAL_CLEAN_TTL_SECONDS);
+    } else {
+      cache.remove(key); // anything written, held or in review is checked in full next time
+    }
+  } catch(ignored) {}
+}
 
 function tmv3_verticalAutomationFailureAlert_(vertical,eventId,error) {
   const props=PropertiesService.getScriptProperties();
@@ -20525,8 +20575,11 @@ function tmv3_refreshAutomationSheetsAfter_(startedAt) {
 
 
 
-function tmv3_refreshAutomationSheets() {
-  if(tmv3_verticalBusinessQueuePending_())return {status:'DEFERRED_ACTIVE_BUSINESS_SWEEP',strivenWrites:0,calendarWrites:0};
+function tmv3_refreshAutomationSheets(options) {
+  // {force:true} comes only from the slot chain's final Sheets step (20_Master_Triggers), which runs
+  // after every workflow has had its passes; the 8/13/17 trigger still defers during a sweep.
+  const force=!!(options && typeof options==='object' && options.force===true);
+  if(!force && tmv3_verticalBusinessQueuePending_())return {status:'DEFERRED_ACTIVE_BUSINESS_SWEEP',strivenWrites:0,calendarWrites:0};
   const lock=LockService.getScriptLock(),props=PropertiesService.getScriptProperties();
   props.setProperty('TMV3_SHEET_REFRESH_PENDING','true');
   if(!lock.tryLock(1000))return {status:'LOCK_BUSY'};
@@ -20832,41 +20885,66 @@ function tmv3_runLinkFormatRepair(vertical,eventIds) {
  * Striven or Google Calendar.
  ************************************************************/
 
+// =====================================================================
+// MORNING OPS — visual landing page (operator 2026-12-04: "more visual than a data dump").
+// Today only. Reads the four operator tabs, the PreInspection discovery list and automation state.
+// No Striven or Calendar writes. Layout (9 columns, A = time/labels, B:I = four 2-column cards):
+//   1-2   title band                      4  one-line status banner
+//   6-10  one card per workflow (count, ready/needs-you bar)
+//   12+   TODAY: hour-by-hour timeline, one colour-coded cell per workflow
+//   then  NEEDS YOU: one row per item, column C = workflow, D = customer (Acknowledge reads these)
+//   then  AUTOMATION: last slot run, sheets, Striven data, held writes
+// =====================================================================
+const TMV3_MORNING_COLORS = Object.freeze({
+  Install:'#1f5fa8', Delivery:'#2e7d32', Service:'#6a1b9a', PreInspection:'#b26a00',
+  ink:'#1f2328', band:'#202020', muted:'#6b7280', line:'#e5e7eb', paper:'#ffffff', section:'#f3f4f6',
+  okBg:'#e7f5ea', okInk:'#1e6b34', warnBg:'#fff4d6', warnInk:'#8a5a00', badBg:'#fde8e8', badInk:'#a11d1d', idleBg:'#f3f4f6'
+});
+const TMV3_MORNING_LABELS = Object.freeze({Install:'INSTALL', Delivery:'DELIVERY', Service:'SERVICE', PreInspection:'PRE-INSPECTION'});
+
+/** Plain-language "what is wrong" / "what to do" for the engine's attention text. */
+function tmv3_morningPlainIssue_(vertical, issue, locationReview) {
+  const t = String(issue || '');
+  if (locationReview || /Location unresolved|Customer-owned Location/i.test(t))
+    return {what:'Job-site address not matched to this customer', todo:'Check the address on the event, or add the Location to the customer in Striven'};
+  if (/multiple Customers/i.test(t))
+    return {what:'This address belongs to more than one customer', todo:'Add the Customer # (or SO #) to the calendar event title'};
+  if (/No OPEN Task; completed history/i.test(t))
+    return {what:'The Striven Task for this job is already completed', todo:vertical === 'Service' ?
+      'If this is a new visit, open a new Work Order task in Striven' : 'If this is a new visit, a new Task is needed — check Striven'};
+  if (/No deterministic Customer match|Customer.*not.*(?:found|resolved)/i.test(t))
+    return {what:'Customer could not be identified', todo:'Add the Customer # or SO # to the calendar event'};
+  if (/ORDER_NOT_VERIFIED_ACTIVE|not Approved|unapproved/i.test(t))
+    return {what:'Sales Order is not Approved', todo:'Approve the Sales Order in Striven (or fix the SO # on the event)'};
+  if (/REQUESTED_BY/i.test(t))
+    return {what:'Requested By contact could not be matched', todo:'Check the customer contact on the Sales Order'};
+  if (/INSTALLATION/i.test(t))
+    return {what:'Looks like an install, not a pre-inspection', todo:'Move it to the Install calendar'};
+  return {what:t || 'Needs a quick review', todo:'Open the appointment and check the details'};
+}
+
 function tmv3_refreshMorningOps() {
+  const C = TMV3_MORNING_COLORS;
   const sh = tmv3_sheet_(TMV3.SHEETS.MORNING);
   const verticals = ['Install','Delivery','Service','PreInspection'];
-  const today = new Date();
-  const todayKey = Utilities.formatDate(today, TMV3_TIMEZONE, 'yyyy-MM-dd');
-  const scheduleByTime = {};
-  const attentionRows = [];
+  const now = new Date();
+  const todayKey = Utilities.formatDate(now, TMV3_TIMEZONE, 'yyyy-MM-dd');
+  const fmtTime = function(d) { return Utilities.formatDate(d, TMV3_TIMEZONE, 'h:mm a'); };
+
+  // ---------- gather ----------
+  const hours = {};          // 'HH' -> {label, Install:[...], ...}
+  const needs = [];          // attention items
   const summaries = [];
-  let totalAppointments = 0;
-  let totalMapped = 0;
-  let totalAttention = 0;
-  let totalNoTask = 0;
+  let totalAppointments = 0, totalMapped = 0, totalAttention = 0, totalNoTask = 0;
 
   function customerName_(row) {
-    const calendarCustomer = tmv3_clean_(row['Calendar Customer']);
-    const nameMatch = calendarCustomer.match(/(?:^|\n)Name:\s*([^\n]+)/i);
-    return (
-      (nameMatch && tmv3_clean_(nameMatch[1])) ||
-      tmv3_clean_(row['Calendar Event']).split('\n')[0] ||
-      '(unnamed event)'
-    );
+    const m = tmv3_clean_(row['Calendar Customer']).match(/(?:^|\n)Name:\s*([^\n]+)/i);
+    return (m && tmv3_clean_(m[1])) || tmv3_clean_(row['Calendar Event']).split('\n')[0] || '(unnamed event)';
   }
-
   function taskLabel_(row) {
-    const taskText = tmv3_clean_(row['Task']);
-    const taskMatch = taskText.match(/Task\s*#?\s*(\d+)/i);
-    if (taskMatch) return '#' + taskMatch[1];
-    if (!taskText || /^NOT RUN/i.test(taskText)) return 'NO TASK';
-    return taskText.split('\n')[0];
-  }
-
-  function rowNeedsAttention_(row) {
-    const mapping = tmv3_clean_(row['Mapping Status']).toUpperCase();
-    const evidence = tmv3_clean_(row['Task Customer / IDs (Evidence)']);
-    return /NOT_RUN|REVIEW|BLOCKED/.test(mapping) || /CREATE REQUIRED/i.test(evidence);
+    const text = tmv3_clean_(row['Task']), m = text.match(/Task\s*#?\s*(\d+)/i);
+    if (m) return '#' + m[1];
+    return '';
   }
 
   verticals.forEach(function(vertical) {
@@ -20874,328 +20952,264 @@ function tmv3_refreshMorningOps() {
       const d = tmv3_parseDateTime_(row['Calendar Start']);
       return d && Utilities.formatDate(d, TMV3_TIMEZONE, 'yyyy-MM-dd') === todayKey;
     });
-
-    const unique = {};
-    let mapped = 0;
-    let attention = 0;
-
+    const seen = {};
+    let appointments = 0, mapped = 0, attention = 0;
     rows.forEach(function(row) {
       const eventId = tmv3_clean_(row['Event ID']);
-      if (eventId && unique[eventId]) return;
-      if (eventId) unique[eventId] = true;
-
+      if (eventId && seen[eventId]) return;
+      if (eventId) seen[eventId] = true;
+      appointments++;
       const start = tmv3_parseDateTime_(row['Calendar Start']);
-      const timeKey = start ? Utilities.formatDate(start, TMV3_TIMEZONE, 'HH:mm') : '99:99';
-      const timeLabel = start ? Utilities.formatDate(start, TMV3_TIMEZONE, 'h:mm a') : 'Unscheduled';
-      const customer = customerName_(row);
+      const hourKey = start ? Utilities.formatDate(start, TMV3_TIMEZONE, 'HH') : '99';
+      const mappingStatus = tmv3_clean_(row['Mapping Status']).toUpperCase();
+      const evidence = tmv3_clean_(row['Task Customer / IDs (Evidence)']);
+      const locationReview = /CREATE REQUIRED/i.test(evidence);
+      const needsYou = /NOT_RUN|REVIEW|BLOCKED/.test(mappingStatus) || locationReview;
       const task = taskLabel_(row);
-      const needsAttention = rowNeedsAttention_(row);
-      const hasTask = task !== 'NO TASK';
-
-      if (!scheduleByTime[timeKey]) {
-        scheduleByTime[timeKey] = {
-          label: timeLabel,
-          Install: [],
-          Delivery: [],
-          Service: [],
-          PreInspection: [],
-          flags: []
-        };
-      }
-
       const taskUrl = tmv3_clean_(row['Existing Task Link']);
       const calendarUrl = tmv3_clean_(row['Calendar Event Link']);
-      const linkUrl = taskUrl || calendarUrl;
-      const evidence = tmv3_clean_(row['Task Customer / IDs (Evidence)']);
+      const customer = customerName_(row);
       const issue = tmv3_clean_(row['Issue / Next Action']);
-      const locationReview = /CREATE REQUIRED/i.test(evidence);
-      const reviewNote = needsAttention
-        ? [
-            'REVIEW NEEDED',
-            '',
-            taskUrl ? ('Task: ' + task) : 'No Striven Task exists yet.',
-            'Issue: ' + (
-              locationReview
-                ? 'Customer-owned Location is unresolved.'
-                : (issue || 'Appointment requires review.')
-            ),
-            '',
-            'Next action: ' + (
-              locationReview
-                ? 'Verify the correct customer-owned Location before any relationship write.'
-                : (issue || 'Review and correct the source appointment, then rerun V3.')
-            )
-          ].join('\n')
-        : '';
-
-      scheduleByTime[timeKey][vertical].push({
-        display: customer + (task ? '\n' + task : ''),
-        url: linkUrl,
-        note: reviewNote
-      });
-
-      if (needsAttention) {
-        scheduleByTime[timeKey].flags.push('ATTENTION');
-        attention++;
-
-        attentionRows.push({
-          values: [
-            locationReview ? 'CHECK' : 'ATTENTION',
-            timeLabel,
-            vertical,
-            customer,
-            locationReview
-              ? 'Customer-owned Location unresolved'
-              : (issue || 'Appointment requires attention'),
-            locationReview
-              ? 'Verify Location before any relationship write'
-              : (issue || 'Review appointment')
-          ],
-          url: linkUrl,
-          note: reviewNote,
-          taskUrl: taskUrl,
-          calendarUrl: calendarUrl,
-          eventId: eventId
-        });
-      }
-
-      if (hasTask) mapped++;
-      else totalNoTask++;
+      const plain = needsYou ? tmv3_morningPlainIssue_(vertical, issue, locationReview) : null;
+      if (task) { mapped++; totalMapped++; } else { totalNoTask++; }
+      if (needsYou) attention++;
+      if (!hours[hourKey]) hours[hourKey] = {label:start ? Utilities.formatDate(start, TMV3_TIMEZONE, 'h a') : '—',
+        Install:[], Delivery:[], Service:[], PreInspection:[]};
+      hours[hourKey][vertical].push({
+        text:(needsYou ? '⚠ ' : task ? '✓ ' : '• ') + (start ? fmtTime(start) + '  ' : '') + customer.slice(0, 40) + (task ? '  ' + task : ''),
+        url:taskUrl || calendarUrl, needsYou:needsYou, hasTask:!!task,
+        note:needsYou ? plain.what + '\n→ ' + plain.todo + (issue && issue !== plain.what ? '\n\nEngine: ' + issue : '') : ''});
+      if (needsYou) needs.push({level:locationReview ? 'CHECK' : 'ATTENTION', time:start ? fmtTime(start) : '', sort:start ? start.getTime() : 0,
+        vertical:vertical, customer:customer, url:taskUrl || calendarUrl, what:plain.what, todo:plain.todo, raw:issue});
     });
+    totalAppointments += appointments; totalAttention += attention;
+    summaries.push({vertical:vertical, appointments:appointments, mapped:mapped, attention:attention});
+  });
 
-    const appointments = Object.keys(unique).length;
-    totalAppointments += appointments;
-    totalMapped += mapped;
-    totalAttention += attention;
+  let discovery = {records:[], total:0, review:0};
+  try { discovery = tmv3_preInspectionDiscoveryStatus() || discovery; } catch (ignored) {}
+  (discovery.records || []).filter(function(r) { return r.status === 'REVIEW_VISIT_TYPE' || r.status === 'INSTALLATION'; }).forEach(function(r) {
+    const install = r.status === 'INSTALLATION';
+    const start = r.start ? new Date(r.start) : null;
+    needs.push({level:'CHECK', time:start ? tmv3_compactDateTime_(r.start) : '', sort:start ? start.getTime() : 0,
+      vertical:install ? 'Install' : 'PreInspection', customer:r.title || '(event)', url:tmv3_calendarEventUrl_(r.eventId, r.calendarId),
+      what:install ? 'Booked as a pre-inspection, but an approved order exists at this address' : 'Not sure this is a pre-inspection',
+      todo:install ? 'Move it to the Install calendar' : 'Check the customer, address and Sales Order', raw:r.reason || ''});
+  });
+  needs.sort(function(a, b) { return (a.level === b.level ? 0 : a.level === 'ATTENTION' ? -1 : 1) || a.sort - b.sort; });
 
-    summaries.push({
-      vertical: vertical,
-      appointments: appointments,
-      mapped: mapped,
-      attention: attention
+  // Automation health (read-only).
+  const props = PropertiesService.getScriptProperties().getProperties();
+  let held = 0;
+  Object.keys(props).forEach(function(k) {
+    if (k.indexOf('TMV3_VERTICAL_EVENT_') !== 0) return;
+    try { const v = JSON.parse(props[k]); if (v && (v.state === 'UNCERTAIN' || v.state === 'INTENT')) held++; } catch (ignored) {}
+  });
+  const sweeps = ['Install','Delivery','Service'].map(function(v) {
+    let s = null; try { s = JSON.parse(props['TMV3_VERTICAL_SWEEP_' + v] || 'null'); } catch (ignored) {}
+    return {vertical:v, state:s};
+  });
+  const behind = sweeps.filter(function(x) { return x.state && !x.state.complete && Number(x.state.total) > Number(x.state.cursor); });
+  let chain = null; try { chain = typeof tmv3_slotChainRead_ === 'function' ? tmv3_slotChainRead_() : null; } catch (ignored) {}
+  const sourceAt = Number(props.TMV3_SOURCE_REFRESH_SLOT_ATTEMPT_AT || 0);
+
+  // ---------- layout ----------
+  const W = 9, values = [], fmt = [];       // fmt: {row, col, rows, cols, ...style}
+  function row(cells) { const r = cells.slice(0, W); while (r.length < W) r.push(''); values.push(r); return values.length; }
+  function style(r, c, nr, nc, s) { fmt.push(Object.assign({r:r, c:c, nr:nr, nc:nc}, s)); }
+
+  // Title band
+  let r = row(['MORNING OPS']);
+  style(r, 1, 1, W, {merge:true, bg:C.band, color:'#ffffff', bold:true, size:20, h:44});
+  r = row([Utilities.formatDate(now, TMV3_TIMEZONE, 'EEEE, MMMM d') + '   ·   updated ' + fmtTime(now)]);
+  style(r, 1, 1, W, {merge:true, bg:C.band, color:'#c9cdd2', size:11, h:24});
+  row([]);
+
+  // Status banner
+  const bannerState = held ? 'bad' : (totalAttention || behind.length) ? 'warn' : 'ok';
+  const bannerText = (bannerState === 'ok' ? '✅  All good — ' : bannerState === 'warn' ? '⚠  ' : '❗  ') +
+    totalAppointments + ' appointment' + (totalAppointments === 1 ? '' : 's') + ' today' +
+    (needs.length ? '  ·  ' + needs.length + ' need' + (needs.length === 1 ? 's' : '') + ' you' : '  ·  nothing needs you') +
+    (held ? '  ·  ' + held + ' held write' + (held === 1 ? '' : 's') + ' to reconcile' : '') +
+    (behind.length ? '  ·  still checking ' + behind.map(function(x) { return x.vertical; }).join(', ') : '');
+  r = row([bannerText]);
+  style(r, 1, 1, W, {merge:true, bg:C[bannerState + 'Bg'], color:C[bannerState + 'Ink'], bold:true, size:13, h:36, pad:true});
+  row([]);
+
+  // Workflow cards: B:C, D:E, F:G, H:I
+  const cardTop = values.length + 1;
+  for (let i = 0; i < 5; i++) row([]);
+  summaries.forEach(function(s, i) {
+    const col = 2 + i * 2, color = C[s.vertical], ready = s.appointments - s.attention;
+    values[cardTop - 1][col - 1] = TMV3_MORNING_LABELS[s.vertical];
+    values[cardTop][col - 1] = s.appointments;
+    values[cardTop + 1][col - 1] = s.appointments === 1 ? 'appointment today' : 'appointments today';
+    values[cardTop + 2][col - 1] = s.appointments ? '=SPARKLINE({' + ready + ',' + s.attention + '},{"charttype","bar";"max",' + s.appointments +
+      ';"color1","' + C.okInk + '";"color2","#e0a400"})' : '';
+    values[cardTop + 3][col - 1] = s.appointments ? '✓ ' + ready + ' ready' + (s.attention ? '   ⚠ ' + s.attention + ' need you' : '') : 'Nothing booked';
+    style(cardTop, col, 1, 2, {merge:true, bg:color, color:'#ffffff', bold:true, size:10, align:'center'});
+    style(cardTop + 1, col, 1, 2, {merge:true, bg:C.paper, color:C.ink, bold:true, size:30, align:'center'});
+    style(cardTop + 2, col, 1, 2, {merge:true, bg:C.paper, color:C.muted, size:9, align:'center'});
+    style(cardTop + 3, col, 1, 2, {merge:true, bg:C.paper, align:'center'});
+    style(cardTop + 4, col, 1, 2, {merge:true, bg:s.attention ? C.warnBg : C.paper, color:s.attention ? C.warnInk : C.okInk, bold:true, size:10, align:'center'});
+    style(cardTop, col, 5, 2, {border:color});
+  });
+  style(cardTop + 1, 1, 1, 1, {h:52});
+  row([]);
+
+  // Timeline
+  r = row(['TODAY']);
+  style(r, 1, 1, W, {merge:true, bg:C.section, color:C.ink, bold:true, size:11, h:28, pad:true});
+  r = row(['', TMV3_MORNING_LABELS.Install, '', TMV3_MORNING_LABELS.Delivery, '', TMV3_MORNING_LABELS.Service, '', TMV3_MORNING_LABELS.PreInspection, '']);
+  verticals.forEach(function(v, i) { style(r, 2 + i * 2, 1, 2, {merge:true, color:C[v], bold:true, size:9, align:'center'}); });
+  const timeline = [];
+  const hourKeys = Object.keys(hours).sort();
+  if (!hourKeys.length) {
+    r = row(['', 'No appointments on the calendars today.']);
+    style(r, 2, 1, 8, {merge:true, color:C.muted, italic:true});
+  }
+  hourKeys.forEach(function(hk) {
+    const slot = hours[hk];
+    r = row([slot.label]);
+    style(r, 1, 1, 1, {color:C.muted, bold:true, align:'right', valign:'top'});
+    verticals.forEach(function(v, i) {
+      const entries = slot[v];
+      const col = 2 + i * 2;
+      if (!entries.length) { style(r, col, 1, 2, {merge:true}); return; }
+      const worst = entries.some(function(e) { return e.needsYou; }) ? 'warn' : entries.every(function(e) { return e.hasTask; }) ? 'ok' : 'idle';
+      style(r, col, 1, 2, {merge:true, bg:C[worst + 'Bg'], color:worst === 'warn' ? C.warnInk : C.ink, size:10, valign:'top', wrap:true});
+      timeline.push({r:r, c:col, entries:entries});
     });
   });
+  row([]);
 
-  const discovery=tmv3_preInspectionDiscoveryStatus();
-  (discovery.records || []).filter(function(record){return record.status==='REVIEW_VISIT_TYPE' || record.status==='INSTALLATION';}).forEach(function(record){
-    attentionRows.push({values:['CHECK',tmv3_compactDateTime_(record.start),record.status==='INSTALLATION'?'Install':'PreInspection?',record.title,
-      record.reason,record.status==='INSTALLATION'?'Route to Installation workflow; no PreInspection Task.':'Review customer, site and current Sales Order evidence.'],
-      url:tmv3_calendarEventUrl_(record.eventId,record.calendarId),calendarUrl:tmv3_calendarEventUrl_(record.eventId,record.calendarId),
-      taskUrl:'',eventId:record.eventId,note:record.status==='INSTALLATION' ? 'Verified approved/in-progress Order at this job site. Route to Install; no PreInspection Task.' : 'Likely visit awaiting verified customer, job site and current Order classification.'});
-  });
-  if(discovery.truncated)attentionRows.push({values:['CHECK','','PreInspection?','Additional candidates',
-    'Discovery has '+discovery.total+' candidates; compact display is limited.','Use tmv3_refreshPreInspectionDiscovery / audit source calendars.'],url:'',note:'',taskUrl:'',calendarUrl:'',eventId:''});
-  const values = [];
-  values.push(['MORNING OPS — TODAY','','','','','']);
-  values.push([
-    Utilities.formatDate(today, TMV3_TIMEZONE, 'EEEE, MMMM d, yyyy'),
-    '','','','',TMV3.MODE
-  ]);
-  values.push(['','','','','','']);
-  values.push(['TODAY',totalAppointments,'MAPPED',totalMapped,'ATTENTION',totalAttention]);
-  values.push(['NO TASK',totalNoTask,'INSTALL',(summaries[0] || {}).appointments || 0,'DELIVERY',(summaries[1] || {}).appointments || 0]);
-  values.push(['SERVICE',(summaries[2] || {}).appointments || 0,'PREINSPECTION',(summaries[3] || {}).appointments || 0,'','']);
-  values.push(['DISCOVERY',discovery.total || 0,'VISIT TYPE REVIEW',discovery.review || 0,'','']);
-  values.push(["TODAY'S SCHEDULE",'','','','','']);
-  values.push(['Time','Install','Delivery','Service','PreInspection','Flag']);
-
-  Object.keys(scheduleByTime).sort().forEach(function(timeKey) {
-    const slot = scheduleByTime[timeKey];
-    values.push([
-      slot.label,
-      slot.Install.map(function(x){ return x.display; }).join('\n\n'),
-      slot.Delivery.map(function(x){ return x.display; }).join('\n\n'),
-      slot.Service.map(function(x){ return x.display; }).join('\n\n'),
-      slot.PreInspection.map(function(x){ return x.display; }).join('\n\n'),
-      slot.flags.length ? 'ATTENTION' : ''
-    ]);
-  });
-
-  values.push(['','','','','','']);
-  values.push(['NEEDS ATTENTION','','','','','']);
-  values.push(['Priority','Time','Vertical','Customer / Event','Issue','Next Action']);
-
-  if (!attentionRows.length) {
-    values.push(['OK','','','','No attention items for today.','']);
+  // Needs you
+  r = row(['NEEDS YOU' + (needs.length ? '  (' + needs.length + ')' : '')]);
+  style(r, 1, 1, W, {merge:true, bg:C.section, color:C.ink, bold:true, size:11, h:28, pad:true});
+  const needsRows = [];
+  if (!needs.length) {
+    r = row(['', '✅  Nothing needs you today.']);
+    style(r, 2, 1, 8, {merge:true, color:C.okInk, bold:true});
   } else {
-    attentionRows.forEach(function(item) {
-      values.push(item.values.slice(0,6));
+    r = row(['', 'When', 'Workflow', 'Customer', 'What’s wrong', '', '', 'What to do', '']);
+    style(r, 1, 1, W, {color:C.muted, bold:true, size:9});
+    style(r, 5, 1, 3, {merge:true}); style(r, 8, 1, 2, {merge:true});
+    needs.forEach(function(n) {
+      r = row([n.level === 'ATTENTION' ? '⚠' : '?', n.time, n.vertical, n.customer, n.what, '', '', n.todo, '']);
+      const bad = n.level === 'ATTENTION';
+      style(r, 1, 1, 1, {bg:bad ? C.warnBg : C.idleBg, color:bad ? C.warnInk : C.muted, bold:true, align:'center', size:13});
+      style(r, 2, 1, 1, {color:C.muted, size:10});
+      style(r, 3, 1, 1, {color:C[n.vertical] || C.ink, bold:true, size:9});
+      style(r, 4, 1, 1, {bold:true, wrap:true});
+      style(r, 5, 1, 3, {merge:true, wrap:true});
+      style(r, 8, 1, 2, {merge:true, wrap:true, color:C.okInk});
+      style(r, 1, 1, W, {bottom:C.line, valign:'middle'});
+      needsRows.push({r:r, n:n});
     });
   }
+  row([]);
 
-  // Full-grid reset: Morning Ops must never retain stale rows/columns from an older layout.
-  sh.getRange(1,1,sh.getMaxRows(),sh.getMaxColumns())
-    .breakApart()
-    .clearContent()
-    .clearFormat();
-
-  if (sh.getMaxColumns() < 7) {
-    sh.insertColumnsAfter(sh.getMaxColumns(), 7 - sh.getMaxColumns());
+  // Automation
+  r = row(['AUTOMATION']);
+  style(r, 1, 1, W, {merge:true, bg:C.section, color:C.ink, bold:true, size:11, h:28, pad:true});
+  const chips = [];
+  if (chain) {
+    const step = chain.step || {};
+    const done = chain.status === 'COMPLETE' || step.vertical === 'Sheets';
+    chips.push({label:'Last run', value:(chain.slot || '') + (chain.day && chain.day !== todayKey ? ' (' + chain.day + ')' : '') + ' — ' +
+      (done ? 'finished' + (chain.finishedAt ? ' ' + fmtTime(new Date(chain.finishedAt)) : '') : 'running' + (step.vertical ? ': ' + step.vertical + (step.pass > 1 ? ' pass ' + step.pass : '') : '')),
+      state:done ? 'ok' : 'warn'});
   }
-  if (sh.getMaxRows() < values.length) {
-    sh.insertRowsAfter(sh.getMaxRows(), values.length - sh.getMaxRows());
+  chips.push({label:'This page', value:'updated ' + fmtTime(now), state:'ok'});
+  chips.push({label:'Striven data', value:sourceAt ? 'refreshed ' + fmtTime(new Date(sourceAt)) + (Date.now() - sourceAt > 12 * 3600000 ? ' (old)' : '') : 'unknown',
+    state:sourceAt && Date.now() - sourceAt < 12 * 3600000 ? 'ok' : 'warn'});
+  chips.push({label:'Held writes', value:held ? held + ' to reconcile' : 'none', state:held ? 'bad' : 'ok'});
+  r = row([]);
+  const r2 = row([]);
+  chips.forEach(function(chip, i) {
+    const col = 2 + i * 2;
+    values[r - 1][col - 1] = chip.label.toUpperCase();
+    values[r2 - 1][col - 1] = chip.value;
+    style(r, col, 1, 2, {merge:true, bg:C[chip.state + 'Bg'], color:C.muted, size:8, bold:true, align:'center'});
+    style(r2, col, 1, 2, {merge:true, bg:C[chip.state + 'Bg'], color:C[chip.state + 'Ink'], bold:true, size:10, align:'center', wrap:true});
+  });
+  if (sweeps.some(function(x) { return x.state; })) {
+    const r3 = row(['', 'Checks today: ' + sweeps.map(function(x) {
+      const s = x.state || {};
+      if (!x.state) return x.vertical + ' —';
+      return x.vertical + ' ' + Number(s.cursor || 0) + '/' + Number(s.total || 0) + (s.complete ? ' ✓' : '') +
+        (Number(s.skipped || 0) ? ' (' + s.skipped + ' unchanged, skipped)' : '');
+    }).join('   ·   ')]);
+    style(r3, 2, 1, 8, {merge:true, color:C.muted, size:9});
   }
 
-  sh.getRange(1,1,values.length,6).setValues(values);
-
-  // Visual snapshot layout.
+  // ---------- write ----------
+  sh.getRange(1, 1, sh.getMaxRows(), sh.getMaxColumns()).breakApart().clearContent().clearFormat().clearNote();
+  if (sh.getMaxColumns() < W) sh.insertColumnsAfter(sh.getMaxColumns(), W - sh.getMaxColumns());
+  if (sh.getMaxRows() < values.length + 5) sh.insertRowsAfter(sh.getMaxRows(), values.length + 5 - sh.getMaxRows());
+  sh.showColumns(1, W);
+  if (sh.getMaxColumns() > W) sh.hideColumns(W + 1, sh.getMaxColumns() - W);
+  sh.setFrozenRows(0);
   sh.setHiddenGridlines(true);
-  sh.setFrozenRows(2);
-  sh.showColumns(1,6);
-  if (sh.getMaxColumns() > 6) {
-    sh.hideColumns(7,sh.getMaxColumns() - 6);
-  }
+  const all = sh.getRange(1, 1, values.length, W);
+  all.setFontFamily('Arial').setFontSize(10).setFontColor(C.ink).setVerticalAlignment('middle');
+  // Formulas (sparklines) go in with setFormulas; everything else as values.
+  const formulas = values.map(function(rw) { return rw.map(function(v) { return typeof v === 'string' && v.charAt(0) === '=' ? v : ''; }); });
+  all.setValues(values.map(function(rw) { return rw.map(function(v) { return typeof v === 'string' && v.charAt(0) === '=' ? '' : v; }); }));
+  formulas.forEach(function(rw, i) { rw.forEach(function(f, j) { if (f) sh.getRange(i + 1, j + 1).setFormula(f); }); });
 
-  sh.getRange(1,1,1,6).merge()
-    .setBackground('#1f1f1f')
-    .setFontColor('#ffffff')
-    .setFontWeight('bold')
-    .setFontSize(16)
-    .setHorizontalAlignment('left')
-    .setVerticalAlignment('middle');
-
-  sh.getRange(2,1,1,5).merge()
-    .setBackground('#1f1f1f')
-    .setFontColor('#e6e6e6')
-    .setFontWeight('bold');
-  sh.getRange(2,6)
-    .setBackground('#1f1f1f')
-    .setFontColor('#e6e6e6')
-    .setFontWeight('bold')
-    .setHorizontalAlignment('right');
-
-  const sectionRows = [8, values.findIndex(function(r){ return r[0] === 'NEEDS ATTENTION'; }) + 1]
-    .filter(function(r){ return r > 0; });
-  sectionRows.forEach(function(rowNum) {
-    sh.getRange(rowNum,1,1,6).merge()
-      .setBackground('#e9edf2')
-      .setFontWeight('bold')
-      .setFontSize(11);
+  fmt.forEach(function(f) {
+    const rg = sh.getRange(f.r, f.c, f.nr, f.nc);
+    if (f.merge && f.nc * f.nr > 1) rg.merge();
+    if (f.bg) rg.setBackground(f.bg);
+    if (f.color) rg.setFontColor(f.color);
+    if (f.bold) rg.setFontWeight('bold');
+    if (f.italic) rg.setFontStyle('italic');
+    if (f.size) rg.setFontSize(f.size);
+    if (f.align) rg.setHorizontalAlignment(f.align);
+    if (f.valign) rg.setVerticalAlignment(f.valign);
+    if (f.wrap) rg.setWrap(true);
+    if (f.border) rg.setBorder(true, true, true, true, false, false, f.border, SpreadsheetApp.BorderStyle.SOLID_MEDIUM);
+    if (f.bottom) rg.setBorder(null, null, true, null, null, null, f.bottom, SpreadsheetApp.BorderStyle.SOLID);
+    if (f.h) sh.setRowHeight(f.r, f.h);
   });
 
-  // KPI blocks.
-  sh.getRange(4,1,1,2).setBackground('#dceeff');
-  sh.getRange(4,3,1,2).setBackground('#def3e4');
-  sh.getRange(4,5,1,2).setBackground('#ffe5bd');
-  sh.getRange(5,1,1,2).setBackground(totalNoTask ? '#ffd9d9' : '#def3e4');
-  sh.getRange(5,3,2,4).setBackground('#f3f4f6');
-  sh.getRange(4,1,3,6)
-    .setFontWeight('bold')
-    .setHorizontalAlignment('center')
-    .setVerticalAlignment('middle')
-    .setWrap(true);
-
-  const scheduleHeaderRow = 9;
-  sh.getRange(scheduleHeaderRow,1,1,6)
-    .setBackground('#2f3742')
-    .setFontColor('#ffffff')
-    .setFontWeight('bold')
-    .setHorizontalAlignment('center');
-
-  const scheduleStart = 10;
-  const scheduleEnd = scheduleStart + Object.keys(scheduleByTime).length - 1;
-  if (scheduleEnd >= scheduleStart) {
-    sh.getRange(scheduleStart,2,scheduleEnd-scheduleStart+1,1).setBackground('#e8f1ff');
-    sh.getRange(scheduleStart,3,scheduleEnd-scheduleStart+1,1).setBackground('#eaf7ec');
-    sh.getRange(scheduleStart,4,scheduleEnd-scheduleStart+1,1).setBackground('#f4ecff');
-    sh.getRange(scheduleStart,5,scheduleEnd-scheduleStart+1,1).setBackground('#fff5dc');
-    sh.getRange(scheduleStart,1,scheduleEnd-scheduleStart+1,6)
-      .setVerticalAlignment('middle')
-      .setWrap(true);
-
-    for (let r = scheduleStart; r <= scheduleEnd; r++) {
-      const flag = tmv3_clean_(sh.getRange(r,6).getValue());
-      if (flag === 'ATTENTION') {
-        sh.getRange(r,1,1,6).setFontWeight('bold');
-        sh.getRange(r,6).setBackground('#ffd59a');
-      }
-    }
-  }
-
-  // Make the snapshot actionable: task cells link to Striven; no-task items link to Calendar.
-  const verticalColumn = { Install: 2, Delivery: 3, Service: 4, PreInspection: 5 };
-  Object.keys(scheduleByTime).sort().forEach(function(timeKey, slotIndex) {
-    const slot = scheduleByTime[timeKey];
-    const rowNum = scheduleStart + slotIndex;
-
-    ['Install','Delivery','Service','PreInspection'].forEach(function(vertical) {
-      const entries = slot[vertical] || [];
-      if (!entries.length) return;
-
-      const cell = sh.getRange(rowNum, verticalColumn[vertical]);
-      const text = entries.map(function(x){ return x.display; }).join('\n\n');
-      const builder = SpreadsheetApp.newRichTextValue().setText(text);
-      let offset = 0;
-
-      entries.forEach(function(entry, idx) {
-        if (entry.url) {
-          builder.setLinkUrl(offset, offset + entry.display.length, entry.url);
-        }
-        offset += entry.display.length + (idx < entries.length - 1 ? 2 : 0);
-      });
-
-      cell.setRichTextValue(builder.build());
-
-      const notes = entries
-        .map(function(x){ return x.note; })
-        .filter(Boolean);
-      if (notes.length) {
-        cell.setNote(notes.join('\n\n--------------------\n\n'));
-      } else {
-        cell.setNote('');
-      }
+  // Clickable timeline entries (Task link, else Calendar link) with plain-language notes.
+  timeline.forEach(function(t) {
+    const text = t.entries.map(function(e) { return e.text; }).join('\n');
+    const b = SpreadsheetApp.newRichTextValue().setText(text);
+    let offset = 0;
+    t.entries.forEach(function(e) {
+      if (e.url) b.setLinkUrl(offset, offset + e.text.length, e.url);
+      offset += e.text.length + 1;
     });
+    const cell = sh.getRange(t.r, t.c);
+    cell.setRichTextValue(b.build());
+    const notes = t.entries.filter(function(e) { return e.note; }).map(function(e) { return e.text + '\n' + e.note; });
+    if (notes.length) cell.setNote(notes.join('\n\n——————\n\n'));
+  });
+  needsRows.forEach(function(x) {
+    const cell = sh.getRange(x.r, 4);
+    if (x.n.url) cell.setRichTextValue(SpreadsheetApp.newRichTextValue().setText(x.n.customer).setLinkUrl(x.n.url).build());
+    if (x.n.raw) sh.getRange(x.r, 5).setNote('Engine detail: ' + x.n.raw);
   });
 
-  const attentionTitleRow = sectionRows[1];
-  const attentionHeaderRow = attentionTitleRow + 1;
-  const attentionDataStart = attentionHeaderRow + 1;
-  sh.getRange(attentionHeaderRow,1,1,6)
-    .setBackground('#2f3742')
-    .setFontColor('#ffffff')
-    .setFontWeight('bold');
-
-  for (let i = 0; i < Math.max(1, attentionRows.length); i++) {
-    const rowNum = attentionDataStart + i;
-    const priority = tmv3_clean_(sh.getRange(rowNum,1).getValue());
-    sh.getRange(rowNum,1,1,6)
-      .setBackground(priority === 'ATTENTION' ? '#ffe0c2' : '#fff2bf')
-      .setWrap(true)
-      .setVerticalAlignment('middle');
-  }
-
-  attentionRows.forEach(function(item, index) {
-    const rowNum = attentionDataStart + index;
-    const customerCell = sh.getRange(rowNum, 4);
-    if (item.url) {
-      customerCell.setRichTextValue(
-        SpreadsheetApp.newRichTextValue()
-          .setText(item.values[3])
-          .setLinkUrl(item.url)
-          .build()
-      );
-    }
-    customerCell.setNote(item.note || '');
-    sh.getRange(rowNum, 5).setNote(item.note || '');
+  sh.setColumnWidth(1, 64);
+  for (let c = 2; c <= W; c++) sh.setColumnWidth(c, 118);
+  // Merged cells do not auto-size: size each row from its own content.
+  const lineHeight = 17;
+  const rowLines = {};
+  timeline.forEach(function(t) { rowLines[t.r] = Math.max(rowLines[t.r] || 1, t.entries.length); });
+  needsRows.forEach(function(x) {
+    rowLines[x.r] = Math.max(Math.ceil(String(x.n.what).length / 48), Math.ceil(String(x.n.todo).length / 32), Math.ceil(String(x.n.customer).length / 16), 1);
   });
-
-  [90,180,180,180,180,300].forEach(function(px,index) {
-    sh.setColumnWidth(index + 1, px);
-  });
-
-  sh.setRowHeight(1, 30);
-  sh.setRowHeight(2, 24);
-  sh.autoResizeRows(3, Math.max(1, values.length - 2));
+  Object.keys(rowLines).forEach(function(k) { sh.setRowHeight(Number(k), rowLines[k] * lineHeight + 12); });
+  SpreadsheetApp.flush();
 
   return {
-    status: 'TODAY_SNAPSHOT',
-    date: todayKey,
-    mode: TMV3.MODE,
-    appointments: totalAppointments,
-    mapped: totalMapped,
-    attention: totalAttention,
-    noTask: totalNoTask,
-    verticals: summaries
+    status:'TODAY_SNAPSHOT', layout:'VISUAL_2026_12_04', date:todayKey, mode:TMV3.MODE,
+    appointments:totalAppointments, mapped:totalMapped, attention:totalAttention, noTask:totalNoTask,
+    needsYou:needs.length, heldWrites:held, verticals:summaries
   };
 }
 
