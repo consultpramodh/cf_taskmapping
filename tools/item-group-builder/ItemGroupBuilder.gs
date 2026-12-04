@@ -384,7 +384,7 @@ function tmig_addPackagesToSalesOrder29267() {
 }
 
 function tmig_planAddPackagesToSalesOrder(orderId) {
-  const id = Number(orderId);
+  const id = tmig_orderIdOrDefault_(orderId);
   const ss = tmig_spreadsheet_();
   const order = tmig_get_('/v1/sales-orders/' + id) || {};
   tmig_backupOrder_(ss, id, order);
@@ -428,7 +428,7 @@ function tmig_planAddPackagesToSalesOrder(orderId) {
 }
 
 function tmig_addPackagesToSalesOrder(orderId) {
-  const id = Number(orderId);
+  const id = tmig_orderIdOrDefault_(orderId);
   if (PropertiesService.getScriptProperties().getProperty('TMIG_ALLOW_SO_UPDATE') !== 'YES') {
     throw new Error('Order updates are switched off. Set script property TMIG_ALLOW_SO_UPDATE = YES first.');
   }
@@ -520,6 +520,13 @@ function tmig_addPackagesToSalesOrder(orderId) {
   } finally {
     lock.releaseLock();
   }
+}
+
+/** Run button passes no ID (or an event object): default to SO 29267. */
+function tmig_orderIdOrDefault_(orderId) {
+  const id = (typeof orderId === 'number' || typeof orderId === 'string') ? Number(orderId) : 29267;
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Invalid Sales Order ID: ' + orderId);
+  return id;
 }
 
 function tmig_backupOrder_(ss, id, order) {
