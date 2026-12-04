@@ -120,6 +120,11 @@ function tmig_rebuildProposalFromLinesSheet(linesSheetName) {
   return groups.length;
 }
 
+/** Run-button wrapper: the existing "Venting Package" Item Group on SO 29267. */
+function tmig_inspectItem42686() {
+  return tmig_inspectItem(42686);
+}
+
 /**
  * Read-only. Logs Striven's JSON for one item. Point it at an existing Item
  * Group so the create step can copy Striven's exact structure.
