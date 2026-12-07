@@ -356,7 +356,17 @@ function cwcMatches_(e, orders, addresses) {
   }
   // Match on whole words in the location or title ("14 main" must not match "114 main").
   const hay = ' ' + cwcNormalize_(e.loc + ' ' + e.title) + ' ';
-  return addresses.some(a => { const n = cwcNormalize_(a); return !!n && hay.indexOf(' ' + n + ' ') >= 0; });
+  if (addresses.some(a => { const n = cwcNormalize_(a); return !!n && hay.indexOf(' ' + n + ' ') >= 0; })) return true;
+  // Event titles often leave out the street type ("3 Pogson - Tyler DeNobrega" for 3 Pogson Dr):
+  // number + street name, whole words, street name of 4+ letters.
+  return addresses.some(a => {
+    const n = cwcNormalize_(cwcStreetNoType_(a));
+    return /^\d+ [a-z]{4,}/.test(n) && hay.indexOf(' ' + n + ' ') >= 0;
+  });
+}
+/** "3 Pogson Dr" -> "3 Pogson" (street type removed). */
+function cwcStreetNoType_(a) {
+  return String(a).replace(/\s+(road|rd|street|st|drive|dr|lane|ln|avenue|ave|grove|court|ct|crescent|cres|boulevard|blvd|line|trail|trl|way|place|pl|circle|cir|parkway|pkwy|terrace|terr|gate|heights|hts)\.?$/i, '');
 }
 function cwcAddresses_(text) {
   const re = /\b\d{1,5}\s+[A-Za-z0-9][A-Za-z0-9 .'-]{1,60}?\s+(?:road|rd|street|st|drive|dr|lane|ln|avenue|ave|grove|court|ct|crescent|cres|boulevard|blvd|line|trail|trl|way|place|pl|circle|cir|parkway|pkwy|terrace|terr|gate|heights|hts)\b/gi;
@@ -471,6 +481,9 @@ function contractorAuditStrivenCandidates() {
       const r = rows[i];
       if (!r[4]) { out[i] = cwcAuditRow_([], '', '', 'SKIPPED: summary row'); continue; }
       if (/^EXCLUDE/.test(r[13])) { out[i] = cwcAuditRow_([], '', '', 'SKIPPED: receipt/statement'); continue; }
+      // Rows with no calendar match yet: look again (the event may have been added, or the
+      // match rule improved since the email was read). Found matches are written to the row.
+      if (!r[11]) try { cwcRefreshCalendarMatch_(sh, i, r, ctx); } catch (e) { Logger.log('Calendar re-match row ' + (i + 2) + ': ' + (e && e.message || e)); }
       try { out[i] = cwcVerifyRow_(r, ctx); }
       catch (e) { out[i] = cwcAuditRow_([], '', '', 'ERROR: ' + String(e && e.message || e)); }
     }
@@ -496,7 +509,11 @@ function cwcVerifyRow_(r, ctx) {
   // Collect candidate task IDs from title searches and direct ID lookups.
   const found = Object.create(null);
   const shortAddr = addresses.map(a => a.replace(/\s+(road|rd|street|st|drive|dr|lane|ln|avenue|ave|grove|court|ct|crescent|cres|boulevard|blvd|line|trail|trl|way|place|pl|circle|cir|parkway|pkwy|terrace|terr|gate|heights|hts)\.?$/i, ''));
-  for (const term of cwcUnique_(sos.concat(shortAddr))) {
+  // Customer name from the calendar title ("3 Pogson - Tyler DeNobrega"): searched too; the
+  // tasks it finds are kept below only if they carry this job's SO number or address.
+  const calNames = cwcUnique_(calText.split('\n').map(l => l.split(' | ')[0]).join(' - ').split(/\s+-\s+/)
+    .map(x => x.trim()).filter(x => x.length >= 5 && !/\d/.test(x) && /^[A-Za-z]/.test(x)));
+  for (const term of cwcUnique_(sos.concat(shortAddr, calNames.slice(0, 3)))) {
     for (const t of cwcStrivenSearch_(term, ctx)) found[t.id] = t;
   }
   for (const id of leadIds) {
@@ -580,6 +597,24 @@ function cwcVerifyRow_(r, ctx) {
   else if (tasks[0].isDone) verdict = 'ACTION: task is already marked "' + tasks[0].status + '" but was not updated after the contractor\'s email. Add the email\'s photos/invoice to the task (or confirm they were added earlier).';
   else verdict = 'ACTION: task exists but is still "' + tasks[0].status + '". Mark it complete and add the photos/invoice.';
   return cwcAuditRow_(tasks, 'YES: ' + label + (tasks.length > 1 ? ' (' + tasks.length + ')' : ''), verdicts.join('\n'), verdict + otherNote);
+}
+
+/** Re-matches a tracker row to the contractor's calendar; fills "Calendar candidates" and dates. */
+function cwcRefreshCalendarMatch_(sh, i, r, ctx) {
+  const c = CWC.contractors.filter(x => x.name === r[0])[0];
+  if (!c || !r[1]) return;
+  const orders = String(r[9] || '').split(/[,\s]+/).filter(x => /^\d{4,8}$/.test(x));
+  const addresses = String(r[10] || '').split('\n').map(x => x.trim()).filter(Boolean);
+  if (!orders.length && !addresses.length) return;
+  const d = Utilities.parseDate(r[1], CWC.timezone, 'yyyy-MM-dd h:mm a'), span = CWC.calendarWindowDays * 86400000;
+  ctx.cal = ctx.cal || {};
+  const key = c.name + '|' + Utilities.formatDate(d, CWC.timezone, 'yyyy-MM');
+  const events = ctx.cal[key] || (ctx.cal[key] = cwcLoadEvents_(c.calendarId, new Date(d.getTime() - span), new Date(d.getTime() + span)).events);
+  const matched = events.filter(e => cwcMatches_(e, orders, addresses)).slice(0, 10);
+  if (!matched.length) return;
+  r[11] = matched.map(e => e.title + ' | ' + e.loc).join('\n');
+  r[12] = matched.map(e => e.when).join('\n');
+  sh.getRange(i + 2, 12, 1, 2).setValues([[cwcSafe_(r[11]), cwcSafe_(r[12])]]);
 }
 
 /**
