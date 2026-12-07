@@ -2270,7 +2270,7 @@ function contractorLinkTasksOnCalendar(opts) {
       const info = {label: contractorCfg.calLabel || ((contractorCfg.taskType || 'Striven') + ' Task'),
         status: String(a[2] || '').split('\n')[0].split(' / ')[0].trim() || '?',
         title: String(a[1] || '').split('\n')[0].trim() || ('Task ' + taskId)};
-      const sig = [taskId, info.status, info.title].join('|');   // re-written when status or title changes
+      const sig = [taskId, info.status, info.title, 'v2'].join('|');   // re-written when status or title changes
       if (props.getProperty(doneKey) === sig) { why(i, 'calendar already shows task ' + taskId + ' as ' + info.status); continue; }
       const label = r[0] + ' – ' + r[2] + ' (task ' + taskId + ')';
       const contractor = CWC.contractors.filter(c => c.name === r[0])[0];
@@ -2340,10 +2340,14 @@ function cwcWriteTaskBlock_(calendarId, ev, taskId, dryRun, info, dayLabel) {
   if (other) return {skip: true, note: 'event "' + ev.summary + '" already links to Striven task ' + other + '; left as it is, check which task is right'};
   // The block this script writes (and the one-line form of the first version):
   //   Wood Installation Task: Done
-  //   <task name, linked to the Striven task>
-  const isHtml = /<(br|p|div|a|b|i|u|ul|li|span)\b[^>]*>/i.test(desc);
-  const block = cwcCalendarBlock_(info, url, isHtml);
+  //   Task #<id> - <task name>   (linked to the Striven task)
+  // Always written as HTML so the task name is a link; it starts with "Task #<id> - ".
   const id = String(taskId);
+  const isHtml = /<(br|p|div|a|b|i|u|ul|li|span)\b[^>]*>/i.test(desc);
+  info = Object.assign({}, info, {title: /^Task #\d+/.test(info.title) ? info.title : 'Task #' + id + ' - ' + info.title});
+  const block = cwcCalendarBlock_(info, url, true);
+  // A plain-text description becomes HTML with the same text (line breaks kept).
+  const toHtml = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\r?\n/g, '<br>');
   const ours = [
     new RegExp('<b>[^<]*Task: [^<]*</b>\\s*<br\\s*/?>\\s*<a [^>]*href="[^"]*TaskID=' + id + '"[^>]*>[^<]*</a>', 'i'),
     new RegExp('[^\\n<>]*Task: [^\\n]*\\n[^\\n]*\\nhttps?://\\S*TaskID=' + id + '\\b'),
@@ -2352,13 +2356,16 @@ function cwcWriteTaskBlock_(calendarId, ev, taskId, dryRun, info, dayLabel) {
   let newDesc, action;
   if (found) {
     if (found[0] === block) return {note: 'event "' + ev.summary + '" already shows ' + info.label + ': ' + info.status + ' (no change)'};
-    newDesc = desc.replace(found[0], block);          // only this script's own lines are rewritten
+    // only this script's own lines are rewritten
+    if (isHtml) newDesc = desc.replace(found[0], block);
+    else { const at = desc.indexOf(found[0]); newDesc = toHtml(desc.slice(0, at)) + block + toHtml(desc.slice(at + found[0].length)); }
     action = 'update';
   } else if (desc.indexOf('TaskID=' + id) >= 0) {
     return {note: 'event "' + ev.summary + '" already links to task ' + id + ' (written by hand; left as it is)'};
   } else {
     // Keep the existing text; add the block after it, in the same style (HTML or plain).
-    newDesc = desc.trim() ? desc.replace(/\s+$/, '') + (isHtml ? '<br><br>' : '\n\n') + block : block;
+    const kept = desc.replace(/\s+$/, '');
+    newDesc = kept ? (isHtml ? kept : toHtml(kept)) + '<br><br>' + block : block;
     action = 'add';
   }
   const shown = info.label + ': ' + info.status + ' / ' + info.title;
@@ -2513,7 +2520,7 @@ function contractorCalendarBackfill(opts) {
         const shared = byEvent[p.ev.id];
         if (shared.length > 1) { counts.skipped++; lines.push(p.label + ': SKIPPED, event ' + cwcEventLabel_(p.ev) + ' also matches task(s) ' + shared.filter(x => x !== p.t.id).join(', ')); continue; }
         const info = {label: c.calLabel || (c.taskType + ' Task'), status: p.t.status, title: p.t.title};
-        const key = 'cwcCalTask:' + p.t.id + ':' + p.ev.id, sig = [p.t.id, info.status, info.title, p.ev.id].join('|');
+        const key = 'cwcCalTask:' + p.t.id + ':' + p.ev.id, sig = [p.t.id, info.status, info.title, p.ev.id, 'v2'].join('|');
         if (props.getProperty(key) === sig) { counts.same++; continue; }
         if (cal.readOnly) { counts.skipped++; lines.push(p.label + ': matches ' + cwcEventLabel_(p.ev) + ' by ' + p.how + ', but the calendar is read-only'); continue; }
         if (Date.now() > deadline) { counts.left++; continue; }
