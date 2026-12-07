@@ -559,8 +559,12 @@ function cwcVerifyRow_(r, ctx) {
       }
     }
   }
-  const others = tasks.filter(t => !typeOk(t));
-  const req = tasks.filter(typeOk);
+  // A canceled task of the right type does not count when the job has a live one
+  // (e.g. 19976 Canceled next to 19975 Done); it is listed with the other tasks instead.
+  const live = tasks.filter(t => typeOk(t) && !/cancel/i.test(t.status));
+  const typeOkLive = t => typeOk(t) && (!live.length || !/cancel/i.test(t.status));
+  const others = tasks.filter(t => !typeOkLive(t));
+  const req = tasks.filter(typeOkLive);
   const otherNote = others.length ? ' (Other tasks for this job: ' + others.map(t => t.id + ' ' + t.type + ' / ' + t.status).join('; ') + ')' : '';
   const label = contractor.taskType || 'job';
   if (!req.length) {
