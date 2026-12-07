@@ -232,6 +232,7 @@ function contractorWeeklyCheck() {
       if (complete) props.setProperty(cwcLastCheckedKey_(contractor), started.toISOString());
     }
     if (added) sheet.autoResizeColumns(1, CWC.headers.length);
+    cwcSortTracker_(sheet);
     sheet.getRange(1, 1).setNote('Last run ' + cwcFormat_(started) + ' (emails since: ' + windows.join('; ') + '):\n' +
       totals.map(t => t.contractor + ': ' + t.status + (t.error ? ' - ' + t.error : ', ' + t.newRows + ' new of ' + t.emailsFound)).join('\n'));
     Logger.log(JSON.stringify({tracker: sheet.getName(), url: book.getUrl() + '#gid=' + sheet.getSheetId(),
@@ -431,6 +432,27 @@ function cwcFormat_(date) { return Utilities.formatDate(date, CWC.timezone, 'yyy
 function cwcUnique_(items) { return [...new Set(items.filter(Boolean))]; }
 function cwcSafe_(v) { return typeof v === 'string' && /^[=+\-@]/.test(v) ? "'" + v : v; }
 function cwcMarker_(name, status, note) { return [name,'','','','','','','','','','','','',status,note]; }
+/**
+ * Sorts the tracker newest email first. Column B is text ("2026-12-04 9:56 PM"), which does
+ * not sort by time, so a temporary column holds the real time, the rows are sorted on it
+ * (values, formatting and Striven links move with their row) and the column is removed.
+ */
+function cwcSortTracker_(sheet) {
+  const n = sheet.getLastRow() - 1;
+  if (n < 2) return;
+  const width = sheet.getLastColumn(), key = width + 1;
+  const keys = sheet.getRange(2, 2, n, 1).getDisplayValues().map(r => {
+    try { return [r[0] ? Utilities.parseDate(r[0], CWC.timezone, 'yyyy-MM-dd h:mm a').getTime() : 0]; } catch (e) { return [0]; }
+  });
+  const sorted = keys.every((k, i) => i === 0 || keys[i - 1][0] >= k[0]);
+  if (sorted) return;
+  const added = sheet.getMaxColumns() < key;
+  if (added) sheet.insertColumnAfter(width);
+  sheet.getRange(2, key, n, 1).setValues(keys);
+  try { sheet.getRange(2, 1, n, key).sort({column: key, ascending: false}); }
+  finally { if (added) sheet.deleteColumn(key); else sheet.getRange(1, key, sheet.getMaxRows(), 1).clear(); }
+}
+
 /** One setValues call per batch instead of one appendRow per email. */
 function cwcWriteRows_(sheet, rows) {
   if (!rows.length) return;
@@ -495,6 +517,7 @@ function contractorAuditStrivenCandidates() {
     sh.getRange(2, start, n, H.length).setValues(out.map(r => r.map(cwcSafe_)));
     cwcLinkTasks_(sh.getRange(2, start, n, 2));   // task ID + title columns
     sh.autoResizeColumns(start, H.length);
+    cwcSortTracker_(sh);
     Logger.log('Striven verification ' + (stoppedAt >= 0 ? 'paused; run again to continue.' : 'finished.') + ' No Striven changes were made.');
   } finally { cwcRelease_(); }
 }
