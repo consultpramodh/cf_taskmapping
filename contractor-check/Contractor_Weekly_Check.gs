@@ -641,7 +641,17 @@ function cwcRefreshCalendarMatch_(sh, i, r, ctx) {
   ctx.cal = ctx.cal || {};
   const key = c.name + '|' + Utilities.formatDate(d, CWC.timezone, 'yyyy-MM');
   const events = ctx.cal[key] || (ctx.cal[key] = cwcLoadEvents_(c.calendarId, new Date(d.getTime() - span), new Date(d.getTime() + span)).events);
-  const matched = events.filter(e => cwcMatches_(e, orders, addresses)).slice(0, 10);
+  let matched = events.filter(e => cwcMatches_(e, orders, addresses)).slice(0, 10);
+  // No SO or address on the event (e.g. "Robyn Goldman & Jonathan Simpson Mantel"): use the
+  // event whose title has the full name of a Striven customer at the email's address, when
+  // exactly one event in the window does.
+  if (!matched.length && addresses.length === 1) {
+    const words = t => cwcNormalize_(t).split(' ').filter(Boolean);
+    const names = cwcCustomerNamesAt_(addresses[0]).map(words).filter(w => w.length > 1);
+    const byName = names.length ? events.filter(e => { const t = ' ' + words(e.title).join(' ') + ' ';
+      return names.some(w => w.every(x => t.indexOf(' ' + x + ' ') >= 0)); }) : [];
+    if (byName.length === 1) matched = byName;
+  }
   if (!matched.length) return;
   r[11] = matched.map(e => e.title + ' | ' + e.loc).join('\n');
   r[12] = matched.map(e => e.when).join('\n');
@@ -660,7 +670,7 @@ function cwcRefreshCalendarMatch_(sh, i, r, ctx) {
  * or {ok: false, reason}.
  */
 let cwcSourceTabs_ = null;
-function cwcResolveJob_(r) {
+function cwcLoadSourceTabs_() {
   if (!cwcSourceTabs_) {
     const book = SpreadsheetApp.getActiveSpreadsheet();
     const read = name => {
@@ -672,7 +682,20 @@ function cwcResolveJob_(r) {
     };
     cwcSourceTabs_ = {orders: read('Source Orders'), locations: read('Source Locations'), customers: read('Source Customers')};
   }
-  const T = cwcSourceTabs_;
+  return cwcSourceTabs_;
+}
+
+/** Names of the Striven customers with a location at this street address (Source tabs). */
+function cwcCustomerNamesAt_(address) {
+  const T = cwcLoadSourceTabs_();
+  const key = cwcNormalize_(cwcStreetNoType_(String(address || '').split(',')[0].trim()));
+  if (!/^\d+ [a-z]/.test(key)) return [];
+  const ids = cwcUnique_(T.locations.filter(l => cwcNormalize_(cwcStreetNoType_(String(l['Address 1'] || '').split(',')[0].trim())) === key).map(l => l['Customer ID']));
+  return ids.map(id => (T.customers.filter(c => c['Customer ID'] === id)[0] || {})['Name'] || '').filter(Boolean);
+}
+
+function cwcResolveJob_(r) {
+  const T = cwcLoadSourceTabs_();
   if (!T.locations.length || !T.customers.length) return {ok: false, reason: 'the Source Locations / Source Customers tabs are empty (refresh Task Mapping sources)'};
   const customerName = id => ((T.customers.filter(c => c['Customer ID'] === id)[0] || {})['Name'] || '');
   const locById = id => T.locations.filter(l => l['Location ID'] === id)[0];
@@ -716,6 +739,14 @@ function cwcResolveJob_(r) {
   if (cands.length > 1) {
     const withOrder = cands.filter(l => salesOrders.some(o => o['Customer ID'] === l['Customer ID'] && (!o['Location ID'] || o['Location ID'] === l['Location ID'])));
     if (withOrder.length === 1) cands = withOrder;
+  }
+  // Still several: keep the customer whose full name (every word) is in the calendar event title
+  // (e.g. "Robyn Goldman & Jonathan Simpson Mantel" -> Jonathan Simpson, not Karen Goldman).
+  if (cwcUnique_(cands.map(l => l['Customer ID'])).length > 1) {
+    const words = t => cwcNormalize_(t).split(' ').filter(Boolean);
+    const evTitle = ' ' + words(String(r[11] || '').split('\n').map(l => l.split(' | ')[0]).join(' ')).join(' ') + ' ';
+    const named = cands.filter(l => { const w = words(customerName(l['Customer ID'])); return w.length > 1 && w.every(x => evTitle.indexOf(' ' + x + ' ') >= 0); });
+    if (cwcUnique_(named.map(l => l['Customer ID'])).length === 1) cands = named;
   }
   const custs = cwcUnique_(cands.map(l => l['Customer ID']));
   if (!cands.length) return {ok: false, reason: 'no Striven customer location is at ' + addr[0]};
