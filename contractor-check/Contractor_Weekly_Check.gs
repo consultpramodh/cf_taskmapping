@@ -649,6 +649,68 @@ function cwcRefreshCalendarMatch_(sh, i, r, ctx) {
 }
 
 /**
+ * For a job with NO Striven task at all: finds its Striven customer, location and Sales Order
+ * from the Task Mapping source tabs in this spreadsheet (Source Orders / Source Locations /
+ * Source Customers, refreshed by Task Mapping V3). Read-only. Never guesses:
+ *   1. the SO number (email, calendar) -> exactly one Sales Order with that number;
+ *   2. else the street address -> exactly one customer location with that street number and
+ *      name (city must appear in the email or calendar text when several match), and that
+ *      customer's Sales Order at that location when there is exactly one.
+ * Returns {ok, customerId, customerName, locationId, address, orderId, orderNumber, how, soNote}
+ * or {ok: false, reason}.
+ */
+let cwcSourceTabs_ = null;
+function cwcResolveJob_(r) {
+  if (!cwcSourceTabs_) {
+    const book = SpreadsheetApp.getActiveSpreadsheet();
+    const read = name => {
+      const sh = book.getSheetByName(name);
+      if (!sh || sh.getLastRow() < 2) return [];
+      const v = sh.getRange(1, 1, sh.getLastRow(), sh.getLastColumn()).getDisplayValues();
+      const h = v[0].map(x => String(x).trim());
+      return v.slice(1).map(row => { const o = {}; h.forEach((k, j) => o[k] = String(row[j] || '').trim()); return o; });
+    };
+    cwcSourceTabs_ = {orders: read('Source Orders'), locations: read('Source Locations'), customers: read('Source Customers')};
+  }
+  const T = cwcSourceTabs_;
+  if (!T.locations.length || !T.customers.length) return {ok: false, reason: 'the Source Locations / Source Customers tabs are empty (refresh Task Mapping sources)'};
+  const customerName = id => ((T.customers.filter(c => c['Customer ID'] === id)[0] || {})['Name'] || '');
+  const locById = id => T.locations.filter(l => l['Location ID'] === id)[0];
+  const shortAddr = l => String(l['Address 1'] || '').split(',').slice(0, 2).map(x => x.trim()).filter(Boolean).join(', ');
+  const salesOrders = T.orders.filter(o => !o['Order Type'] || /sales/i.test(o['Order Type']));
+  // 1. By SO number.
+  const sos = cwcUnique_(String(r[9] || '').split(/[,\s]+/).filter(x => /^\d{4,8}$/.test(x)).concat(cwcOrders_(String(r[11] || ''))));
+  for (const so of sos) {
+    const hits = salesOrders.filter(o => o['Order Number'] === so);
+    if (hits.length === 1 && hits[0]['Customer ID'] && hits[0]['Location ID']) {
+      const o = hits[0], loc = locById(o['Location ID']);
+      return {ok: true, customerId: o['Customer ID'], customerName: customerName(o['Customer ID']), locationId: o['Location ID'],
+        address: loc ? shortAddr(loc) : String(r[10] || '').split('\n')[0], orderId: o['Order ID'], orderNumber: so, how: 'Sales Order ' + so};
+    }
+  }
+  // 2. By street address.
+  const addr = String(r[10] || '').split('\n').map(x => x.trim()).filter(Boolean);
+  if (addr.length !== 1) return {ok: false, reason: addr.length ? 'the email names ' + addr.length + ' addresses' : 'the email has no SO number or address'};
+  const key = cwcNormalize_(cwcStreetNoType_(addr[0]));
+  if (!/^\d+ [a-z]/.test(key)) return {ok: false, reason: 'address "' + addr[0] + '" is not a street address'};
+  let cands = T.locations.filter(l => cwcNormalize_(cwcStreetNoType_(String(l['Address 1'] || '').split(',')[0].trim())) === key);
+  if (cands.length > 1) {
+    const text = ' ' + cwcNormalize_([r[2], r[8], r[11]].join(' ')) + ' ';
+    const inCity = cands.filter(l => { const city = cwcNormalize_(l['City'] || String(l['Address 1'] || '').split(',')[1] || ''); return city && text.indexOf(' ' + city + ' ') >= 0; });
+    if (inCity.length) cands = inCity;
+  }
+  const custs = cwcUnique_(cands.map(l => l['Customer ID']));
+  if (!cands.length) return {ok: false, reason: 'no Striven customer location is at ' + addr[0]};
+  if (custs.length > 1 || cands.length > 1) return {ok: false, reason: cands.length + ' Striven locations match ' + addr[0] + ' (customers ' + custs.map(customerName).join(', ') + ')'};
+  const loc = cands[0];
+  const orders = salesOrders.filter(o => o['Customer ID'] === loc['Customer ID'] && (!o['Location ID'] || o['Location ID'] === loc['Location ID']));
+  const one = orders.length === 1 ? orders[0] : null;
+  return {ok: true, customerId: loc['Customer ID'], customerName: customerName(loc['Customer ID']), locationId: loc['Location ID'],
+    address: shortAddr(loc), orderId: one ? one['Order ID'] : '', orderNumber: one ? one['Order Number'] : '',
+    how: 'address ' + addr[0], soNote: orders.length ? orders.length + ' Sales Orders for this customer' : 'customer has no Sales Order'};
+}
+
+/**
  * Tasks linked to the job's Sales Order (by the task's Sales Order field, not its title).
  * Searches task titles by the Sales Order's customer name and by the customer name at the
  * start of the calendar title, and keeps only tasks whose Sales Order number is one of sos.
@@ -965,27 +1027,55 @@ function contractorCreateMissingTasks() {
     const plan = [], skipped = [];
     for (let i = 0; i < n; i++) {
       // Rows needing a task, plus rows where an earlier create attempt failed (re-checked below).
-      if (!/^(ACTION: create a |ERROR creating task)/.test(audit[i][CWC_VERDICT])) continue;
+      // NOT FOUND rows too: the job has no Striven task at all, so the task is built from the
+      // Striven customer / location / Sales Order found by SO number or address (cwcResolveJob_).
+      if (!/^(ACTION: create a |ERROR creating task|NOT FOUND)/.test(audit[i][CWC_VERDICT])) continue;
       if (cwcOnly_ && cwcOnly_.indexOf(rows[i][0]) < 0) continue;
       if (!cwcIsCompletionEmail_(rows[i])) { skipped.push(rows[i][2] + ': not a job-completion email (no "completed" / invoice); left for review'); continue; }
       const r = rows[i];
       const contractor = CWC.contractors.filter(c => c.name === r[0])[0];
       if (!contractor || !contractor.taskType) { skipped.push(r[2] + ': no task type configured'); continue; }
       const fresh = cwcVerifyRow_(r, ctx);
-      if (!/^ACTION: create a /.test(fresh[CWC_VERDICT])) { skipped.push(r[2] + ': ' + fresh[CWC_VERDICT]); continue; }
-      const templateId = String(audit[i][0] || fresh[0]).split('\n')[0].trim();
-      if (!/^\d+$/.test(templateId)) { skipped.push(r[2] + ': no existing task for this job to copy from'); continue; }
+      const scratch = /^NOT FOUND/.test(fresh[CWC_VERDICT]);
+      if (!scratch && !/^ACTION: create a /.test(fresh[CWC_VERDICT])) { skipped.push(r[2] + ': ' + fresh[CWC_VERDICT]); continue; }
+      let templateId = '', job = null;
+      if (scratch) {
+        job = cwcResolveJob_(r);
+        if (!job.ok) { skipped.push(r[2] + ': no Striven task for this job, and ' + job.reason + '; create the task in Striven'); continue; }
+      } else {
+        templateId = String(audit[i][0] || fresh[0]).split('\n')[0].trim();
+        if (!/^\d+$/.test(templateId)) { skipped.push(r[2] + ': no existing task for this job to copy from'); continue; }
+      }
       try {
         const ids = cwcCreateIds_(contractor, ctx);
-        const tpl = cwcStrivenV1Task_(templateId, ctx);
-        if (!tpl) throw new Error('could not read task ' + templateId);
-        // Start/end: 9 AM on the calendar event's first day to 5 PM on its last day.
-        const span = cwcEventDays_(r[12]);
+        const tpl = scratch ? null : cwcStrivenV1Task_(templateId, ctx);
+        if (!scratch && !tpl) throw new Error('could not read task ' + templateId);
+        // Start/end: 9 AM on the calendar event's first day to 5 PM on its last day
+        // (the email's day when the job has no calendar event).
+        const span = cwcJobDays_(r);
         const startDate = span.start, endDate = span.end;
         const email = cwcEmailDetails_(r);
-        const requested = cwcRequestedByFromCalendar_(contractor, r, ctx);   // throws if not resolvable
+        // Requested By: the calendar event's creator; with no event, the requester of the
+        // contractor's example task (noted in the plan).
+        const requested = cwcRequestedBy_(contractor, r, ctx, ids);
         let body, api;
-        if (ids.vendorId) {   // subcontractor vendor: v1 field names (as returned by GET v1/tasks/{id})
+        if (scratch) {   // no task to copy: customer, location and Sales Order from cwcResolveJob_
+          const title = [job.orderNumber ? 'SO#' + job.orderNumber : '', job.customerName, job.address].filter(Boolean).join(' - ');
+          if (ids.vendorId) {
+            api = 'v1';
+            body = {taskName: title, taskTypeId: ids.typeId, accountId: Number(job.customerId), locationId: Number(job.locationId),
+              orderId: job.orderId ? Number(job.orderId) : null, priorityId: ids.priorityId || null,
+              useSubcontractor: true, assignedVendorId: ids.vendorId,
+              desiredStartDate: startDate + 'T09:00:00', desiredEndDate: endDate + 'T17:00:00', taskDescription: email.description};
+          } else {
+            api = 'v2';
+            body = {title: title, type: {id: ids.typeId}, customer: {id: Number(job.customerId)}, location: {id: Number(job.locationId)},
+              requestedBy: {id: requested.id, type: 'employee'}, salesOrder: job.orderId ? {id: Number(job.orderId)} : null,
+              priority: ids.priorityId ? {id: ids.priorityId} : null, useSubContractor: false,
+              assignments: ids.assignments.map(a => ({id: a.id, type: a.type})),
+              startDateTime: startDate + 'T09:00:00', dueDateTime: endDate + 'T17:00:00', description: email.description};
+          }
+        } else if (ids.vendorId) {   // subcontractor vendor: v1 field names (as returned by GET v1/tasks/{id})
           api = 'v1';
           body = {
             taskName: tpl.taskName, taskTypeId: ids.typeId, accountId: tpl.accountId, locationId: tpl.locationId,
@@ -1009,7 +1099,8 @@ function contractorCreateMissingTasks() {
         // required"): link the SO number from the title / email / calendar instead.
         let soNote = '';
         const hasSo = api === 'v1' ? body.orderId : body.salesOrder;
-        if (!hasSo) {
+        if (scratch) soNote = 'customer, location' + (job.orderId ? ' and Sales Order ' + job.orderNumber : ' (no single Sales Order found: ' + job.soNote + ')') + ' found by ' + job.how;
+        else if (!hasSo) {
           const num = cwcOrders_(String(body.taskName || body.title || ''))[0] || String(r[9] || '').split(/[,\s]+/).filter(x => /^\d{4,8}$/.test(x))[0] || cwcOrders_(String(r[11] || ''))[0];
           const custId = api === 'v1' ? body.accountId : (body.customer && body.customer.id);
           try {
@@ -1018,7 +1109,7 @@ function contractorCreateMissingTasks() {
             soNote = 'Sales Order ' + num + ' (#' + soId + ') found by number, as task ' + templateId + ' has none';
           } catch (e) { soNote = 'NO Sales Order: task ' + templateId + ' has none and ' + e.message + ' (Done may be refused)'; }
         } else soNote = 'Sales Order copied from task ' + templateId;
-        plan.push({row: i, contractor: contractor, templateId: templateId, ids: ids, body: body, api: api, email: r[2], files: email.files, text: email.text, requested: requested, soNote: soNote,
+        plan.push({row: i, contractor: contractor, templateId: templateId, source: scratch ? 'NEW JOB TASK (no existing task to copy)' : 'customer and location copied from task ' + templateId, ids: ids, body: body, api: api, email: r[2], files: email.files, text: email.text, requested: requested, soNote: soNote,
           title: body.taskName || body.title, start: startDate + ' 9:00 AM to ' + endDate + ' 5:00 PM',
           who: ids.vendorId ? 'subcontractor ' + ids.vendorName + ' (#' + ids.vendorId + ')' : 'assigned to ' + ids.assignments.map(a => a.name + ' (' + (a.type || '') + ' #' + a.id + ')').join(', ')});
       } catch (e) { skipped.push(r[2] + ': ' + (e && e.message || e)); }
@@ -1030,7 +1121,7 @@ function contractorCreateMissingTasks() {
 
     // 2. Ask before writing anything.
     const text = plan.map(p => '• ' + p.contractor.taskType + ' task "' + p.title + '"\n   type ' + p.ids.typeName + ' (#' + p.ids.typeId + '), ' + p.who + ', status ' + (p.ids.statusName || 'Striven default') +
-      ', start ' + p.start + '\n   customer and location copied from task ' + p.templateId + '; ' + p.soNote +
+      ', start ' + p.start + '\n   ' + p.source + '; ' + p.soNote +
       ', requested by ' + p.requested.name + ' (calendar event created by ' + p.requested.email + ')' +
       '\n   description: ' + (p.text ? '"' + p.text.slice(0, 200) + '"' : '(empty)') + '\n   attach ' + p.files.length + ' file(s): ' + p.files.map(f => f.getName()).join(', ') + '\n   for email: ' + p.email).join('\n\n') +
       (skipped.length ? '\n\nSkipped:\n• ' + skipped.join('\n• ') : '');
@@ -1521,6 +1612,22 @@ function cwcRequestedByFromCalendar_(contractor, r, ctx) {
   return {id: emp.id, name: emp.name, email: ev.creator};
 }
 
+/** Job days: the calendar event's first/last day, or the email's day when there is no event. */
+function cwcJobDays_(r) {
+  if (String(r[12] || '').trim()) return cwcEventDays_(r[12]);
+  const day = Utilities.formatDate(Utilities.parseDate(r[1], CWC.timezone, 'yyyy-MM-dd h:mm a'), CWC.timezone, 'yyyy-MM-dd');
+  return {start: day, end: day};
+}
+/**
+ * Requested By: the employee who created the job's calendar event. Only when the job has NO
+ * calendar event: the requester of the contractor's example task. An event whose creator is
+ * not a Striven employee still stops the task (as before).
+ */
+function cwcRequestedBy_(contractor, r, ctx, ids) {
+  if (String(r[11] || '').trim() || !(ids && ids.requestedBy)) return cwcRequestedByFromCalendar_(contractor, r, ctx);
+  return {id: ids.requestedBy.id, name: ids.requestedBy.name, email: 'no calendar event; as on example task ' + contractor.exampleTaskId};
+}
+
 /**
  * First and last day of the matched calendar event, from the tracker's
  * "Calendar dates" cell (first line), e.g.
@@ -1577,8 +1684,8 @@ function contractorCompleteTasks() {
         if (!t) throw new Error('task ' + taskId + ' not readable');
         const ids = cwcCreateIds_(contractor, ctx);
         if (!(t.type && t.type.id === ids.typeId)) { skipped.push(r[2] + ': task ' + taskId + ' is not a ' + contractor.taskType + ' task'); continue; }
-        const days = cwcEventDays_(r[12]);
-        const requested = cwcRequestedByFromCalendar_(contractor, r, ctx);
+        const days = cwcJobDays_(r);
+        const requested = cwcRequestedBy_(contractor, r, ctx, ids);
         const want = {statusId: ids.statusId, start: days.start + 'T09:00:00', due: days.end + 'T17:00:00', requested: requested};
         const changes = [];
         if (!t.status || t.status.id !== want.statusId) changes.push('status ' + (t.status && t.status.name) + ' → ' + ids.statusName);
