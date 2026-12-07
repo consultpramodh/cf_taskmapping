@@ -61,7 +61,7 @@ const CWC = Object.freeze({
   // early (error, runtime or thread limit) does not move the marker, so the next run
   // re-checks the same period. overlapMinutes re-reads a little before the marker so a
   // late-arriving email is not missed; emails already on the tracker are never added twice.
-  lookbackDays: 7,
+  lookbackDays: 30,
   overlapMinutes: 60,
   calendarWindowDays: 30,
   pageSize: 100,
