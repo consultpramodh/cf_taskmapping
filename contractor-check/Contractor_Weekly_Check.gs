@@ -209,7 +209,7 @@ function contractorWeeklyCheck() {
       const deadline = Date.now() + Math.max(0, remaining / (list.length - i));
       let rows;
       const from = cwcCheckFrom_(contractor, started, props);
-      windows.push(contractor.name + ' ' + cwcFormat_(from) + (from.sinceLast ? ' (since last check)' : ' (first check: ' + CWC.lookbackDays + ' days)'));
+      windows.push(contractor.name + ' ' + cwcFormat_(from) + (from.sinceLast ? ' (last ' + CWC.lookbackDays + ' days or since last check, whichever is longer)' : ' (first check: ' + CWC.lookbackDays + ' days)'));
       let complete = false;
       try {
         const result = cwcCheckContractor_(contractor, from, started, deadline);
@@ -246,8 +246,12 @@ function cwcLastCheckedKey_(contractor) { return 'cwcLastChecked:' + contractor.
 function cwcCheckFrom_(contractor, now, props) {
   const last = new Date(String((props || PropertiesService.getScriptProperties()).getProperty(cwcLastCheckedKey_(contractor)) || ''));
   let from;
-  if (!isNaN(last.getTime()) && last < now) { from = new Date(last.getTime() - CWC.overlapMinutes * 60000); from.sinceLast = true; }
-  else { from = new Date(now.getTime() - CWC.lookbackDays * 86400000); from.sinceLast = false; }
+  // Every run re-reads at least the last lookbackDays of email (not only what arrived since the
+  // last run), so an email missed or added late is still picked up; emails already on the
+  // tracker are not added twice.
+  const recent = now.getTime() - CWC.lookbackDays * 86400000;
+  if (!isNaN(last.getTime()) && last < now) { from = new Date(Math.min(last.getTime() - CWC.overlapMinutes * 60000, recent)); from.sinceLast = true; }
+  else { from = new Date(recent); from.sinceLast = false; }
   return from;
 }
 
@@ -2500,7 +2504,10 @@ function cwcNotifyRun_(started, before, log, failed, always) {
   const changed = Object.keys(after).filter(k => !before[k] || before[k].verdict !== after[k].verdict);
   const open = Object.keys(after).filter(k => !/^(OK|SKIPPED)/.test(after[k].verdict));
   const blocked = Object.keys(cwcPreflightResult_).filter(k => !cwcPreflightResult_[k].ok);
-  if (!failed && !changed.length && !always && !CWC_SCHEDULE.notifyEveryRun) return;
+  // Emails whose contractor task is not confirmed in Striven yet: reported on every run until done.
+  const noTask = Object.keys(after).filter(k => !/^(OK|SKIPPED)/.test(after[k].verdict) &&
+    (!/^\d+$/.test(after[k].taskIds) || /^(NOT FOUND|REVIEW|ACTION: create|ERROR)/.test(after[k].verdict)));
+  if (!failed && !changed.length && !noTask.length && !always && !CWC_SCHEDULE.notifyEveryRun) return;
   const attention = !!failed || blocked.length > 0 || open.length > 0;
   const item = k => { const a = after[k];
     return {lines: [a.contractor + ' – ' + a.subject, 'Email: ' + a.date, 'Striven task: ' + (a.taskIds || 'none') + (a.status ? ' (' + a.status + ')' : ''),
@@ -2510,9 +2517,17 @@ function cwcNotifyRun_(started, before, log, failed, always) {
   if (failed) blocks.push({lines: ['The run stopped with an error:', String(failed && failed.message || failed)]});
   if (blocked.length) blocks.push({lines: ['Nothing was written to Striven for ' + blocked.join(', ') + ':'].concat(blocked.map(b => cwcPreflightResult_[b].problems.join('; ')))});
   blocks.push({lines: ['Run at ' + cwcFormat_(started) + ' for ' + CWC_SCHEDULE.contractors.join(', ') + '.', 'Steps: ' + log.join(' | ')]});
+  // Task check for the recent emails (last lookbackDays): created in Striven or not.
+  const since = Date.now() - CWC.lookbackDays * 86400000;
+  const recentKeys = Object.keys(after).filter(k => { const d = Utilities.parseDate(after[k].date, CWC.timezone, 'yyyy-MM-dd h:mm a'); return d.getTime() >= since; });
+  if (recentKeys.length) blocks.push({lines: ['Task check, emails of the last ' + CWC.lookbackDays + ' days: ' +
+      recentKeys.filter(k => noTask.indexOf(k) < 0).length + ' of ' + recentKeys.length + ' have their Striven task.'].concat(recentKeys.map(k => {
+      const a = after[k], ok = noTask.indexOf(k) < 0;
+      return (ok ? '✓ ' : '✗ ') + a.contractor + ' – ' + a.subject + ': ' + (ok ? 'task ' + (a.taskIds || '-') + (a.status ? ' (' + a.status.split(' / ')[0] + ')' : '') : 'NO task yet');
+    }))});
   if (changed.length) { blocks.push({lines: ['Changed in this run: ' + changed.length]}); changed.forEach(k => blocks.push(item(k))); }
   const stillOpen = open.filter(k => changed.indexOf(k) < 0);
-  if (stillOpen.length) { blocks.push({lines: ['Still needing attention: ' + stillOpen.length]}); stillOpen.forEach(k => blocks.push(item(k))); }
+  if (stillOpen.length) { blocks.push({lines: ['Still needing attention (task not created or not finished): ' + stillOpen.length]}); stillOpen.forEach(k => blocks.push(item(k))); }
   if (!changed.length && !stillOpen.length) blocks.push({lines: ['No new contractor emails and nothing needing attention.']});
   blocks.push({links: [['Open Contractor Tracker', SpreadsheetApp.getActiveSpreadsheet().getUrl()]]});
   cwcSendNotice_(
