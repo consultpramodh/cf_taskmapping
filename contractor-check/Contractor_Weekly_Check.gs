@@ -680,16 +680,28 @@ function cwcResolveJob_(r) {
   const salesOrders = T.orders.filter(o => !o['Order Type'] || /sales/i.test(o['Order Type']));
   // 1. By SO number.
   const sos = cwcUnique_(String(r[9] || '').split(/[,\s]+/).filter(x => /^\d{4,8}$/.test(x)).concat(cwcOrders_(String(r[11] || ''))));
+  const addr = String(r[10] || '').split('\n').map(x => x.trim()).filter(Boolean);
+  const streetKey = a => cwcNormalize_(cwcStreetNoType_(String(a || '').split(',')[0].trim()));
   for (const so of sos) {
     const hits = salesOrders.filter(o => o['Order Number'] === so);
-    if (hits.length === 1 && hits[0]['Customer ID'] && hits[0]['Location ID']) {
-      const o = hits[0], loc = locById(o['Location ID']);
-      return {ok: true, customerId: o['Customer ID'], customerName: customerName(o['Customer ID']), locationId: o['Location ID'],
-        address: loc ? shortAddr(loc) : String(r[10] || '').split('\n')[0], orderId: o['Order ID'], orderNumber: so, how: 'Sales Order ' + so};
+    if (hits.length !== 1 || !hits[0]['Customer ID']) continue;
+    const o = hits[0], cust = o['Customer ID'];
+    // The order's own location must be one of the customer's locations (Striven refuses a task
+    // whose location belongs to someone else, e.g. a ship-to). Otherwise use the customer's
+    // location at the email's address, or the customer's only location.
+    let loc = locById(o['Location ID']);
+    let how = 'Sales Order ' + so;
+    if (!loc || loc['Customer ID'] !== cust) {
+      const mine = T.locations.filter(l => l['Customer ID'] === cust);
+      const atAddr = addr.length ? mine.filter(l => streetKey(l['Address 1']) === streetKey(addr[0])) : [];
+      loc = atAddr.length === 1 ? atAddr[0] : (mine.length === 1 ? mine[0] : null);
+      if (!loc) return {ok: false, reason: 'Sales Order ' + so + ' (' + customerName(cust) + ') has location #' + o['Location ID'] + ', which is not one of the customer\'s ' + mine.length + ' locations, and none of them is at ' + (addr[0] || 'the email address')};
+      how += ', customer location at ' + shortAddr(loc);
     }
+    return {ok: true, customerId: cust, customerName: customerName(cust), locationId: loc['Location ID'],
+      address: shortAddr(loc), orderId: o['Order ID'], orderNumber: so, how: how};
   }
   // 2. By street address.
-  const addr = String(r[10] || '').split('\n').map(x => x.trim()).filter(Boolean);
   if (addr.length !== 1) return {ok: false, reason: addr.length ? 'the email names ' + addr.length + ' addresses' : 'the email has no SO number or address'};
   const key = cwcNormalize_(cwcStreetNoType_(addr[0]));
   if (!/^\d+ [a-z]/.test(key)) return {ok: false, reason: 'address "' + addr[0] + '" is not a street address'};
@@ -698,6 +710,12 @@ function cwcResolveJob_(r) {
     const text = ' ' + cwcNormalize_([r[2], r[8], r[11]].join(' ')) + ' ';
     const inCity = cands.filter(l => { const city = cwcNormalize_(l['City'] || String(l['Address 1'] || '').split(',')[1] || ''); return city && text.indexOf(' ' + city + ' ') >= 0; });
     if (inCity.length) cands = inCity;
+  }
+  // Several customers at one address (e.g. two spouses with separate accounts): keep the one
+  // whose Sales Order is at that location, when exactly one has one.
+  if (cands.length > 1) {
+    const withOrder = cands.filter(l => salesOrders.some(o => o['Customer ID'] === l['Customer ID'] && (!o['Location ID'] || o['Location ID'] === l['Location ID'])));
+    if (withOrder.length === 1) cands = withOrder;
   }
   const custs = cwcUnique_(cands.map(l => l['Customer ID']));
   if (!cands.length) return {ok: false, reason: 'no Striven customer location is at ' + addr[0]};
