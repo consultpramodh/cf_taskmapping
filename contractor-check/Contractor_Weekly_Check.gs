@@ -1043,26 +1043,27 @@ function contractorCreateMissingTasks() {
 
     // 1. Build a plan, re-checking Striven so nothing is created twice.
     const plan = [], skipped = [];
+    const skip = (i, text) => { skipped.push(rows[i][2] + ': ' + text); cwcRunNotes_[rows[i][4]] = text; };
     for (let i = 0; i < n; i++) {
       // Rows needing a task, plus rows where an earlier create attempt failed (re-checked below).
       // NOT FOUND rows too: the job has no Striven task at all, so the task is built from the
       // Striven customer / location / Sales Order found by SO number or address (cwcResolveJob_).
       if (!/^(ACTION: create a |ERROR creating task|NOT FOUND)/.test(audit[i][CWC_VERDICT])) continue;
       if (cwcOnly_ && cwcOnly_.indexOf(rows[i][0]) < 0) continue;
-      if (!cwcIsCompletionEmail_(rows[i])) { skipped.push(rows[i][2] + ': not a job-completion email (no "completed" / invoice); left for review'); continue; }
+      if (!cwcIsCompletionEmail_(rows[i])) { skip(i, 'not a job-completion email (no "completed" / invoice); left for review'); continue; }
       const r = rows[i];
       const contractor = CWC.contractors.filter(c => c.name === r[0])[0];
-      if (!contractor || !contractor.taskType) { skipped.push(r[2] + ': no task type configured'); continue; }
+      if (!contractor || !contractor.taskType) { skip(i, 'no task type configured'); continue; }
       const fresh = cwcVerifyRow_(r, ctx);
       const scratch = /^NOT FOUND/.test(fresh[CWC_VERDICT]);
-      if (!scratch && !/^ACTION: create a /.test(fresh[CWC_VERDICT])) { skipped.push(r[2] + ': ' + fresh[CWC_VERDICT]); continue; }
+      if (!scratch && !/^ACTION: create a /.test(fresh[CWC_VERDICT])) { skip(i, fresh[CWC_VERDICT]); continue; }
       let templateId = '', job = null;
       if (scratch) {
         job = cwcResolveJob_(r);
-        if (!job.ok) { skipped.push(r[2] + ': no Striven task for this job, and ' + job.reason + '; create the task in Striven'); continue; }
+        if (!job.ok) { skip(i, 'no Striven task for this job, and ' + job.reason + '; create the task in Striven'); continue; }
       } else {
         templateId = String(audit[i][0] || fresh[0]).split('\n')[0].trim();
-        if (!/^\d+$/.test(templateId)) { skipped.push(r[2] + ': no existing task for this job to copy from'); continue; }
+        if (!/^\d+$/.test(templateId)) { skip(i, 'no existing task for this job to copy from'); continue; }
       }
       try {
         const ids = cwcCreateIds_(contractor, ctx);
@@ -1130,7 +1131,7 @@ function contractorCreateMissingTasks() {
         plan.push({row: i, contractor: contractor, templateId: templateId, source: scratch ? 'NEW JOB TASK (no existing task to copy)' : 'customer and location copied from task ' + templateId, ids: ids, body: body, api: api, email: r[2], files: email.files, text: email.text, requested: requested, soNote: soNote,
           title: body.taskName || body.title, start: startDate + ' 9:00 AM to ' + endDate + ' 5:00 PM',
           who: ids.vendorId ? 'subcontractor ' + ids.vendorName + ' (#' + ids.vendorId + ')' : 'assigned to ' + ids.assignments.map(a => a.name + ' (' + (a.type || '') + ' #' + a.id + ')').join(', ')});
-      } catch (e) { skipped.push(r[2] + ': ' + (e && e.message || e)); }
+      } catch (e) { skip(i, (e && e.message || e)); }
     }
     if (!plan.length) {
       Logger.log('Nothing to create. ' + (skipped.length ? 'Skipped:\n• ' + skipped.join('\n• ') : 'No rows need a new task. Run "Verify Striven tasks" first.'));
@@ -1206,6 +1207,7 @@ function contractorCreateMissingTasks() {
         msg = 'ERROR creating task: ' + (e && e.message || e);
       }
       sh.getRange(p.row + 2, start + CWC_VERDICT).setValue(cwcSafe_(msg));
+      cwcRunNotes_[rows[p.row][4]] = msg;
       results.push(p.email + ' → ' + msg);
     }
     cwcLinkTasks_(sh.getRange(2, start, n, 2));
@@ -1760,6 +1762,7 @@ function contractorCompleteTasks() {
         msg = (problems.length ? 'PARTLY UPDATED: task ' + p.taskId + '; check: ' + problems.join('; ') : 'UPDATED: task ' + p.taskId + ' is ' + back.status.name + ', dates/requested by/files set (read back OK)') + '. Run Verify to confirm.';
       } catch (e) { msg = 'ERROR updating task ' + p.taskId + ': ' + (e && e.message || e); }
       sh.getRange(p.row + 2, start + CWC_VERDICT).setValue(cwcSafe_(msg));
+      if (/^(ERROR|PARTLY)/.test(msg)) cwcRunNotes_[rows[p.row][4]] = msg;
       results.push(p.email + ' → ' + msg);
     }
     Logger.log(results.join('\n'));
@@ -2591,6 +2594,7 @@ function contractorAutoRun(e) {
   if (scheduled && (hour < CWC_SCHEDULE.startHour || hour >= CWC_SCHEDULE.endHour)) return;   // outside working hours
   cwcOnly_ = CWC_SCHEDULE.contractors.slice();
   cwcPreflightResult_ = {};
+  cwcRunNotes_ = {};
   cwcAcquire_();
   const log = [], started = new Date();
   let before = {}, failed = null;
@@ -2647,49 +2651,75 @@ function cwcSnapshot_() {
   const out = {};
   rows.forEach((r, i) => {
     if (!r[4] || (cwcOnly_ && cwcOnly_.indexOf(r[0]) < 0)) return;
-    out[r[4]] = {contractor: r[0], date: r[1], subject: r[2], link: r[4], taskIds: String(audit[i][0] || '').split('\n')[0],
+    out[r[4]] = {contractor: r[0], date: r[1], subject: r[2], link: r[4], address: String(r[10] || '').split('\n')[0].trim(), taskIds: String(audit[i][0] || '').split('\n')[0],
       status: audit[i][2] || '', verdict: audit[i][CWC_VERDICT] || '', files: audit[i][7] || ''};
   });
   return out;
 }
 
-/** Emails a summary of this run in the TMV3 notification format: new emails, changed results, errors. */
+/**
+ * Emails a short notice in the TMV3 notification format. Only what needs a person:
+ * each job without a finished Striven task, why in plain words, and what to do.
+ * Jobs handled this run get one line each; everything else is a single count.
+ */
 function cwcNotifyRun_(started, before, log, failed, always) {
   const after = cwcSnapshot_();
   const changed = Object.keys(after).filter(k => !before[k] || before[k].verdict !== after[k].verdict);
   const open = Object.keys(after).filter(k => !/^(OK|SKIPPED)/.test(after[k].verdict));
   const blocked = Object.keys(cwcPreflightResult_).filter(k => !cwcPreflightResult_[k].ok);
-  // Emails whose contractor task is not confirmed in Striven yet: reported on every run until done.
   const noTask = Object.keys(after).filter(k => !/^(OK|SKIPPED)/.test(after[k].verdict) &&
     (!/^\d+$/.test(after[k].taskIds) || /^(NOT FOUND|REVIEW|ACTION: create|ERROR)/.test(after[k].verdict)));
-  if (!failed && !changed.length && !noTask.length && !always && !CWC_SCHEDULE.notifyEveryRun) return;
+  const done = changed.filter(k => /^OK/.test(after[k].verdict));
+  if (!failed && !done.length && !open.length && !blocked.length && !always && !CWC_SCHEDULE.notifyEveryRun) return;
   const attention = !!failed || blocked.length > 0 || open.length > 0;
-  const item = k => { const a = after[k];
-    return {lines: [a.contractor + ' – ' + a.subject, 'Email: ' + a.date, 'Striven task: ' + (a.taskIds || 'none') + (a.status ? ' (' + a.status + ')' : ''),
-      a.verdict + (before[k] ? '' : ' (new email)')],
-      links: [['Open email', a.link]].concat(/^\d+$/.test(a.taskIds) ? [['Open Striven task', CWC.strivenTaskUrl.replace('{id}', a.taskIds)]] : [])}; };
+  const cfg = name => CWC.contractors.filter(c => c.name === name)[0] || {};
+  const day = d => { try { return Utilities.formatDate(Utilities.parseDate(d, CWC.timezone, 'yyyy-MM-dd h:mm a'), CWC.timezone, 'MMM d'); } catch (e) { return String(d).slice(0, 10); } };
+  const job = a => (a.address || a.subject) + ' (' + a.contractor + ', email ' + day(a.date) + ')';
   const blocks = [];
-  if (failed) blocks.push({lines: ['The run stopped with an error:', String(failed && failed.message || failed)]});
-  if (blocked.length) blocks.push({lines: ['Nothing was written to Striven for ' + blocked.join(', ') + ':'].concat(blocked.map(b => cwcPreflightResult_[b].problems.join('; ')))});
-  blocks.push({lines: ['Run at ' + cwcFormat_(started) + ' for ' + CWC_SCHEDULE.contractors.join(', ') + '.', 'Steps: ' + log.join(' | ')]});
-  // Task check for the recent emails (last lookbackDays): created in Striven or not.
+  if (failed) blocks.push({lines: ['The run stopped with an error: ' + String(failed && failed.message || failed), 'Run "Run automation now" again; if it repeats, check View > Executions.']});
+  if (blocked.length) blocks.push({lines: ['Nothing was written to Striven for ' + blocked.join(', ') + ': ' + blocked.map(b => cwcPreflightResult_[b].problems.join('; ')).join(' / ')]});
+  open.forEach((k, n) => {
+    const a = after[k], type = cfg(a.contractor).taskType || 'contractor';
+    const why = cwcPlainReason_(cwcRunNotes_[k] || a.verdict);
+    const todo = noTask.indexOf(k) >= 0
+      ? 'Create the ' + type + ' task in Striven' + (/customer|location|address/i.test(why) ? ' under the right customer and location' : '') + '. The next run finds it, attaches the email files and marks it Done.'
+      : 'Open the task in Striven and fix the above; the next run checks it again.';
+    blocks.push({lines: [(n + 1) + '. ' + job(a), 'Why: ' + why, 'To do: ' + todo],
+      links: [['Open email', a.link]].concat(/^\d+$/.test(a.taskIds) ? [['Open Striven task', CWC.strivenTaskUrl.replace('{id}', a.taskIds)]] : [])});
+  });
+  if (done.length) blocks.push({lines: ['Done this run:'].concat(done.map(k => { const a = after[k], note = cwcRunNotes_[k] || '';
+      return '• ' + job(a) + ': task ' + a.taskIds + (/^CREATED/.test(note) ? ' created' : '') + ', ' + (a.status.split(' / ')[0] || 'ok'); })),
+    links: done.map(k => ['Task ' + after[k].taskIds, CWC.strivenTaskUrl.replace('{id}', after[k].taskIds)])});
   const since = Date.now() - CWC.lookbackDays * 86400000;
-  const recentKeys = Object.keys(after).filter(k => { const d = Utilities.parseDate(after[k].date, CWC.timezone, 'yyyy-MM-dd h:mm a'); return d.getTime() >= since; });
-  if (recentKeys.length) blocks.push({lines: ['Task check, emails of the last ' + CWC.lookbackDays + ' days: ' +
-      recentKeys.filter(k => noTask.indexOf(k) < 0).length + ' of ' + recentKeys.length + ' have their Striven task.'].concat(recentKeys.map(k => {
-      const a = after[k], ok = noTask.indexOf(k) < 0;
-      return (ok ? '✓ ' : '✗ ') + a.contractor + ' – ' + a.subject + ': ' + (ok ? 'task ' + (a.taskIds || '-') + (a.status ? ' (' + a.status.split(' / ')[0] + ')' : '') : 'NO task yet');
-    }))});
-  if (changed.length) { blocks.push({lines: ['Changed in this run: ' + changed.length]}); changed.forEach(k => blocks.push(item(k))); }
-  const stillOpen = open.filter(k => changed.indexOf(k) < 0);
-  if (stillOpen.length) { blocks.push({lines: ['Still needing attention (task not created or not finished): ' + stillOpen.length]}); stillOpen.forEach(k => blocks.push(item(k))); }
-  if (!changed.length && !stillOpen.length) blocks.push({lines: ['No new contractor emails and nothing needing attention.']});
+  const recent = Object.keys(after).filter(k => { try { return Utilities.parseDate(after[k].date, CWC.timezone, 'yyyy-MM-dd h:mm a').getTime() >= since; } catch (e) { return false; } });
+  if (recent.length) blocks.push({lines: [recent.filter(k => noTask.indexOf(k) < 0).length + ' of ' + recent.length + ' contractor emails from the last ' + CWC.lookbackDays + ' days have their Striven task.']});
   blocks.push({links: [['Open Contractor Tracker', SpreadsheetApp.getActiveSpreadsheet().getUrl()]]});
-  cwcSendNotice_(
-    'Contractor automation: ' + (attention ? 'action required' : 'run complete'),
-    attention ? (failed ? 'Contractor automation stopped and requires review.' : 'Contractor automation requires review.')
-              : 'Contractor automation completed: ' + changed.length + ' updated.',
-    attention, blocks);
+  const s = open.length > 1;
+  const subject = failed ? 'Contractor tasks: run stopped' :
+    open.length ? 'Contractor tasks: ' + open.length + ' job' + (s ? 's need' : ' needs') + ' you' :
+    done.length ? 'Contractor tasks: ' + done.length + ' done' : 'Contractor tasks: all up to date';
+  const headline = failed ? 'The contractor run stopped before finishing.' :
+    open.length ? open.length + ' job' + (s ? 's have' : ' has') + ' no finished Striven task, and the script could not fix ' + (s ? 'them' : 'it') + ' on its own.' :
+    'All contractor jobs have their Striven task.';
+  cwcSendNotice_(subject, headline, attention, blocks);
+}
+
+/** Turns a tracker verdict or a create-step note into one plain sentence. */
+function cwcPlainReason_(t) {
+  t = String(t || '').trim();
+  let m;
+  if ((m = t.match(/^ERROR creating task: HTTP \d+ (.*)$/))) {
+    const msg = (m[1].match(/"message"\s*:\s*"([^"]+)"/) || [])[1] || m[1];
+    return 'Striven refused to create the task: ' + msg.replace(/\.?$/, '.');
+  }
+  if ((m = t.match(/^ERROR (creating|updating) task:? (.*)$/))) return (m[1] === 'creating' ? 'Creating' : 'Updating') + ' the task failed: ' + m[2];
+  if ((m = t.match(/^no Striven task for this job, and (.*?)(; create the task in Striven)?$/))) return 'No task could be created because ' + m[1] + '.';
+  if (/^NOT FOUND/.test(t)) {
+    const so = t.match(/SO (\d+) is in Striven \(customer ([^)]+)\)/) || [];
+    return 'No Striven task exists for this job' + (so[1] ? ' (Sales Order ' + so[1] + ', ' + so[2] + ')' : '') + ', and the script could not create one.';
+  }
+  if ((m = t.match(/^PARTLY UPDATED: task \d+; check: (.*?)(\. Run Verify to confirm\.)?$/))) return 'The task was updated but needs checking: ' + m[1] + '.';
+  return t.replace(/ Run Verify to confirm\.?$/, '').slice(0, 300);
 }
 
 /**
@@ -2749,6 +2779,8 @@ function contractorRemoveSchedule() {
 
 /* ===================== PRE-FLIGHT (Striven set-up checks) ===================== */
 let cwcPreflightResult_ = {};
+/** What the create step did or why it could not, per email link, for this run's notice. */
+let cwcRunNotes_ = {};
 
 /**
  * Read-only checks, per contractor, of everything the automation relies on:
