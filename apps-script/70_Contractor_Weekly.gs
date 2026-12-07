@@ -61,7 +61,7 @@ const CWC = Object.freeze({
   // early (error, runtime or thread limit) does not move the marker, so the next run
   // re-checks the same period. overlapMinutes re-reads a little before the marker so a
   // late-arriving email is not missed; emails already on the tracker are never added twice.
-  lookbackDays: 7,
+  lookbackDays: 30,
   overlapMinutes: 60,
   calendarWindowDays: 30,
   pageSize: 100,
@@ -208,7 +208,7 @@ function contractorWeeklyCheck() {
       const deadline = Date.now() + Math.max(0, remaining / (list.length - i));
       let rows;
       const from = cwcCheckFrom_(contractor, started, props);
-      windows.push(contractor.name + ' ' + cwcFormat_(from) + (from.sinceLast ? ' (since last check)' : ' (first check: ' + CWC.lookbackDays + ' days)'));
+      windows.push(contractor.name + ' ' + cwcFormat_(from) + (from.sinceLast ? ' (last ' + CWC.lookbackDays + ' days or since last check, whichever is longer)' : ' (first check: ' + CWC.lookbackDays + ' days)'));
       let complete = false;
       try {
         const result = cwcCheckContractor_(contractor, from, started, deadline);
@@ -231,6 +231,7 @@ function contractorWeeklyCheck() {
       if (complete) props.setProperty(cwcLastCheckedKey_(contractor), started.toISOString());
     }
     if (added) sheet.autoResizeColumns(1, CWC.headers.length);
+    cwcSortTracker_(sheet);
     sheet.getRange(1, 1).setNote('Last run ' + cwcFormat_(started) + ' (emails since: ' + windows.join('; ') + '):\n' +
       totals.map(t => t.contractor + ': ' + t.status + (t.error ? ' - ' + t.error : ', ' + t.newRows + ' new of ' + t.emailsFound)).join('\n'));
     Logger.log(JSON.stringify({tracker: sheet.getName(), url: book.getUrl() + '#gid=' + sheet.getSheetId(),
@@ -245,8 +246,12 @@ function cwcLastCheckedKey_(contractor) { return 'cwcLastChecked:' + contractor.
 function cwcCheckFrom_(contractor, now, props) {
   const last = new Date(String((props || PropertiesService.getScriptProperties()).getProperty(cwcLastCheckedKey_(contractor)) || ''));
   let from;
-  if (!isNaN(last.getTime()) && last < now) { from = new Date(last.getTime() - CWC.overlapMinutes * 60000); from.sinceLast = true; }
-  else { from = new Date(now.getTime() - CWC.lookbackDays * 86400000); from.sinceLast = false; }
+  // Every run re-reads at least the last lookbackDays of email (not only what arrived since the
+  // last run), so an email missed or added late is still picked up; emails already on the
+  // tracker are not added twice.
+  const recent = now.getTime() - CWC.lookbackDays * 86400000;
+  if (!isNaN(last.getTime()) && last < now) { from = new Date(Math.min(last.getTime() - CWC.overlapMinutes * 60000, recent)); from.sinceLast = true; }
+  else { from = new Date(recent); from.sinceLast = false; }
   return from;
 }
 
@@ -355,7 +360,17 @@ function cwcMatches_(e, orders, addresses) {
   }
   // Match on whole words in the location or title ("14 main" must not match "114 main").
   const hay = ' ' + cwcNormalize_(e.loc + ' ' + e.title) + ' ';
-  return addresses.some(a => { const n = cwcNormalize_(a); return !!n && hay.indexOf(' ' + n + ' ') >= 0; });
+  if (addresses.some(a => { const n = cwcNormalize_(a); return !!n && hay.indexOf(' ' + n + ' ') >= 0; })) return true;
+  // Event titles often leave out the street type ("3 Pogson - Tyler DeNobrega" for 3 Pogson Dr):
+  // number + street name, whole words, street name of 4+ letters.
+  return addresses.some(a => {
+    const n = cwcNormalize_(cwcStreetNoType_(a));
+    return /^\d+ [a-z]{4,}/.test(n) && hay.indexOf(' ' + n + ' ') >= 0;
+  });
+}
+/** "3 Pogson Dr" -> "3 Pogson" (street type removed). */
+function cwcStreetNoType_(a) {
+  return String(a).replace(/\s+(road|rd|street|st|drive|dr|lane|ln|avenue|ave|grove|court|ct|crescent|cres|boulevard|blvd|line|trail|trl|way|place|pl|circle|cir|parkway|pkwy|terrace|terr|gate|heights|hts)\.?$/i, '');
 }
 function cwcAddresses_(text) {
   const re = /\b\d{1,5}\s+[A-Za-z0-9][A-Za-z0-9 .'-]{1,60}?\s+(?:road|rd|street|st|drive|dr|lane|ln|avenue|ave|grove|court|ct|crescent|cres|boulevard|blvd|line|trail|trl|way|place|pl|circle|cir|parkway|pkwy|terrace|terr|gate|heights|hts)\b/gi;
@@ -416,6 +431,27 @@ function cwcFormat_(date) { return Utilities.formatDate(date, CWC.timezone, 'yyy
 function cwcUnique_(items) { return [...new Set(items.filter(Boolean))]; }
 function cwcSafe_(v) { return typeof v === 'string' && /^[=+\-@]/.test(v) ? "'" + v : v; }
 function cwcMarker_(name, status, note) { return [name,'','','','','','','','','','','','',status,note]; }
+/**
+ * Sorts the tracker newest email first. Column B is text ("2026-12-04 9:56 PM"), which does
+ * not sort by time, so a temporary column holds the real time, the rows are sorted on it
+ * (values, formatting and Striven links move with their row) and the column is removed.
+ */
+function cwcSortTracker_(sheet) {
+  const n = sheet.getLastRow() - 1;
+  if (n < 2) return;
+  const width = sheet.getLastColumn(), key = width + 1;
+  const keys = sheet.getRange(2, 2, n, 1).getDisplayValues().map(r => {
+    try { return [r[0] ? Utilities.parseDate(r[0], CWC.timezone, 'yyyy-MM-dd h:mm a').getTime() : 0]; } catch (e) { return [0]; }
+  });
+  const sorted = keys.every((k, i) => i === 0 || keys[i - 1][0] >= k[0]);
+  if (sorted) return;
+  const added = sheet.getMaxColumns() < key;
+  if (added) sheet.insertColumnAfter(width);
+  sheet.getRange(2, key, n, 1).setValues(keys);
+  try { sheet.getRange(2, 1, n, key).sort({column: key, ascending: false}); }
+  finally { if (added) sheet.deleteColumn(key); else sheet.getRange(1, key, sheet.getMaxRows(), 1).clear(); }
+}
+
 /** One setValues call per batch instead of one appendRow per email. */
 function cwcWriteRows_(sheet, rows) {
   if (!rows.length) return;
@@ -470,6 +506,9 @@ function contractorAuditStrivenCandidates() {
       const r = rows[i];
       if (!r[4]) { out[i] = cwcAuditRow_([], '', '', 'SKIPPED: summary row'); continue; }
       if (/^EXCLUDE/.test(r[13])) { out[i] = cwcAuditRow_([], '', '', 'SKIPPED: receipt/statement'); continue; }
+      // Rows with no calendar match yet: look again (the event may have been added, or the
+      // match rule improved since the email was read). Found matches are written to the row.
+      if (!r[11]) try { cwcRefreshCalendarMatch_(sh, i, r, ctx); } catch (e) { Logger.log('Calendar re-match row ' + (i + 2) + ': ' + (e && e.message || e)); }
       try { out[i] = cwcVerifyRow_(r, ctx); }
       catch (e) { out[i] = cwcAuditRow_([], '', '', 'ERROR: ' + String(e && e.message || e)); }
     }
@@ -477,6 +516,7 @@ function contractorAuditStrivenCandidates() {
     sh.getRange(2, start, n, H.length).setValues(out.map(r => r.map(cwcSafe_)));
     cwcLinkTasks_(sh.getRange(2, start, n, 2));   // task ID + title columns
     sh.autoResizeColumns(start, H.length);
+    cwcSortTracker_(sh);
     Logger.log('Striven verification ' + (stoppedAt >= 0 ? 'paused; run again to continue.' : 'finished.') + ' No Striven changes were made.');
   } finally { cwcRelease_(); }
 }
@@ -495,7 +535,11 @@ function cwcVerifyRow_(r, ctx) {
   // Collect candidate task IDs from title searches and direct ID lookups.
   const found = Object.create(null);
   const shortAddr = addresses.map(a => a.replace(/\s+(road|rd|street|st|drive|dr|lane|ln|avenue|ave|grove|court|ct|crescent|cres|boulevard|blvd|line|trail|trl|way|place|pl|circle|cir|parkway|pkwy|terrace|terr|gate|heights|hts)\.?$/i, ''));
-  for (const term of cwcUnique_(sos.concat(shortAddr))) {
+  // Customer name from the calendar title ("3 Pogson - Tyler DeNobrega"): searched too; the
+  // tasks it finds are kept below only if they carry this job's SO number or address.
+  const calNames = cwcUnique_(calText.split('\n').map(l => l.split(' | ')[0]).join(' - ').split(/\s+-\s+/)
+    .map(x => x.trim()).filter(x => x.length >= 5 && !/\d/.test(x) && /^[A-Za-z]/.test(x)));
+  for (const term of cwcUnique_(sos.concat(shortAddr, calNames.slice(0, 3)))) {
     for (const t of cwcStrivenSearch_(term, ctx)) found[t.id] = t;
   }
   for (const id of leadIds) {
@@ -541,8 +585,12 @@ function cwcVerifyRow_(r, ctx) {
       }
     }
   }
-  const others = tasks.filter(t => !typeOk(t));
-  const req = tasks.filter(typeOk);
+  // A canceled task of the right type does not count when the job has a live one
+  // (e.g. 19976 Canceled next to 19975 Done); it is listed with the other tasks instead.
+  const live = tasks.filter(t => typeOk(t) && !/cancel/i.test(t.status));
+  const typeOkLive = t => typeOk(t) && (!live.length || !/cancel/i.test(t.status));
+  const others = tasks.filter(t => !typeOkLive(t));
+  const req = tasks.filter(typeOkLive);
   const otherNote = others.length ? ' (Other tasks for this job: ' + others.map(t => t.id + ' ' + t.type + ' / ' + t.status).join('; ') + ')' : '';
   const label = contractor.taskType || 'job';
   if (!req.length) {
@@ -579,6 +627,135 @@ function cwcVerifyRow_(r, ctx) {
   else if (tasks[0].isDone) verdict = 'ACTION: task is already marked "' + tasks[0].status + '" but was not updated after the contractor\'s email. Add the email\'s photos/invoice to the task (or confirm they were added earlier).';
   else verdict = 'ACTION: task exists but is still "' + tasks[0].status + '". Mark it complete and add the photos/invoice.';
   return cwcAuditRow_(tasks, 'YES: ' + label + (tasks.length > 1 ? ' (' + tasks.length + ')' : ''), verdicts.join('\n'), verdict + otherNote);
+}
+
+/** Re-matches a tracker row to the contractor's calendar; fills "Calendar candidates" and dates. */
+function cwcRefreshCalendarMatch_(sh, i, r, ctx) {
+  const c = CWC.contractors.filter(x => x.name === r[0])[0];
+  if (!c || !r[1]) return;
+  const orders = String(r[9] || '').split(/[,\s]+/).filter(x => /^\d{4,8}$/.test(x));
+  const addresses = String(r[10] || '').split('\n').map(x => x.trim()).filter(Boolean);
+  if (!orders.length && !addresses.length) return;
+  const d = Utilities.parseDate(r[1], CWC.timezone, 'yyyy-MM-dd h:mm a'), span = CWC.calendarWindowDays * 86400000;
+  ctx.cal = ctx.cal || {};
+  const key = c.name + '|' + Utilities.formatDate(d, CWC.timezone, 'yyyy-MM');
+  const events = ctx.cal[key] || (ctx.cal[key] = cwcLoadEvents_(c.calendarId, new Date(d.getTime() - span), new Date(d.getTime() + span)).events);
+  let matched = events.filter(e => cwcMatches_(e, orders, addresses)).slice(0, 10);
+  // No SO or address on the event (e.g. "Robyn Goldman & Jonathan Simpson Mantel"): use the
+  // event whose title has the full name of a Striven customer at the email's address, when
+  // exactly one event in the window does.
+  if (!matched.length && addresses.length === 1) {
+    const words = t => cwcNormalize_(t).split(' ').filter(Boolean);
+    const names = cwcCustomerNamesAt_(addresses[0]).map(words).filter(w => w.length > 1);
+    const byName = names.length ? events.filter(e => { const t = ' ' + words(e.title).join(' ') + ' ';
+      return names.some(w => w.every(x => t.indexOf(' ' + x + ' ') >= 0)); }) : [];
+    if (byName.length === 1) matched = byName;
+  }
+  if (!matched.length) return;
+  r[11] = matched.map(e => e.title + ' | ' + e.loc).join('\n');
+  r[12] = matched.map(e => e.when).join('\n');
+  sh.getRange(i + 2, 12, 1, 2).setValues([[cwcSafe_(r[11]), cwcSafe_(r[12])]]);
+}
+
+/**
+ * For a job with NO Striven task at all: finds its Striven customer, location and Sales Order
+ * from the Task Mapping source tabs in this spreadsheet (Source Orders / Source Locations /
+ * Source Customers, refreshed by Task Mapping V3). Read-only. Never guesses:
+ *   1. the SO number (email, calendar) -> exactly one Sales Order with that number;
+ *   2. else the street address -> exactly one customer location with that street number and
+ *      name (city must appear in the email or calendar text when several match), and that
+ *      customer's Sales Order at that location when there is exactly one.
+ * Returns {ok, customerId, customerName, locationId, address, orderId, orderNumber, how, soNote}
+ * or {ok: false, reason}.
+ */
+let cwcSourceTabs_ = null;
+function cwcLoadSourceTabs_() {
+  if (!cwcSourceTabs_) {
+    const book = SpreadsheetApp.getActiveSpreadsheet();
+    const read = name => {
+      const sh = book.getSheetByName(name);
+      if (!sh || sh.getLastRow() < 2) return [];
+      const v = sh.getRange(1, 1, sh.getLastRow(), sh.getLastColumn()).getDisplayValues();
+      const h = v[0].map(x => String(x).trim());
+      return v.slice(1).map(row => { const o = {}; h.forEach((k, j) => o[k] = String(row[j] || '').trim()); return o; });
+    };
+    cwcSourceTabs_ = {orders: read('Source Orders'), locations: read('Source Locations'), customers: read('Source Customers')};
+  }
+  return cwcSourceTabs_;
+}
+
+/** Names of the Striven customers with a location at this street address (Source tabs). */
+function cwcCustomerNamesAt_(address) {
+  const T = cwcLoadSourceTabs_();
+  const key = cwcNormalize_(cwcStreetNoType_(String(address || '').split(',')[0].trim()));
+  if (!/^\d+ [a-z]/.test(key)) return [];
+  const ids = cwcUnique_(T.locations.filter(l => cwcNormalize_(cwcStreetNoType_(String(l['Address 1'] || '').split(',')[0].trim())) === key).map(l => l['Customer ID']));
+  return ids.map(id => (T.customers.filter(c => c['Customer ID'] === id)[0] || {})['Name'] || '').filter(Boolean);
+}
+
+function cwcResolveJob_(r) {
+  const T = cwcLoadSourceTabs_();
+  if (!T.locations.length || !T.customers.length) return {ok: false, reason: 'the Source Locations / Source Customers tabs are empty (refresh Task Mapping sources)'};
+  const customerName = id => ((T.customers.filter(c => c['Customer ID'] === id)[0] || {})['Name'] || '');
+  const locById = id => T.locations.filter(l => l['Location ID'] === id)[0];
+  const shortAddr = l => String(l['Address 1'] || '').split(',').slice(0, 2).map(x => x.trim()).filter(Boolean).join(', ');
+  const salesOrders = T.orders.filter(o => !o['Order Type'] || /sales/i.test(o['Order Type']));
+  // 1. By SO number.
+  const sos = cwcUnique_(String(r[9] || '').split(/[,\s]+/).filter(x => /^\d{4,8}$/.test(x)).concat(cwcOrders_(String(r[11] || ''))));
+  const addr = String(r[10] || '').split('\n').map(x => x.trim()).filter(Boolean);
+  const streetKey = a => cwcNormalize_(cwcStreetNoType_(String(a || '').split(',')[0].trim()));
+  for (const so of sos) {
+    const hits = salesOrders.filter(o => o['Order Number'] === so);
+    if (hits.length !== 1 || !hits[0]['Customer ID']) continue;
+    const o = hits[0], cust = o['Customer ID'];
+    // The order's own location must be one of the customer's locations (Striven refuses a task
+    // whose location belongs to someone else, e.g. a ship-to). Otherwise use the customer's
+    // location at the email's address, or the customer's only location.
+    let loc = locById(o['Location ID']);
+    let how = 'Sales Order ' + so;
+    if (!loc || loc['Customer ID'] !== cust) {
+      const mine = T.locations.filter(l => l['Customer ID'] === cust);
+      const atAddr = addr.length ? mine.filter(l => streetKey(l['Address 1']) === streetKey(addr[0])) : [];
+      loc = atAddr.length === 1 ? atAddr[0] : (mine.length === 1 ? mine[0] : null);
+      if (!loc) return {ok: false, reason: 'Sales Order ' + so + ' (' + customerName(cust) + ') has location #' + o['Location ID'] + ', which is not one of the customer\'s ' + mine.length + ' locations, and none of them is at ' + (addr[0] || 'the email address')};
+      how += ', customer location at ' + shortAddr(loc);
+    }
+    return {ok: true, customerId: cust, customerName: customerName(cust), locationId: loc['Location ID'],
+      address: shortAddr(loc), orderId: o['Order ID'], orderNumber: so, how: how};
+  }
+  // 2. By street address.
+  if (addr.length !== 1) return {ok: false, reason: addr.length ? 'the email names ' + addr.length + ' addresses' : 'the email has no SO number or address'};
+  const key = cwcNormalize_(cwcStreetNoType_(addr[0]));
+  if (!/^\d+ [a-z]/.test(key)) return {ok: false, reason: 'address "' + addr[0] + '" is not a street address'};
+  let cands = T.locations.filter(l => cwcNormalize_(cwcStreetNoType_(String(l['Address 1'] || '').split(',')[0].trim())) === key);
+  if (cands.length > 1) {
+    const text = ' ' + cwcNormalize_([r[2], r[8], r[11]].join(' ')) + ' ';
+    const inCity = cands.filter(l => { const city = cwcNormalize_(l['City'] || String(l['Address 1'] || '').split(',')[1] || ''); return city && text.indexOf(' ' + city + ' ') >= 0; });
+    if (inCity.length) cands = inCity;
+  }
+  // Several customers at one address (e.g. two spouses with separate accounts): keep the one
+  // whose Sales Order is at that location, when exactly one has one.
+  if (cands.length > 1) {
+    const withOrder = cands.filter(l => salesOrders.some(o => o['Customer ID'] === l['Customer ID'] && (!o['Location ID'] || o['Location ID'] === l['Location ID'])));
+    if (withOrder.length === 1) cands = withOrder;
+  }
+  // Still several: keep the customer whose full name (every word) is in the calendar event title
+  // (e.g. "Robyn Goldman & Jonathan Simpson Mantel" -> Jonathan Simpson, not Karen Goldman).
+  if (cwcUnique_(cands.map(l => l['Customer ID'])).length > 1) {
+    const words = t => cwcNormalize_(t).split(' ').filter(Boolean);
+    const evTitle = ' ' + words(String(r[11] || '').split('\n').map(l => l.split(' | ')[0]).join(' ')).join(' ') + ' ';
+    const named = cands.filter(l => { const w = words(customerName(l['Customer ID'])); return w.length > 1 && w.every(x => evTitle.indexOf(' ' + x + ' ') >= 0); });
+    if (cwcUnique_(named.map(l => l['Customer ID'])).length === 1) cands = named;
+  }
+  const custs = cwcUnique_(cands.map(l => l['Customer ID']));
+  if (!cands.length) return {ok: false, reason: 'no Striven customer location is at ' + addr[0]};
+  if (custs.length > 1 || cands.length > 1) return {ok: false, reason: cands.length + ' Striven locations match ' + addr[0] + ' (customers ' + custs.map(customerName).join(', ') + ')'};
+  const loc = cands[0];
+  const orders = salesOrders.filter(o => o['Customer ID'] === loc['Customer ID'] && (!o['Location ID'] || o['Location ID'] === loc['Location ID']));
+  const one = orders.length === 1 ? orders[0] : null;
+  return {ok: true, customerId: loc['Customer ID'], customerName: customerName(loc['Customer ID']), locationId: loc['Location ID'],
+    address: shortAddr(loc), orderId: one ? one['Order ID'] : '', orderNumber: one ? one['Order Number'] : '',
+    how: 'address ' + addr[0], soNote: orders.length ? orders.length + ' Sales Orders for this customer' : 'customer has no Sales Order'};
 }
 
 /**
@@ -896,29 +1073,58 @@ function contractorCreateMissingTasks() {
 
     // 1. Build a plan, re-checking Striven so nothing is created twice.
     const plan = [], skipped = [];
+    const skip = (i, text) => { skipped.push(rows[i][2] + ': ' + text); cwcRunNotes_[rows[i][4]] = text; };
     for (let i = 0; i < n; i++) {
       // Rows needing a task, plus rows where an earlier create attempt failed (re-checked below).
-      if (!/^(ACTION: create a |ERROR creating task)/.test(audit[i][CWC_VERDICT])) continue;
+      // NOT FOUND rows too: the job has no Striven task at all, so the task is built from the
+      // Striven customer / location / Sales Order found by SO number or address (cwcResolveJob_).
+      if (!/^(ACTION: create a |ERROR creating task|NOT FOUND)/.test(audit[i][CWC_VERDICT])) continue;
       if (cwcOnly_ && cwcOnly_.indexOf(rows[i][0]) < 0) continue;
-      if (!cwcIsCompletionEmail_(rows[i])) { skipped.push(rows[i][2] + ': not a job-completion email (no "completed" / invoice); left for review'); continue; }
+      if (!cwcIsCompletionEmail_(rows[i])) { skip(i, 'not a job-completion email (no "completed" / invoice); left for review'); continue; }
       const r = rows[i];
       const contractor = CWC.contractors.filter(c => c.name === r[0])[0];
-      if (!contractor || !contractor.taskType) { skipped.push(r[2] + ': no task type configured'); continue; }
+      if (!contractor || !contractor.taskType) { skip(i, 'no task type configured'); continue; }
       const fresh = cwcVerifyRow_(r, ctx);
-      if (!/^ACTION: create a /.test(fresh[CWC_VERDICT])) { skipped.push(r[2] + ': ' + fresh[CWC_VERDICT]); continue; }
-      const templateId = String(audit[i][0] || fresh[0]).split('\n')[0].trim();
-      if (!/^\d+$/.test(templateId)) { skipped.push(r[2] + ': no existing task for this job to copy from'); continue; }
+      const scratch = /^NOT FOUND/.test(fresh[CWC_VERDICT]);
+      if (!scratch && !/^ACTION: create a /.test(fresh[CWC_VERDICT])) { skip(i, fresh[CWC_VERDICT]); continue; }
+      let templateId = '', job = null;
+      if (scratch) {
+        job = cwcResolveJob_(r);
+        if (!job.ok) { skip(i, 'no Striven task for this job, and ' + job.reason + '; create the task in Striven'); continue; }
+      } else {
+        templateId = String(audit[i][0] || fresh[0]).split('\n')[0].trim();
+        if (!/^\d+$/.test(templateId)) { skip(i, 'no existing task for this job to copy from'); continue; }
+      }
       try {
         const ids = cwcCreateIds_(contractor, ctx);
-        const tpl = cwcStrivenV1Task_(templateId, ctx);
-        if (!tpl) throw new Error('could not read task ' + templateId);
-        // Start/end: 9 AM on the calendar event's first day to 5 PM on its last day.
-        const span = cwcEventDays_(r[12]);
+        const tpl = scratch ? null : cwcStrivenV1Task_(templateId, ctx);
+        if (!scratch && !tpl) throw new Error('could not read task ' + templateId);
+        // Start/end: 9 AM on the calendar event's first day to 5 PM on its last day
+        // (the email's day when the job has no calendar event).
+        const span = cwcJobDays_(r);
         const startDate = span.start, endDate = span.end;
         const email = cwcEmailDetails_(r);
-        const requested = cwcRequestedByFromCalendar_(contractor, r, ctx);   // throws if not resolvable
+        // Requested By: the calendar event's creator; with no event, the requester of the
+        // contractor's example task (noted in the plan).
+        const requested = cwcRequestedBy_(contractor, r, ctx, ids);
         let body, api;
-        if (ids.vendorId) {   // subcontractor vendor: v1 field names (as returned by GET v1/tasks/{id})
+        if (scratch) {   // no task to copy: customer, location and Sales Order from cwcResolveJob_
+          const title = [job.orderNumber ? 'SO#' + job.orderNumber : '', job.customerName, job.address].filter(Boolean).join(' - ');
+          if (ids.vendorId) {
+            api = 'v1';
+            body = {taskName: title, taskTypeId: ids.typeId, accountId: Number(job.customerId), locationId: Number(job.locationId),
+              orderId: job.orderId ? Number(job.orderId) : null, priorityId: ids.priorityId || null,
+              useSubcontractor: true, assignedVendorId: ids.vendorId,
+              desiredStartDate: startDate + 'T09:00:00', desiredEndDate: endDate + 'T17:00:00', taskDescription: email.description};
+          } else {
+            api = 'v2';
+            body = {title: title, type: {id: ids.typeId}, customer: {id: Number(job.customerId)}, location: {id: Number(job.locationId)},
+              requestedBy: {id: requested.id, type: 'employee'}, salesOrder: job.orderId ? {id: Number(job.orderId)} : null,
+              priority: ids.priorityId ? {id: ids.priorityId} : null, useSubContractor: false,
+              assignments: ids.assignments.map(a => ({id: a.id, type: a.type})),
+              startDateTime: startDate + 'T09:00:00', dueDateTime: endDate + 'T17:00:00', description: email.description};
+          }
+        } else if (ids.vendorId) {   // subcontractor vendor: v1 field names (as returned by GET v1/tasks/{id})
           api = 'v1';
           body = {
             taskName: tpl.taskName, taskTypeId: ids.typeId, accountId: tpl.accountId, locationId: tpl.locationId,
@@ -942,7 +1148,8 @@ function contractorCreateMissingTasks() {
         // required"): link the SO number from the title / email / calendar instead.
         let soNote = '';
         const hasSo = api === 'v1' ? body.orderId : body.salesOrder;
-        if (!hasSo) {
+        if (scratch) soNote = 'customer, location' + (job.orderId ? ' and Sales Order ' + job.orderNumber : ' (no single Sales Order found: ' + job.soNote + ')') + ' found by ' + job.how;
+        else if (!hasSo) {
           const num = cwcOrders_(String(body.taskName || body.title || ''))[0] || String(r[9] || '').split(/[,\s]+/).filter(x => /^\d{4,8}$/.test(x))[0] || cwcOrders_(String(r[11] || ''))[0];
           const custId = api === 'v1' ? body.accountId : (body.customer && body.customer.id);
           try {
@@ -951,10 +1158,10 @@ function contractorCreateMissingTasks() {
             soNote = 'Sales Order ' + num + ' (#' + soId + ') found by number, as task ' + templateId + ' has none';
           } catch (e) { soNote = 'NO Sales Order: task ' + templateId + ' has none and ' + e.message + ' (Done may be refused)'; }
         } else soNote = 'Sales Order copied from task ' + templateId;
-        plan.push({row: i, contractor: contractor, templateId: templateId, ids: ids, body: body, api: api, email: r[2], files: email.files, text: email.text, requested: requested, soNote: soNote,
+        plan.push({row: i, contractor: contractor, templateId: templateId, source: scratch ? 'NEW JOB TASK (no existing task to copy)' : 'customer and location copied from task ' + templateId, ids: ids, body: body, api: api, email: r[2], files: email.files, text: email.text, requested: requested, soNote: soNote,
           title: body.taskName || body.title, start: startDate + ' 9:00 AM to ' + endDate + ' 5:00 PM',
           who: ids.vendorId ? 'subcontractor ' + ids.vendorName + ' (#' + ids.vendorId + ')' : 'assigned to ' + ids.assignments.map(a => a.name + ' (' + (a.type || '') + ' #' + a.id + ')').join(', ')});
-      } catch (e) { skipped.push(r[2] + ': ' + (e && e.message || e)); }
+      } catch (e) { skip(i, (e && e.message || e)); }
     }
     if (!plan.length) {
       Logger.log('Nothing to create. ' + (skipped.length ? 'Skipped:\n• ' + skipped.join('\n• ') : 'No rows need a new task. Run "Verify Striven tasks" first.'));
@@ -963,7 +1170,7 @@ function contractorCreateMissingTasks() {
 
     // 2. Ask before writing anything.
     const text = plan.map(p => '• ' + p.contractor.taskType + ' task "' + p.title + '"\n   type ' + p.ids.typeName + ' (#' + p.ids.typeId + '), ' + p.who + ', status ' + (p.ids.statusName || 'Striven default') +
-      ', start ' + p.start + '\n   customer and location copied from task ' + p.templateId + '; ' + p.soNote +
+      ', start ' + p.start + '\n   ' + p.source + '; ' + p.soNote +
       ', requested by ' + p.requested.name + ' (calendar event created by ' + p.requested.email + ')' +
       '\n   description: ' + (p.text ? '"' + p.text.slice(0, 200) + '"' : '(empty)') + '\n   attach ' + p.files.length + ' file(s): ' + p.files.map(f => f.getName()).join(', ') + '\n   for email: ' + p.email).join('\n\n') +
       (skipped.length ? '\n\nSkipped:\n• ' + skipped.join('\n• ') : '');
@@ -1030,6 +1237,7 @@ function contractorCreateMissingTasks() {
         msg = 'ERROR creating task: ' + (e && e.message || e);
       }
       sh.getRange(p.row + 2, start + CWC_VERDICT).setValue(cwcSafe_(msg));
+      cwcRunNotes_[rows[p.row][4]] = msg;
       results.push(p.email + ' → ' + msg);
     }
     cwcLinkTasks_(sh.getRange(2, start, n, 2));
@@ -1454,6 +1662,22 @@ function cwcRequestedByFromCalendar_(contractor, r, ctx) {
   return {id: emp.id, name: emp.name, email: ev.creator};
 }
 
+/** Job days: the calendar event's first/last day, or the email's day when there is no event. */
+function cwcJobDays_(r) {
+  if (String(r[12] || '').trim()) return cwcEventDays_(r[12]);
+  const day = Utilities.formatDate(Utilities.parseDate(r[1], CWC.timezone, 'yyyy-MM-dd h:mm a'), CWC.timezone, 'yyyy-MM-dd');
+  return {start: day, end: day};
+}
+/**
+ * Requested By: the employee who created the job's calendar event. Only when the job has NO
+ * calendar event: the requester of the contractor's example task. An event whose creator is
+ * not a Striven employee still stops the task (as before).
+ */
+function cwcRequestedBy_(contractor, r, ctx, ids) {
+  if (String(r[11] || '').trim() || !(ids && ids.requestedBy)) return cwcRequestedByFromCalendar_(contractor, r, ctx);
+  return {id: ids.requestedBy.id, name: ids.requestedBy.name, email: 'no calendar event; as on example task ' + contractor.exampleTaskId};
+}
+
 /**
  * First and last day of the matched calendar event, from the tracker's
  * "Calendar dates" cell (first line), e.g.
@@ -1510,8 +1734,8 @@ function contractorCompleteTasks() {
         if (!t) throw new Error('task ' + taskId + ' not readable');
         const ids = cwcCreateIds_(contractor, ctx);
         if (!(t.type && t.type.id === ids.typeId)) { skipped.push(r[2] + ': task ' + taskId + ' is not a ' + contractor.taskType + ' task'); continue; }
-        const days = cwcEventDays_(r[12]);
-        const requested = cwcRequestedByFromCalendar_(contractor, r, ctx);
+        const days = cwcJobDays_(r);
+        const requested = cwcRequestedBy_(contractor, r, ctx, ids);
         const want = {statusId: ids.statusId, start: days.start + 'T09:00:00', due: days.end + 'T17:00:00', requested: requested};
         const changes = [];
         if (!t.status || t.status.id !== want.statusId) changes.push('status ' + (t.status && t.status.name) + ' → ' + ids.statusName);
@@ -1568,6 +1792,7 @@ function contractorCompleteTasks() {
         msg = (problems.length ? 'PARTLY UPDATED: task ' + p.taskId + '; check: ' + problems.join('; ') : 'UPDATED: task ' + p.taskId + ' is ' + back.status.name + ', dates/requested by/files set (read back OK)') + '. Run Verify to confirm.';
       } catch (e) { msg = 'ERROR updating task ' + p.taskId + ': ' + (e && e.message || e); }
       sh.getRange(p.row + 2, start + CWC_VERDICT).setValue(cwcSafe_(msg));
+      if (/^(ERROR|PARTLY)/.test(msg)) cwcRunNotes_[rows[p.row][4]] = msg;
       results.push(p.email + ' → ' + msg);
     }
     Logger.log(results.join('\n'));
@@ -2078,7 +2303,7 @@ function contractorLinkTasksOnCalendar(opts) {
       const info = {label: contractorCfg.calLabel || ((contractorCfg.taskType || 'Striven') + ' Task'),
         status: String(a[2] || '').split('\n')[0].split(' / ')[0].trim() || '?',
         title: String(a[1] || '').split('\n')[0].trim() || ('Task ' + taskId)};
-      const sig = [taskId, info.status, info.title].join('|');   // re-written when status or title changes
+      const sig = [taskId, info.status, info.title, 'v2'].join('|');   // re-written when status or title changes
       if (props.getProperty(doneKey) === sig) { why(i, 'calendar already shows task ' + taskId + ' as ' + info.status); continue; }
       const label = r[0] + ' – ' + r[2] + ' (task ' + taskId + ')';
       const contractor = CWC.contractors.filter(c => c.name === r[0])[0];
@@ -2148,10 +2373,14 @@ function cwcWriteTaskBlock_(calendarId, ev, taskId, dryRun, info, dayLabel) {
   if (other) return {skip: true, note: 'event "' + ev.summary + '" already links to Striven task ' + other + '; left as it is, check which task is right'};
   // The block this script writes (and the one-line form of the first version):
   //   Wood Installation Task: Done
-  //   <task name, linked to the Striven task>
-  const isHtml = /<(br|p|div|a|b|i|u|ul|li|span)\b[^>]*>/i.test(desc);
-  const block = cwcCalendarBlock_(info, url, isHtml);
+  //   Task #<id> - <task name>   (linked to the Striven task)
+  // Always written as HTML so the task name is a link; it starts with "Task #<id> - ".
   const id = String(taskId);
+  const isHtml = /<(br|p|div|a|b|i|u|ul|li|span)\b[^>]*>/i.test(desc);
+  info = Object.assign({}, info, {title: /^Task #\d+/.test(info.title) ? info.title : 'Task #' + id + ' - ' + info.title});
+  const block = cwcCalendarBlock_(info, url, true);
+  // A plain-text description becomes HTML with the same text (line breaks kept).
+  const toHtml = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\r?\n/g, '<br>');
   const ours = [
     new RegExp('<b>[^<]*Task: [^<]*</b>\\s*<br\\s*/?>\\s*<a [^>]*href="[^"]*TaskID=' + id + '"[^>]*>[^<]*</a>', 'i'),
     new RegExp('[^\\n<>]*Task: [^\\n]*\\n[^\\n]*\\nhttps?://\\S*TaskID=' + id + '\\b'),
@@ -2160,13 +2389,16 @@ function cwcWriteTaskBlock_(calendarId, ev, taskId, dryRun, info, dayLabel) {
   let newDesc, action;
   if (found) {
     if (found[0] === block) return {note: 'event "' + ev.summary + '" already shows ' + info.label + ': ' + info.status + ' (no change)'};
-    newDesc = desc.replace(found[0], block);          // only this script's own lines are rewritten
+    // only this script's own lines are rewritten
+    if (isHtml) newDesc = desc.replace(found[0], block);
+    else { const at = desc.indexOf(found[0]); newDesc = toHtml(desc.slice(0, at)) + block + toHtml(desc.slice(at + found[0].length)); }
     action = 'update';
   } else if (desc.indexOf('TaskID=' + id) >= 0) {
     return {note: 'event "' + ev.summary + '" already links to task ' + id + ' (written by hand; left as it is)'};
   } else {
     // Keep the existing text; add the block after it, in the same style (HTML or plain).
-    newDesc = desc.trim() ? desc.replace(/\s+$/, '') + (isHtml ? '<br><br>' : '\n\n') + block : block;
+    const kept = desc.replace(/\s+$/, '');
+    newDesc = kept ? (isHtml ? kept : toHtml(kept)) + '<br><br>' + block : block;
     action = 'add';
   }
   const shown = info.label + ': ' + info.status + ' / ' + info.title;
@@ -2321,7 +2553,7 @@ function contractorCalendarBackfill(opts) {
         const shared = byEvent[p.ev.id];
         if (shared.length > 1) { counts.skipped++; lines.push(p.label + ': SKIPPED, event ' + cwcEventLabel_(p.ev) + ' also matches task(s) ' + shared.filter(x => x !== p.t.id).join(', ')); continue; }
         const info = {label: c.calLabel || (c.taskType + ' Task'), status: p.t.status, title: p.t.title};
-        const key = 'cwcCalTask:' + p.t.id + ':' + p.ev.id, sig = [p.t.id, info.status, info.title, p.ev.id].join('|');
+        const key = 'cwcCalTask:' + p.t.id + ':' + p.ev.id, sig = [p.t.id, info.status, info.title, p.ev.id, 'v2'].join('|');
         if (props.getProperty(key) === sig) { counts.same++; continue; }
         if (cal.readOnly) { counts.skipped++; lines.push(p.label + ': matches ' + cwcEventLabel_(p.ev) + ' by ' + p.how + ', but the calendar is read-only'); continue; }
         if (Date.now() > deadline) { counts.left++; continue; }
@@ -2392,6 +2624,7 @@ function contractorAutoRun(e) {
   if (scheduled && (hour < CWC_SCHEDULE.startHour || hour >= CWC_SCHEDULE.endHour)) return;   // outside working hours
   cwcOnly_ = CWC_SCHEDULE.contractors.slice();
   cwcPreflightResult_ = {};
+  cwcRunNotes_ = {};
   cwcAcquire_();
   const log = [], started = new Date();
   let before = {}, failed = null;
@@ -2448,38 +2681,75 @@ function cwcSnapshot_() {
   const out = {};
   rows.forEach((r, i) => {
     if (!r[4] || (cwcOnly_ && cwcOnly_.indexOf(r[0]) < 0)) return;
-    out[r[4]] = {contractor: r[0], date: r[1], subject: r[2], link: r[4], taskIds: String(audit[i][0] || '').split('\n')[0],
+    out[r[4]] = {contractor: r[0], date: r[1], subject: r[2], link: r[4], address: String(r[10] || '').split('\n')[0].trim(), taskIds: String(audit[i][0] || '').split('\n')[0],
       status: audit[i][2] || '', verdict: audit[i][CWC_VERDICT] || '', files: audit[i][7] || ''};
   });
   return out;
 }
 
-/** Emails a summary of this run in the TMV3 notification format: new emails, changed results, errors. */
+/**
+ * Emails a short notice in the TMV3 notification format. Only what needs a person:
+ * each job without a finished Striven task, why in plain words, and what to do.
+ * Jobs handled this run get one line each; everything else is a single count.
+ */
 function cwcNotifyRun_(started, before, log, failed, always) {
   const after = cwcSnapshot_();
   const changed = Object.keys(after).filter(k => !before[k] || before[k].verdict !== after[k].verdict);
   const open = Object.keys(after).filter(k => !/^(OK|SKIPPED)/.test(after[k].verdict));
   const blocked = Object.keys(cwcPreflightResult_).filter(k => !cwcPreflightResult_[k].ok);
-  if (!failed && !changed.length && !always && !CWC_SCHEDULE.notifyEveryRun) return;
+  const noTask = Object.keys(after).filter(k => !/^(OK|SKIPPED)/.test(after[k].verdict) &&
+    (!/^\d+$/.test(after[k].taskIds) || /^(NOT FOUND|REVIEW|ACTION: create|ERROR)/.test(after[k].verdict)));
+  const done = changed.filter(k => /^OK/.test(after[k].verdict));
+  if (!failed && !done.length && !open.length && !blocked.length && !always && !CWC_SCHEDULE.notifyEveryRun) return;
   const attention = !!failed || blocked.length > 0 || open.length > 0;
-  const item = k => { const a = after[k];
-    return {lines: [a.contractor + ' – ' + a.subject, 'Email: ' + a.date, 'Striven task: ' + (a.taskIds || 'none') + (a.status ? ' (' + a.status + ')' : ''),
-      a.verdict + (before[k] ? '' : ' (new email)')],
-      links: [['Open email', a.link]].concat(/^\d+$/.test(a.taskIds) ? [['Open Striven task', CWC.strivenTaskUrl.replace('{id}', a.taskIds)]] : [])}; };
+  const cfg = name => CWC.contractors.filter(c => c.name === name)[0] || {};
+  const day = d => { try { return Utilities.formatDate(Utilities.parseDate(d, CWC.timezone, 'yyyy-MM-dd h:mm a'), CWC.timezone, 'MMM d'); } catch (e) { return String(d).slice(0, 10); } };
+  const job = a => (a.address || a.subject) + ' (' + a.contractor + ', email ' + day(a.date) + ')';
   const blocks = [];
-  if (failed) blocks.push({lines: ['The run stopped with an error:', String(failed && failed.message || failed)]});
-  if (blocked.length) blocks.push({lines: ['Nothing was written to Striven for ' + blocked.join(', ') + ':'].concat(blocked.map(b => cwcPreflightResult_[b].problems.join('; ')))});
-  blocks.push({lines: ['Run at ' + cwcFormat_(started) + ' for ' + CWC_SCHEDULE.contractors.join(', ') + '.', 'Steps: ' + log.join(' | ')]});
-  if (changed.length) { blocks.push({lines: ['Changed in this run: ' + changed.length]}); changed.forEach(k => blocks.push(item(k))); }
-  const stillOpen = open.filter(k => changed.indexOf(k) < 0);
-  if (stillOpen.length) { blocks.push({lines: ['Still needing attention: ' + stillOpen.length]}); stillOpen.forEach(k => blocks.push(item(k))); }
-  if (!changed.length && !stillOpen.length) blocks.push({lines: ['No new contractor emails and nothing needing attention.']});
+  if (failed) blocks.push({lines: ['The run stopped with an error: ' + String(failed && failed.message || failed), 'Run "Run automation now" again; if it repeats, check View > Executions.']});
+  if (blocked.length) blocks.push({lines: ['Nothing was written to Striven for ' + blocked.join(', ') + ': ' + blocked.map(b => cwcPreflightResult_[b].problems.join('; ')).join(' / ')]});
+  open.forEach((k, n) => {
+    const a = after[k], type = cfg(a.contractor).taskType || 'contractor';
+    const why = cwcPlainReason_(cwcRunNotes_[k] || a.verdict);
+    const todo = noTask.indexOf(k) >= 0
+      ? 'Create the ' + type + ' task in Striven' + (/customer|location|address/i.test(why) ? ' under the right customer and location' : '') + '. The next run finds it, attaches the email files and marks it Done.'
+      : 'Open the task in Striven and fix the above; the next run checks it again.';
+    blocks.push({lines: [(n + 1) + '. ' + job(a), 'Why: ' + why, 'To do: ' + todo],
+      links: [['Open email', a.link]].concat(/^\d+$/.test(a.taskIds) ? [['Open Striven task', CWC.strivenTaskUrl.replace('{id}', a.taskIds)]] : [])});
+  });
+  if (done.length) blocks.push({lines: ['Done this run:'].concat(done.map(k => { const a = after[k], note = cwcRunNotes_[k] || '';
+      return '• ' + job(a) + ': task ' + a.taskIds + (/^CREATED/.test(note) ? ' created' : '') + ', ' + (a.status.split(' / ')[0] || 'ok'); })),
+    links: done.map(k => ['Task ' + after[k].taskIds, CWC.strivenTaskUrl.replace('{id}', after[k].taskIds)])});
+  const since = Date.now() - CWC.lookbackDays * 86400000;
+  const recent = Object.keys(after).filter(k => { try { return Utilities.parseDate(after[k].date, CWC.timezone, 'yyyy-MM-dd h:mm a').getTime() >= since; } catch (e) { return false; } });
+  if (recent.length) blocks.push({lines: [recent.filter(k => noTask.indexOf(k) < 0).length + ' of ' + recent.length + ' contractor emails from the last ' + CWC.lookbackDays + ' days have their Striven task.']});
   blocks.push({links: [['Open Contractor Tracker', SpreadsheetApp.getActiveSpreadsheet().getUrl()]]});
-  cwcSendNotice_(
-    'Contractor automation: ' + (attention ? 'action required' : 'run complete'),
-    attention ? (failed ? 'Contractor automation stopped and requires review.' : 'Contractor automation requires review.')
-              : 'Contractor automation completed: ' + changed.length + ' updated.',
-    attention, blocks);
+  const s = open.length > 1;
+  const subject = failed ? 'Contractor tasks: run stopped' :
+    open.length ? 'Contractor tasks: ' + open.length + ' job' + (s ? 's need' : ' needs') + ' you' :
+    done.length ? 'Contractor tasks: ' + done.length + ' done' : 'Contractor tasks: all up to date';
+  const headline = failed ? 'The contractor run stopped before finishing.' :
+    open.length ? open.length + ' job' + (s ? 's have' : ' has') + ' no finished Striven task, and the script could not fix ' + (s ? 'them' : 'it') + ' on its own.' :
+    'All contractor jobs have their Striven task.';
+  cwcSendNotice_(subject, headline, attention, blocks);
+}
+
+/** Turns a tracker verdict or a create-step note into one plain sentence. */
+function cwcPlainReason_(t) {
+  t = String(t || '').trim();
+  let m;
+  if ((m = t.match(/^ERROR creating task: HTTP \d+ (.*)$/))) {
+    const msg = (m[1].match(/"message"\s*:\s*"([^"]+)"/) || [])[1] || m[1];
+    return 'Striven refused to create the task: ' + msg.replace(/\.?$/, '.');
+  }
+  if ((m = t.match(/^ERROR (creating|updating) task:? (.*)$/))) return (m[1] === 'creating' ? 'Creating' : 'Updating') + ' the task failed: ' + m[2];
+  if ((m = t.match(/^no Striven task for this job, and (.*?)(; create the task in Striven)?$/))) return 'No task could be created because ' + m[1] + '.';
+  if (/^NOT FOUND/.test(t)) {
+    const so = t.match(/SO (\d+) is in Striven \(customer ([^)]+)\)/) || [];
+    return 'No Striven task exists for this job' + (so[1] ? ' (Sales Order ' + so[1] + ', ' + so[2] + ')' : '') + ', and the script could not create one.';
+  }
+  if ((m = t.match(/^PARTLY UPDATED: task \d+; check: (.*?)(\. Run Verify to confirm\.)?$/))) return 'The task was updated but needs checking: ' + m[1] + '.';
+  return t.replace(/ Run Verify to confirm\.?$/, '').slice(0, 300);
 }
 
 /**
@@ -2539,6 +2809,8 @@ function contractorRemoveSchedule() {
 
 /* ===================== PRE-FLIGHT (Striven set-up checks) ===================== */
 let cwcPreflightResult_ = {};
+/** What the create step did or why it could not, per email link, for this run's notice. */
+let cwcRunNotes_ = {};
 
 /**
  * Read-only checks, per contractor, of everything the automation relies on:
