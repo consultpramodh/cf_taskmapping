@@ -3465,7 +3465,9 @@ function tmv3_extractCustomerNumberForVertical_(vertical, text) {
   if (labelled) return labelled[1];
 
   if (vertical === 'PreInspection') {
-    const leading = s.match(/^\s*#?(\d{4,8})\s*[-–—]/);
+    // "63505 - Name" or "#63505 - Name"; and, since 2026-12-08, "#47109 SO#587268 Name"
+    // (a leading # marks a Customer number even without a dash).
+    const leading = s.match(/^\s*#?(\d{4,8})\s*[-–—]/) || s.match(/^\s*#(\d{4,8})(?![\d\-.])\b/);
     return leading ? leading[1] : '';
   }
 

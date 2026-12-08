@@ -1615,13 +1615,28 @@ function tmv3_preInspectionOrderBeforeCreate_(record, plan) {
       Number(tmv3_first_(customer, ['Id','id'])) !== cid)
     throw new Error('PI_SO_FRESH_IDENTITY_CONFLICT_NO_CREATE');
   const name = tmv3_norm_(tmv3_first_(status, ['Name','name']));
-  if (name === 'approved') throw new Error('APPROVED_ORDER_INSTALLATION_REVIEW_NO_PI_CREATE');
-  if (name === 'in progress') throw new Error('IN_PROGRESS_ORDER_VISIT_TYPE_REVIEW_NO_PI_CREATE');
-  if (!['quoted','incomplete','pending approval'].includes(name)) throw new Error('PI_SO_STATUS_UNVERIFIED_NO_CREATE');
+  // Operator rule 2026-12-08: an appointment on CF Preinspects, or with the CF Preinspects shared
+  // calendar added as a guest, is a PreInspection even when its SO is Approved or In Progress.
+  const sharedCalendar = tmv3_piHasSharedPreinspectCalendar_(record);
+  if (!sharedCalendar && name === 'approved') throw new Error('APPROVED_ORDER_INSTALLATION_REVIEW_NO_PI_CREATE');
+  if (!sharedCalendar && name === 'in progress') throw new Error('IN_PROGRESS_ORDER_VISIT_TYPE_REVIEW_NO_PI_CREATE');
+  if (!['quoted','incomplete','pending approval','approved','in progress'].includes(name)) throw new Error('PI_SO_STATUS_UNVERIFIED_NO_CREATE');
   // Branch guard: a renamed or re-numbered status must not pass on its name alone.
   const statusId = String(tmv3_first_(status, ['Id','id']));
   if (TMV3_PI_ORDER_STATUS_BY_ID[statusId] !== name) throw new Error('PI_SO_STATUS_ID_NAME_MISMATCH_NO_CREATE');
-  return {status:'SO_CORROBORATION_ONLY_NOT_ATTACHED',orderId:orderId,orderNumber:number,orderStatus:name};
+  return {status:(sharedCalendar && (name === 'approved' || name === 'in progress')) ?
+      'CF_PREINSPECTS_SHARED_CALENDAR_OVERRIDES_ORDER_STATUS' : 'SO_CORROBORATION_ONLY_NOT_ATTACHED',
+    orderId:orderId,orderNumber:number,orderStatus:name};
+}
+
+/** True when the event is on CF Preinspects or has the CF Preinspects shared calendar as a guest. */
+function tmv3_piHasSharedPreinspectCalendar_(record) {
+  if (!record) return false;
+  const sharedId = tmv3_norm_(TMV3.VERTICALS.PreInspection.primaryCalendarId);
+  if (!sharedId) return false;
+  if (tmv3_piIsAuthoritativeRecord_(record)) return true;
+  const ids = [record.calendarId].concat(record.sourceCalendarIds || [], String(record.guests || '').split(','));
+  return ids.some(function(id) { return tmv3_norm_(id) === sharedId; });
 }
 
 // =====================================================================
