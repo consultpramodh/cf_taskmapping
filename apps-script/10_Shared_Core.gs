@@ -21130,7 +21130,8 @@ function tmv3_refreshMorningOps() {
   const chips = [];
   if (chain) {
     const step = chain.step || {};
-    const done = chain.status === 'COMPLETE' || step.vertical === 'Sheets';
+    const done = chain.status === 'COMPLETE' ||
+      (step.vertical === 'Sheets' && Array.isArray(chain.order) && Number(chain.index) >= chain.order.length - 1);
     chips.push({label:'Last run', value:(chain.slot || '') + (chain.day && chain.day !== todayKey ? ' (' + chain.day + ')' : '') + ' — ' +
       (done ? 'finished' + (chain.finishedAt ? ' ' + fmtTime(new Date(chain.finishedAt)) : '') : 'running' + (step.vertical ? ': ' + step.vertical + (step.pass > 1 ? ' pass ' + step.pass : '') : '')),
       state:done ? 'ok' : 'warn'});
