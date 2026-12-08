@@ -196,15 +196,6 @@ const TMV3_SLOT_CHAIN_MAX_PASSES = 20;
 // with its own Sheets step, in its own execution, after every workflow has had its passes, whether
 // or not each sweep finished. It reads the Calendars and the local Striven cache only: no writes.
 const TMV3_SLOT_CHAIN_SHEETS_STEP = 'Sheets';
-// Operator 2026-12-08: a slot run takes hours (17:00 on 2026-12-07 finished 23:28), so the 08:00 and
-// 13:00 runs were abandoned by the next slot before reaching the final Sheets step, and Morning Ops
-// only refreshed late at night. The Sheets step now also runs after every workflow, so Morning Ops
-// is refreshed as each workflow finishes, not only at the end of the run.
-function tmv3_slotChainOrder_() {
-  const order = [];
-  tmv3_standardDailySchedule_().verticals.forEach(function(v) { order.push(v, TMV3_SLOT_CHAIN_SHEETS_STEP); });
-  return order;
-}
 
 /** The chain's last step: rebuild the operator tabs and Morning Ops. */
 function tmv3_slotChainRefreshSheets_(slot) {
@@ -300,7 +291,7 @@ function tmv3_slotChainStart_(slot) {
       skipped:prior.order.slice(prior.index), current:prior.step || null}));
   }
   const state = {slot:slot, day:Utilities.formatDate(new Date(), TMV3_TIMEZONE, 'yyyy-MM-dd'),
-    order:tmv3_slotChainOrder_(), index:0, pass:0, status:'RUNNING',
+    order:tmv3_standardDailySchedule_().verticals.concat([TMV3_SLOT_CHAIN_SHEETS_STEP]), index:0, pass:0, status:'RUNNING',
     startedAt:new Date().toISOString(), steps:[]};
   tmv3_slotChainWrite_(state);
   return tmv3_slotChainRunCurrent_(state);
