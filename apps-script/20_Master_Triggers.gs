@@ -246,8 +246,19 @@ function tmv3_slotChainClearTriggers_() {
 
 /** Exactly one pending one-off chain trigger at a time. */
 function tmv3_slotChainSchedule_(delayMs) {
-  tmv3_slotChainClearTriggers_();
-  ScriptApp.newTrigger(TMV3_SLOT_CHAIN_NEXT_HANDLER).timeBased().after(Math.max(60000, delayMs)).create();
+  // 2026-12-09 08:49: one transient "server error" from ScriptApp here stopped the 08:00 chain for good,
+  // because nothing was left scheduled. Retry before giving up.
+  const waits = [0, 5000, 15000, 30000];
+  let lastError = null;
+  for (let i = 0; i < waits.length; i++) {
+    if (waits[i]) Utilities.sleep(waits[i]);
+    try {
+      tmv3_slotChainClearTriggers_();
+      ScriptApp.newTrigger(TMV3_SLOT_CHAIN_NEXT_HANDLER).timeBased().after(Math.max(60000, delayMs)).create();
+      return;
+    } catch (err) { lastError = err; }
+  }
+  throw lastError;
 }
 
 /** Runs one pass of one workflow's standard slot. Pass 1 is the full slot run; later passes only
@@ -365,7 +376,12 @@ function tmv3_slotChainRunPass_(state, vertical) {
   state.step = {vertical:vertical, pass:pass, status:'RUNNING', startedAt:new Date().toISOString()};
   tmv3_slotChainWrite_(state);
   // Safety net first: if this execution is killed by the time limit, the one-off trigger moves the chain on.
-  tmv3_slotChainSchedule_(TMV3_SLOT_CHAIN_STEP_TIMEOUT_MS);
+  // If Google still refuses after the retries, run the pass anyway: its end schedules the next step.
+  try { tmv3_slotChainSchedule_(TMV3_SLOT_CHAIN_STEP_TIMEOUT_MS); }
+  catch (err) {
+    try { tmv3_audit_('SYSTEM', '', '', 'SLOT_CHAIN', 'SAFETY_TRIGGER_FAILED', JSON.stringify({slot:state.slot, vertical:vertical,
+      pass:pass, error:String(err && err.message || err).slice(0, 200)})); } catch (ignored) {}
+  }
   let result;
   try { result = tmv3_slotChainRunVertical_(vertical, state.slot, pass) || {}; }
   catch (err) {
