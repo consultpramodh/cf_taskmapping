@@ -6,9 +6,42 @@ function tmv3_ss_() {
 }
 
 function tmv3_sheet_(name) {
+  // Direct use of a Striven source tab may write to it: drop the saved copy and read this tab fresh
+  // until the next appointment starts (tmv3_sourceRowsNextEvent_).
+  tmv3_sourceRowsTouched_(name);
+  return tmv3_sheetRaw_(name);
+}
+
+function tmv3_sheetRaw_(name) {
   const sh = tmv3_ss_().getSheetByName(name);
   if (!sh) throw new Error('Missing required V3 sheet: ' + name);
   return sh;
+}
+
+// Operator 2026-12-09: each Service/Install/Delivery check re-read the four Striven source tabs
+// (~80,000 rows) up to seven times per appointment, so one appointment took 1-2 minutes. The tabs
+// are now read once per run and reused. Every write to these tabs goes through tmv3_sheet_: from then
+// on that tab is read fresh, with no saved copy, until the sweep moves to its next appointment.
+// A saved copy also expires after 5 minutes.
+var TMV3_SOURCE_ROWS_MEMO = {};
+var TMV3_SOURCE_ROWS_TOUCHED = {};
+const TMV3_SOURCE_ROWS_MEMO_TTL_MS = 5 * 60000;
+
+function tmv3_sourceRowsMemoSheet_(name) {
+  const s = TMV3.SHEETS;
+  return name === s.CUSTOMERS || name === s.LOCATIONS || name === s.ORDERS || name === s.TASKS;
+}
+
+function tmv3_sourceRowsTouched_(name) {
+  if (!tmv3_sourceRowsMemoSheet_(name)) return;
+  delete TMV3_SOURCE_ROWS_MEMO[name];
+  TMV3_SOURCE_ROWS_TOUCHED[name] = true;
+}
+
+/** Called before each appointment of a sweep: touched tabs may be saved again, from a fresh read. */
+function tmv3_sourceRowsNextEvent_() {
+  Object.keys(TMV3_SOURCE_ROWS_TOUCHED).forEach(function(name) { delete TMV3_SOURCE_ROWS_MEMO[name]; });
+  TMV3_SOURCE_ROWS_TOUCHED = {};
 }
 
 function tmv3_clean_(value) {
@@ -170,10 +203,23 @@ function tmv3_configCapabilities_() {
 }
 
 function tmv3_rows_(sheetName) {
-  const sh = tmv3_sheet_(sheetName);
-  if (sh.getLastRow() < 2) return [];
-
-  const values = sh.getRange(1, 1, sh.getLastRow(), sh.getLastColumn()).getValues();
+  let values;
+  if (tmv3_sourceRowsMemoSheet_(sheetName)) {
+    const touched = TMV3_SOURCE_ROWS_TOUCHED[sheetName] === true;
+    const saved = touched ? null : TMV3_SOURCE_ROWS_MEMO[sheetName];
+    if (saved && Date.now() - saved.at < TMV3_SOURCE_ROWS_MEMO_TTL_MS) {
+      values = saved.values;
+    } else {
+      const src = tmv3_sheetRaw_(sheetName);
+      values = src.getLastRow() < 2 ? [] : src.getRange(1, 1, src.getLastRow(), src.getLastColumn()).getValues();
+      if (!touched) TMV3_SOURCE_ROWS_MEMO[sheetName] = {at:Date.now(), values:values};
+    }
+    if (values.length < 2) return [];
+  } else {
+    const sh = tmv3_sheet_(sheetName);
+    if (sh.getLastRow() < 2) return [];
+    values = sh.getRange(1, 1, sh.getLastRow(), sh.getLastColumn()).getValues();
+  }
   const headers = values[0].map(tmv3_clean_);
 
   return values.slice(1)
@@ -20381,6 +20427,7 @@ function tmv3_verticalProductionCycle_(vertical, options) {
       if(Date.now()-now>120000 && !(options.deadline && Date.now()<options.deadline) || options.deadline && Date.now()>=options.deadline){result.status='RUNTIME_CONTINUATION_REQUIRED';break;}
       if(budget.exhausted||budget.remaining<Number(policy.verticalProductionMinApiRemaining||60)){result.status='API_BUDGET_WAIT';break;}
       const id=events[i];result.scanned++;
+      tmv3_sourceRowsNextEvent_();
       const key='TMV3_VERTICAL_EVENT_'+tmv3_hash_(vertical+'|'+id);
       let writeStarted=false,record=null;
       try {
