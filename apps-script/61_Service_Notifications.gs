@@ -2024,13 +2024,18 @@ function tmv3_inspectServiceWorkOrderNotesApi(workOrderId) {
       ops.filter(function(m) { return /post|put|patch/i.test(m) && !/search/i.test(k); }).forEach(function(m) {
         const op = json.paths[k][m], body = op.requestBody && resolve(op.requestBody.content, 0);
         const props = body && body.schema && (body.schema.properties || {});
+        if (/^\/v\d\/sales-orders\/\{id\}$/i.test(k) && /patch|put/i.test(m)) {
+          out.updateBodySchema = out.updateBodySchema || {};
+          out.updateBodySchema[m.toUpperCase() + ' ' + k] = JSON.stringify(body ? body.schema : null).slice(0, 3000);
+        }
         out.writeOperations[m.toUpperCase() + ' ' + k] = {
           summary: op.summary || '', description: String(op.description || '').slice(0, 500),
           body: body ? body.name + (body.schema.type === 'array' ? ' (array)' : '') : null,
           bodyProperties: props ? Object.keys(props) : []
         };
         Object.keys(props || {}).filter(function(n) { return /note|comment|memo/i.test(n); }).forEach(function(n) {
-          out.noteProperties[m.toUpperCase() + ' ' + k + ' -> ' + n] = JSON.stringify(props[n]).slice(0, 400);
+          const sub = resolve(props[n], 0);
+          out.noteProperties[m.toUpperCase() + ' ' + k + ' -> ' + n] = JSON.stringify(sub ? sub.schema.properties || sub.schema : props[n]).slice(0, 600);
         });
       });
     });
