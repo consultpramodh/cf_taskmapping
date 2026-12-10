@@ -1,0 +1,178 @@
+// Standalone Node test for apps-script/61_Service_Notifications.gs.
+// Loads 00_Configuration.gs + file 61 and stubs the shared-core helpers it calls.
+// Run: node tests/service-notifications.test.js
+const fs = require('fs'), vm = require('vm'), path = require('path'), assert = require('assert');
+const dir = path.join(__dirname, '../apps-script/');
+
+function fmt(d, tz, f) {
+  const p = new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',
+    hour: 'numeric', minute: 'numeric', hourCycle: 'h23' }).formatToParts(d).reduce((a, x) => (a[x.type] = x.value, a), {});
+  const mm = String(new Date(d.toLocaleString('en-US', { timeZone: tz })).getMonth() + 1).padStart(2, '0');
+  if (f === 'yyyy-MM-dd') return `${p.year}-${mm}-${String(p.day).padStart(2, '0')}`;
+  if (f === 'H') return String(+p.hour);
+  if (f === 'm') return String(+p.minute);
+  if (f === 'EEEE, MMMM d, yyyy') return `${p.weekday}, ${p.month} ${+p.day}, ${p.year}`;
+  throw new Error('fmt ' + f);
+}
+
+function load(over) {
+  const props = {}, sent = [], audits = [], calls = { order: 0, task: 0, contact: 0 };
+  const world = { orders: {}, contacts: {}, tasks: {}, woRows: [], taskRows: [] };
+  const ctx = {
+    console, Logger: { log() {} }, Utilities: { formatDate: fmt },
+    PropertiesService: { getScriptProperties: () => ({ getProperty: k => props[k] ?? null, setProperty: (k, v) => { props[k] = v; }, deleteProperty: k => { delete props[k]; } }) },
+    MailApp: { getRemainingDailyQuota: () => 100, sendEmail: m => sent.push(m) },
+    LockService: { getUserLock: () => ({ tryLock: () => true, releaseLock() {} }) },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(dir + '00_Configuration.gs', 'utf8'), ctx);
+  let src = fs.readFileSync(dir + '61_Service_Notifications.gs', 'utf8');
+  for (const [k, v] of Object.entries(over || {})) src = src.replace(new RegExp(`(\\n  ${k}: )[^,\\n]+`), `$1${v}`);
+  vm.runInContext(src, ctx, { filename: '61_Service_Notifications.gs' });
+  Object.assign(ctx, {
+    tmv3_hash_: v => require('crypto').createHash('sha256').update(String(v)).digest('hex').slice(0, 16),
+    tmv3_reportRows_: aliases => aliases === vm.runInContext('TMV3', ctx).PROPERTIES.SERVICE_TASKS ? world.taskRows : world.woRows,
+    tmv3_fetchJson_: url => { calls.order++; return JSON.parse(JSON.stringify(world.orders[url.split('/').pop()])); },
+    tmv3_getCanonicalV1TaskSchedule_: id => { calls.task++; const t = world.tasks[id]; return { taskId: +id, startDateTime: t.start, dueDateTime: t.end }; },
+    tmv3_getContactById_: (id, cust) => { calls.contact++; const c = world.contacts[id];
+      return { Name: c.Name, Email: (c.Email || '').toLowerCase(), __ownershipVerified: String(c.CustomerId) === String(cust) }; },
+    tmv3_audit_: (...a) => audits.push(a),
+  });
+  return { ctx, props, sent, audits, world, calls };
+}
+
+function scenario(over) {
+  const t = load(over);
+  const ymd = fmt(new Date(Date.now() + 5 * 86400000), 'America/Toronto', 'yyyy-MM-dd');
+  const [y, m, d] = ymd.split('-');
+  t.world.woRows = [{ WorkOrderId: 30123, Status: 'In Progress', OrderNumber: '54321' }];
+  t.world.taskRows = [{ TaskId: 901, SalesOrderId: 30123, TaskType: 'Service', TaskStatus: 'Open', TaskName: 'SO#54321 FP#1' },
+    { TaskId: 902, SalesOrderId: 30123, TaskType: 'Service', TaskStatus: 'Open', TaskName: 'SO#54321 FP#2' },
+    { TaskId: 903, SalesOrderId: 30123, TaskType: 'Service', TaskStatus: 'Completed' },
+    { TaskId: 904, SalesOrderId: 30123, TaskType: 'Delivery', TaskStatus: 'Open' }];
+  t.world.tasks = { 901: { start: `${ymd}T09:00:00`, end: `${ymd}T11:00:00` }, 902: { start: `${ymd}T09:00:00`, end: `${ymd}T11:00:00` } };
+  t.world.orders[30123] = { Id: 30123, OrderNumber: '54321', Status: { Id: 25, Name: 'In Progress' },
+    Customer: { Id: 777, Name: 'Doe, Jane' }, Contact: { Id: 888 },
+    CustomFields: [{ Id: 1, Name: 'Service Date', Value: `${+m}/${+d}/${y}` }, { Id: 2, Name: 'Arrival Window', Value: '9-11 AM' }],
+    ShipToLocation: { Address: { Address1: '29 Hilling Dr', City: 'Ajax', State: { Abbreviation: 'ON' }, PostalCode: 'L1S 4Z7' } } };
+  t.world.contacts[888] = { Name: 'Jane Doe', Email: 'Jane@Example.com', CustomerId: 777 };
+  t.ymd = ymd;
+  t.move = (start, end, window) => {
+    for (const id of [901, 902]) Object.assign(t.world.tasks[id], { start: `${t.ymd}T${start}:00`, end: `${t.ymd}T${end}:00` });
+    t.world.orders[30123].CustomFields[1].Value = window;
+    t.world.taskRows[0].Touched = Date.now(); // report rows change when Striven changes
+  };
+  return t;
+}
+
+// parsers
+{
+  const { ctx } = load();
+  const w = s => { const r = ctx.tmv3_sn_parseWindow_(s); return r && [r.start, r.end]; };
+  assert.deepStrictEqual(w('9:00 AM - 11:00 AM'), [540, 660]);
+  assert.deepStrictEqual(w('9-11 am'), [540, 660]);
+  assert.deepStrictEqual(w('11-1 PM'), [660, 780]);
+  assert.deepStrictEqual(w('10-12 AM'), [600, 720]);
+  assert.deepStrictEqual(w('1pm to 3pm'), [780, 900]);
+  assert.deepStrictEqual(w('13:00–15:00'), [780, 900]);
+  assert.strictEqual(w('9-11'), null);
+  assert.strictEqual(ctx.tmv3_sn_parseDate_('12/03/2026', 'MDY'), '2026-12-03');
+  assert.strictEqual(ctx.tmv3_sn_parseDate_('12/03/2026', 'DMY'), '2026-03-12');
+  assert.strictEqual(ctx.tmv3_sn_parseDate_('December 13, 2026'), '2026-12-13');
+  assert.strictEqual(ctx.tmv3_sn_parseDate_('2/30/2026'), '');
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(ctx.tmv3_sn_parseDateTime_('2026-12-13T14:00:00Z'))), { date: '2026-12-13', minutes: 540 });
+}
+{ // preview: fresh reads, no email, no state
+  const t = scenario();
+  const r = t.ctx.tmv3_previewServiceNotifications();
+  assert.strictEqual(r.items[0].status, 'WOULD_SEND', JSON.stringify(r.items[0]));
+  assert.deepStrictEqual([...r.items[0].taskIds], ['901', '902']);
+  assert.strictEqual(t.sent.length, 0); assert.strictEqual(Object.keys(t.props).length, 0);
+}
+{ // send switch off by default
+  const t = scenario();
+  assert.ok(['SEND_DISABLED', 'OUTSIDE_HOURS'].includes(t.ctx.tmv3_runServiceNotifications().status));
+  assert.strictEqual(t.sent.length, 0);
+}
+{ // send once; unchanged orders cost no Striven calls; reschedule alerts office
+  const t = scenario({ SEND_ENABLED: 'true', OFFICE_ALERT_EMAIL: "'office@example.com'" });
+  let r = t.ctx.tmv3_sn_run_(true);
+  assert.strictEqual(r.sent, 1, JSON.stringify(r));
+  const mail = t.sent[0];
+  assert.strictEqual(mail.to, 'jane@example.com');
+  assert.strictEqual(mail.subject, 'Appointment Confirmation - Classic Fireplace & BBQ Store');
+  assert.ok(mail.body.startsWith('Hi Jane Doe,'));
+  assert.ok(mail.body.includes('Arrival Window: 9:00 AM – 11:00 AM'));
+  assert.ok(mail.body.includes('Service Address: 29 Hilling Dr, Ajax, ON L1S 4Z7'));
+  assert.ok(t.audits.some(a => a[0] === 'Service' && a[3] === 'APPOINTMENT_CONFIRMATION_EMAIL' && a[4] === 'SENT'));
+  const before = { ...t.calls };
+  r = t.ctx.tmv3_sn_run_(true);
+  assert.strictEqual(r.items[0].status, 'CONFIRMED_NO_CHANGE');
+  assert.deepStrictEqual(t.calls, before, 'no Striven reads when the report rows are unchanged');
+  t.move('13:00', '15:00', '1-3 PM');
+  r = t.ctx.tmv3_sn_run_(true);
+  assert.strictEqual(r.items[0].status, 'RESCHEDULED_OFFICE_ALERT');
+  assert.strictEqual(t.sent.length, 2); assert.strictEqual(t.sent[1].to, 'office@example.com');
+  t.ctx.tmv3_sn_run_(true, { forceAll: true });
+  assert.strictEqual(t.sent.length, 2, 'reschedule alert does not repeat');
+}
+{ // SEND_UPDATED policy
+  const t = scenario({ SEND_ENABLED: 'true', RESCHEDULE_POLICY: "'SEND_UPDATED'" });
+  t.ctx.tmv3_sn_run_(true);
+  t.move('13:00', '15:00', '1:00 PM - 3:00 PM');
+  const r = t.ctx.tmv3_sn_run_(true);
+  assert.strictEqual(r.items[0].status, 'SENT_UPDATE');
+  assert.strictEqual(t.sent[1].subject, 'Updated Appointment Confirmation - Classic Fireplace & BBQ Store');
+  assert.ok(t.sent[1].body.includes('has been updated'));
+}
+{ // holds
+  const cases = [
+    [t => { t.world.orders[30123].CustomFields[1].Value = '10-12 AM'; }, 'MISMATCH'],
+    [t => { t.world.orders[30123].CustomFields[0].Value = '1/1/2030'; }, 'MISMATCH'],
+    [t => { t.world.orders[30123].CustomFields.pop(); }, 'WINDOW_FIELD_EMPTY'],
+    [t => { t.world.orders[30123].CustomFields[1].Value = '9-11'; }, 'WINDOW_FIELD_UNREADABLE'],
+    [t => { t.world.tasks[902].start = `${t.ymd}T10:00:00`; }, 'TASKS_SCHEDULED_DIFFERENTLY'],
+    [t => { t.world.taskRows = []; }, 'NO_OPEN_SERVICE_TASK'],
+    [t => { t.world.orders[30123].Status = { Id: 22, Name: 'Approved' }; }, 'NOT_IN_PROGRESS'],
+    [t => { t.world.contacts[888].CustomerId = 1; }, 'CONTACT_NOT_OWNED_BY_CUSTOMER'],
+    [t => { delete t.world.contacts[888].Email; }, 'CONTACT_EMAIL_MISSING'],
+    [t => { delete t.world.orders[30123].ShipToLocation; }, 'SERVICE_ADDRESS_MISSING'],
+  ];
+  for (const [mutate, expected] of cases) {
+    const t = scenario({ SEND_ENABLED: 'true', OFFICE_ALERT_EMAIL: "'office@example.com'" });
+    mutate(t);
+    const r = t.ctx.tmv3_sn_run_(true);
+    assert.strictEqual(r.items[0].status, expected, JSON.stringify(r.items[0]));
+    assert.strictEqual(t.sent.filter(m => m.to !== 'office@example.com').length, 0, expected);
+    if (expected === 'MISMATCH') {
+      assert.strictEqual(t.sent.length, 1);
+      t.ctx.tmv3_sn_run_(true, { forceAll: true });
+      assert.strictEqual(t.sent.length, 1, 'mismatch alert does not repeat');
+    }
+    const c = { ...t.calls }; t.ctx.tmv3_sn_run_(true);
+    assert.deepStrictEqual(t.calls, c, 'held order with unchanged report rows is not re-read before HELD_RECHECK_MINUTES');
+  }
+}
+{ // held order becomes sendable once Striven is fixed (report rows change)
+  const t = scenario({ SEND_ENABLED: 'true' });
+  t.world.orders[30123].CustomFields[1].Value = '10-12 AM';
+  t.ctx.tmv3_sn_run_(true);
+  t.move('09:00', '11:00', '9-11 AM');
+  assert.strictEqual(t.ctx.tmv3_sn_run_(true).sent, 1);
+}
+{ // per-run cap on fresh reads
+  const t = scenario({ SEND_ENABLED: 'true', MAX_FRESH_ORDERS_PER_RUN: '1' });
+  t.world.woRows.push({ WorkOrderId: 30124, Status: 'In Progress' });
+  t.world.orders[30124] = { Id: 30124, Status: { Id: 22 } };
+  const r = t.ctx.tmv3_sn_run_(true);
+  assert.strictEqual(r.evaluated, 1); assert.strictEqual(r.deferred, 1);
+}
+{ // interrupted send is never retried
+  const t = scenario({ SEND_ENABLED: 'true' });
+  t.ctx.MailApp.sendEmail = () => { throw new Error('timeout'); };
+  assert.strictEqual(t.ctx.tmv3_sn_run_(true).items[0].status, 'ERROR');
+  t.ctx.MailApp.sendEmail = m => t.sent.push(m);
+  assert.strictEqual(t.ctx.tmv3_sn_run_(true).items[0].status, 'UNCERTAIN_PREVIOUS_SEND_NO_RETRY');
+  assert.strictEqual(t.sent.length, 0);
+}
+console.log('ALL PASS');

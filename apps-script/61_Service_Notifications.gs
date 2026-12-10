@@ -1,0 +1,501 @@
+// Service appointment confirmation email (customer-facing).
+//
+// Striven's Sales Order email is one generic template for every order type and
+// has no merge fields for appointment date, arrival window or service address,
+// so the Service confirmation is sent from here.
+//
+// A Work Order gets one confirmation when ALL of these hold:
+//   1. it is in the Service Work Orders report and a fresh Striven read says In Progress (25);
+//   2. its open Service Task(s) have exactly one schedule (FP #1/#2 tasks on the same
+//      visit count as one), read from canonical v1 DesiredStartDate/DesiredEndDate;
+//   3. the Work Order date custom field equals the Task date, and the arrival-window
+//      custom field starts at the Task start time;
+//   4. the appointment is in the future;
+//   5. the order Contact is ownership-verified for the order Customer and has an email.
+// Anything else is held and audited. A date/time disagreement alerts the office once.
+// Read-only against Striven. Never touches Calendar, Tasks or other verticals.
+// An interrupted send is never retried automatically.
+
+const TMV3_SN = Object.freeze({
+  SEND_ENABLED: false,              // master switch for customer emails; preview works while false
+
+  WORK_ORDER: Object.freeze({
+    statusId: '25',                 // Striven Order Status: In Progress
+    statusName: 'in progress',
+    // Work Order custom fields, matched by name (case-insensitive) or ID.
+    // CONFIRM AGAINST STRIVEN BEFORE ENABLING.
+    dateField: Object.freeze({ names: ['Service Date', 'Appointment Date'], ids: [] }),
+    windowField: Object.freeze({ names: ['Arrival Window'], ids: [] }),
+    dateFormat: 'MDY'               // slash dates: MDY (12/03/2026 = Dec 3) or DMY
+  }),
+
+  REPORT_COLUMNS: Object.freeze({
+    orderId: ['WorkOrderId', 'Work Order ID', 'WorkOrder ID', 'SalesOrderId', 'Sales Order ID', 'OrderId', 'Order ID', 'Id'],
+    orderStatus: ['Status', 'SOStatus', 'SalesOrderStatus', 'Order Status'],
+    taskId: ['TaskId', 'Task ID', 'ServiceTaskId', 'Id'],
+    taskOrderId: ['SalesOrderId', 'Sales Order ID', 'WorkOrderId', 'Work Order ID', 'OrderId', 'Order ID'],
+    taskStatus: ['TaskStatus', 'Task Status', 'Status'],
+    taskType: ['TaskType', 'Task Type', 'TaskTypeName', 'Task Type Name', 'Type']
+  }),
+  SERVICE_TASK_TYPES: ['service'],
+  CLOSED_TASK_STATUSES: ['completed', 'complete', 'closed', 'cancelled', 'canceled', 'done'],
+
+  // Striven API budget (shared 5,000/day plan): fresh reads only when needed.
+  TRIGGER_MINUTES: 30,
+  RUN_HOURS: Object.freeze({ from: 7, to: 20 }),     // Toronto, start inclusive, end exclusive
+  MAX_FRESH_ORDERS_PER_RUN: 15,
+  HELD_RECHECK_MINUTES: 120,        // held orders whose report rows did not change
+  SENT_RECHECK_MINUTES: 360,        // confirmed orders, to notice a reschedule
+  MAX_SENDS_PER_RUN: 25,
+
+  //   'ALERT_OFFICE'  appointment changed after confirming: alert office, no customer email
+  //   'SEND_UPDATED'  email the customer an "Updated Appointment Confirmation"
+  RESCHEDULE_POLICY: 'ALERT_OFFICE',
+
+  SENDER_NAME: 'Classic Fireplace & BBQ Store',
+  REPLY_TO: '',
+  BCC: '',
+  OFFICE_ALERT_EMAIL: '',           // mismatch / reschedule alerts; blank = audit only
+
+  SUBJECT: 'Appointment Confirmation - Classic Fireplace & BBQ Store',
+  UPDATED_SUBJECT: 'Updated Appointment Confirmation - Classic Fireplace & BBQ Store',
+  PHONE_TEXT: '289-624-2929 Ext 1',
+  PHONE_TEL: '+12896242929,1',
+  HANDLER: 'tmv3_runServiceNotifications',
+  STATE_PREFIX: 'TMV3_SN_'
+});
+
+// ---------- small helpers ----------
+function tmv3_sn_clean_(v) { return v === null || v === undefined ? '' : String(v).replace(/\s+/g, ' ').trim(); }
+function tmv3_sn_norm_(v) { return tmv3_sn_clean_(v).toLowerCase(); }
+function tmv3_sn_first_(obj, keys) {
+  obj = obj || {};
+  for (let i = 0; i < keys.length; i++) {
+    const v = obj[keys[i]];
+    if (v !== undefined && v !== null && tmv3_sn_clean_(v) !== '') return v;
+  }
+  return '';
+}
+function tmv3_sn_id_(obj) { return tmv3_sn_clean_(tmv3_sn_first_(obj, ['id', 'Id'])); }
+function tmv3_sn_esc_(v) {
+  return String(v === null || v === undefined ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+function tmv3_sn_pad_(n) { return (n < 10 ? '0' : '') + n; }
+
+// ---------- parsing ----------
+const TMV3_SN_MONTHS = ['january','february','march','april','may','june','july','august','september','october','november','december'];
+
+/** Custom-field date → 'yyyy-MM-dd' or ''. Accepts ISO, slash dates and "December 13, 2026". */
+function tmv3_sn_parseDate_(value, dateFormat) {
+  const s = tmv3_sn_clean_(value);
+  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  let y, mo, d;
+  if (m) { y = +m[1]; mo = +m[2]; d = +m[3]; }
+  else if ((m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})\b/))) {
+    if ((dateFormat || 'MDY') === 'DMY') { d = +m[1]; mo = +m[2]; } else { mo = +m[1]; d = +m[2]; }
+    y = +m[3];
+  } else if ((m = s.match(/^(?:[a-z]+,\s*)?([a-z]+)\.?\s+(\d{1,2}),?\s+(\d{4})$/i))) {
+    const idx = TMV3_SN_MONTHS.findIndex(function(name) { return name.indexOf(m[1].toLowerCase()) === 0 && m[1].length >= 3; });
+    if (idx < 0) return '';
+    mo = idx + 1; d = +m[2]; y = +m[3];
+  } else return '';
+  const check = new Date(Date.UTC(y, mo - 1, d));
+  if (check.getUTCFullYear() !== y || check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d) return '';
+  return y + '-' + tmv3_sn_pad_(mo) + '-' + tmv3_sn_pad_(d);
+}
+
+/** Striven date-time → Toronto wall clock {date:'yyyy-MM-dd', minutes}. No offset = already Toronto time. */
+function tmv3_sn_parseDateTime_(value) {
+  const s = tmv3_sn_clean_(value);
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::\d{2}(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/);
+  if (!m) return null;
+  if (!m[6]) return { date: m[1] + '-' + m[2] + '-' + m[3], minutes: +m[4] * 60 + +m[5] };
+  const dt = new Date(s);
+  if (!isFinite(dt.getTime())) return null;
+  return { date: Utilities.formatDate(dt, TMV3_TIMEZONE, 'yyyy-MM-dd'),
+    minutes: +Utilities.formatDate(dt, TMV3_TIMEZONE, 'H') * 60 + +Utilities.formatDate(dt, TMV3_TIMEZONE, 'm') };
+}
+
+/** "9-11 AM", "9:00 AM – 11:00 AM", "1pm to 3pm", "13:00-15:00" → {start, end} minutes, or null if ambiguous. */
+function tmv3_sn_parseWindow_(value) {
+  const parts = tmv3_sn_clean_(value).toLowerCase().replace(/\./g, '').split(/\s*(?:-|–|—|\bto\b)\s*/);
+  if (parts.length !== 2) return null;
+  const rx = /^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$/;
+  const a = parts[0].match(rx), b = parts[1].match(rx);
+  if (!a || !b) return null;
+  const toMin = function(h, mi, mer) {
+    h = +h; mi = +(mi || 0);
+    if (mi > 59 || h > 23) return null;
+    if (mer) { if (h < 1 || h > 12) return null; h = (h % 12) + (mer === 'pm' ? 12 : 0); }
+    return h * 60 + mi;
+  };
+  let am = a[3], bm = b[3];
+  const twentyFour = !am && !bm && (+a[1] > 12 || +b[1] > 12 || /^0/.test(a[1]) || /^0/.test(b[1]));
+  if (!twentyFour) {
+    if (!am && !bm) return null;                         // "9-11" with no AM/PM: ambiguous
+    if (!am && bm === 'am' && +b[1] === 12 && +a[1] < 12) { am = 'am'; bm = 'pm'; }  // "10-12 AM" means 10 AM to noon
+    if (!am) {                                           // "9-11 am", "11-1 pm"
+      am = bm;
+      if (toMin(a[1], a[2], am) >= toMin(b[1], b[2], bm)) am = bm === 'pm' ? 'am' : null;
+      if (!am) return null;
+    }
+    if (!bm) return null;
+  }
+  const start = toMin(a[1], a[2], twentyFour ? null : am), end = toMin(b[1], b[2], twentyFour ? null : bm);
+  if (start === null || end === null || end <= start) return null;
+  return { start: start, end: end };
+}
+
+function tmv3_sn_formatMinutes_(min) {
+  const h = Math.floor(min / 60), m = min % 60;
+  return ((h % 12) || 12) + ':' + tmv3_sn_pad_(m) + ' ' + (h < 12 ? 'AM' : 'PM');
+}
+function tmv3_sn_formatDate_(ymd) {
+  const p = ymd.split('-').map(Number);
+  return Utilities.formatDate(new Date(Date.UTC(p[0], p[1] - 1, p[2], 12)), 'UTC', 'EEEE, MMMM d, yyyy');
+}
+
+// ---------- Striven field readers ----------
+function tmv3_sn_customField_(order, spec) {
+  const fields = order.customFields || order.CustomFields || order.infoCustomFields || order.InfoCustomFields || [];
+  if (!Array.isArray(fields)) return { found: false };
+  const names = spec.names.map(tmv3_sn_norm_), ids = spec.ids.map(String);
+  const hits = fields.filter(function(f) {
+    return ids.indexOf(tmv3_sn_clean_(tmv3_sn_first_(f, ['id', 'Id', 'customFieldId', 'CustomFieldId']))) >= 0 ||
+      names.indexOf(tmv3_sn_norm_(tmv3_sn_first_(f, ['name', 'Name', 'label', 'Label', 'fieldName', 'FieldName']))) >= 0;
+  });
+  if (hits.length !== 1) return { found: false, ambiguous: hits.length > 1 };
+  const f = hits[0];
+  let v = f.value !== undefined ? f.value : f.Value !== undefined ? f.Value : f.valueText !== undefined ? f.valueText : f.ValueText;
+  if (v && typeof v === 'object') v = tmv3_sn_first_(v, ['name', 'Name', 'text', 'Text', 'value', 'Value']);
+  return { found: true, value: tmv3_sn_clean_(v) };
+}
+
+function tmv3_sn_orderStatusOk_(order) {
+  const raw = order.status !== undefined ? order.status : order.Status;
+  const obj = raw && typeof raw === 'object' ? raw : {};
+  const id = tmv3_sn_clean_(tmv3_sn_first_(obj, ['id', 'Id']) || tmv3_sn_first_(order, ['statusId', 'StatusId']) || (/^\d+$/.test(String(raw)) ? raw : ''));
+  const name = tmv3_sn_norm_(tmv3_sn_first_(obj, ['name', 'Name']) || (typeof raw === 'string' && !/^\d+$/.test(raw) ? raw : ''));
+  if (id) return id === TMV3_SN.WORK_ORDER.statusId && (!name || name === TMV3_SN.WORK_ORDER.statusName);
+  return name === TMV3_SN.WORK_ORDER.statusName;
+}
+
+function tmv3_sn_orderAddress_(order) {
+  const loc = order.ShipToLocation || order.shipToLocation || {};
+  const a = loc.Address || loc.address || loc;
+  const st = a.State !== undefined ? a.State : a.state;
+  const state = st && typeof st === 'object' ? tmv3_sn_clean_(tmv3_sn_first_(st, ['abbreviation', 'Abbreviation', 'code', 'Code', 'name', 'Name']))
+    : tmv3_sn_clean_(st || tmv3_sn_first_(a, ['Province', 'province']));
+  const street = [tmv3_sn_first_(a, ['Address1', 'address1', 'AddressLine1', 'addressLine1']),
+    tmv3_sn_first_(a, ['Address2', 'address2', 'AddressLine2', 'addressLine2'])].map(tmv3_sn_clean_).filter(Boolean).join(' ');
+  const city = tmv3_sn_clean_(tmv3_sn_first_(a, ['City', 'city']));
+  const postal = tmv3_sn_clean_(tmv3_sn_first_(a, ['PostalCode', 'postalCode', 'Zip', 'zip', 'ZipCode', 'zipCode']));
+  if (!street || !city) return '';
+  return [street, city, [state, postal].filter(Boolean).join(' ')].filter(Boolean).join(', ');
+}
+
+// ---------- decision (pure given its inputs) ----------
+/** schedules: [{taskId, start, end}] raw Striven values. Returns {status, ...}. */
+function tmv3_sn_matchAppointment_(order, schedules) {
+  const parsed = schedules.map(function(s) {
+    return { taskId: s.taskId, start: tmv3_sn_parseDateTime_(s.start), end: tmv3_sn_parseDateTime_(s.end) };
+  });
+  if (!parsed.length) return { status: 'NO_OPEN_SERVICE_TASK' };
+  if (parsed.some(function(p) { return !p.start || !p.end; })) return { status: 'TASK_SCHEDULE_MISSING' };
+  const keys = {};
+  parsed.forEach(function(p) { keys[p.start.date + '|' + p.start.minutes + '|' + p.end.date + '|' + p.end.minutes] = p; });
+  if (Object.keys(keys).length !== 1) return { status: 'TASKS_SCHEDULED_DIFFERENTLY', taskIds: parsed.map(function(p) { return p.taskId; }) };
+  const task = parsed[0];
+  if (task.start.date !== task.end.date || task.end.minutes <= task.start.minutes) return { status: 'TASK_SCHEDULE_NOT_SAME_DAY' };
+
+  const dateField = tmv3_sn_customField_(order, TMV3_SN.WORK_ORDER.dateField);
+  if (!dateField.found || !dateField.value) return { status: dateField.ambiguous ? 'DATE_FIELD_AMBIGUOUS' : 'DATE_FIELD_EMPTY' };
+  const woDate = tmv3_sn_parseDate_(dateField.value, TMV3_SN.WORK_ORDER.dateFormat);
+  if (!woDate) return { status: 'DATE_FIELD_UNREADABLE', value: dateField.value };
+
+  const winField = tmv3_sn_customField_(order, TMV3_SN.WORK_ORDER.windowField);
+  if (!winField.found || !winField.value) return { status: winField.ambiguous ? 'WINDOW_FIELD_AMBIGUOUS' : 'WINDOW_FIELD_EMPTY' };
+  const win = tmv3_sn_parseWindow_(winField.value);
+  if (!win) return { status: 'WINDOW_FIELD_UNREADABLE', value: winField.value };
+
+  const taskText = task.start.date + ' ' + tmv3_sn_formatMinutes_(task.start.minutes) + '–' + tmv3_sn_formatMinutes_(task.end.minutes);
+  const woText = woDate + ' ' + tmv3_sn_formatMinutes_(win.start) + '–' + tmv3_sn_formatMinutes_(win.end);
+  if (woDate !== task.start.date || win.start !== task.start.minutes) {
+    return { status: 'MISMATCH', mismatch: true, task: taskText, workOrder: woText, taskIds: parsed.map(function(p) { return p.taskId; }) };
+  }
+  return { status: 'MATCHED', date: woDate, windowStart: win.start, windowEnd: win.end,
+    dateText: tmv3_sn_formatDate_(woDate), windowText: tmv3_sn_formatMinutes_(win.start) + ' – ' + tmv3_sn_formatMinutes_(win.end),
+    taskIds: parsed.map(function(p) { return p.taskId; }) };
+}
+
+// ---------- email ----------
+function tmv3_sn_renderEmail_(input, updated) {
+  const name = tmv3_sn_clean_(input.customerName), dateText = tmv3_sn_clean_(input.dateText);
+  const windowText = tmv3_sn_clean_(input.windowText), address = tmv3_sn_clean_(input.address);
+  if (!name || !dateText || !windowText || !address) throw new Error('EMAIL_INCOMPLETE_DATA');
+  const intro = updated
+    ? 'Your fireplace service appointment has been updated.  Please find the new appointment details below:'
+    : 'Your fireplace service appointment has been confirmed.  Please find the appointment details below:';
+  const body =
+    'Hi ' + name + ',\n\n' + intro + '\n\n' +
+    'Date: ' + dateText + '\nArrival Window: ' + windowText + '\nService Address: ' + address + '\n\n' +
+    'Before Our Visit:\n\n' +
+    '* Please ensure the area around the fireplace is accessible and clear of furniture or personal belongings.\n' +
+    '* The fireplace should be turned off at least 6 hours before the appointment to allow it to cool.\n\n' +
+    'Payment Options:\n' +
+    'Our technicians carry mobile payment terminals and can accept all major credit cards (Visa, Mastercard and American Express), debit and cash.  E-transfer payments can also be arranged through our office.\n\n' +
+    'If you have any questions or need to make changes to your appointment, please contact our service department at ' + TMV3_SN.PHONE_TEXT + '.\n\n' +
+    'Thank you for choosing Classic Fireplace & BBQ Store!';
+  const htmlBody =
+    '<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5;color:#222;">' +
+    '<p>Hi ' + tmv3_sn_esc_(name) + ',</p><p>' + tmv3_sn_esc_(intro).replace('.  ', '.&nbsp; ') + '</p>' +
+    '<p><strong>Date:</strong> ' + tmv3_sn_esc_(dateText) + '<br><strong>Arrival Window:</strong> ' + tmv3_sn_esc_(windowText) +
+    '<br><strong>Service Address:</strong> ' + tmv3_sn_esc_(address) + '</p>' +
+    '<p><strong>Before Our Visit:</strong></p><ul>' +
+    '<li>Please ensure the area around the fireplace is accessible and clear of furniture or personal belongings.</li>' +
+    '<li>The fireplace should be turned off at least 6 hours before the appointment to allow it to cool.</li></ul>' +
+    '<p><strong>Payment Options:</strong><br>Our technicians carry mobile payment terminals and can accept all major credit cards (Visa, Mastercard and American Express), debit and cash.&nbsp; E-transfer payments can also be arranged through our office.</p>' +
+    '<p>If you have any questions or need to make changes to your appointment, please contact our service department at ' +
+    '<a href="tel:' + TMV3_SN.PHONE_TEL + '">' + tmv3_sn_esc_(TMV3_SN.PHONE_TEXT) + '</a>.</p>' +
+    '<p>Thank you for choosing Classic Fireplace &amp; BBQ Store!</p></div>';
+  return { subject: updated ? TMV3_SN.UPDATED_SUBJECT : TMV3_SN.SUBJECT, body: body, htmlBody: htmlBody };
+}
+
+// ---------- Striven reads (Task Mapping shared core) ----------
+function tmv3_sn_reportRows_(which) {
+  return tmv3_reportRows_(which === 'TASKS' ? TMV3.PROPERTIES.SERVICE_TASKS : TMV3.PROPERTIES.SERVICE_WORK_ORDERS);
+}
+function tmv3_sn_getOrder_(orderId) {
+  return tmv3_fetchJson_(TMV3.API_BASE + '/v1/sales-orders/' + encodeURIComponent(orderId), { method: 'get' }) || {};
+}
+function tmv3_sn_getTaskSchedule_(taskId) {
+  const s = tmv3_getCanonicalV1TaskSchedule_(taskId);
+  return { taskId: String(taskId), start: s.startDateTime, end: s.dueDateTime };
+}
+function tmv3_sn_getContact_(contactId, customerId) {
+  const c = tmv3_getContactById_(contactId, customerId) || {};
+  return { verified: c.__ownershipVerified === true, email: tmv3_sn_norm_(c.Email), name: tmv3_sn_clean_(c.Name) };
+}
+function tmv3_sn_audit_(orderId, taskIds, action, result, detail) {
+  tmv3_audit_('Service', '', (taskIds || []).join(','), action, result,
+    JSON.stringify(Object.assign({ workOrderId: orderId }, detail || {})));
+}
+
+// ---------- gathering ----------
+/** One pass over both reports: candidate Work Orders with their open Service Task IDs and a row fingerprint. */
+function tmv3_sn_candidates_() {
+  const C = TMV3_SN.REPORT_COLUMNS, tasks = {}, taskRows = {}, out = [];
+  tmv3_sn_reportRows_('TASKS').forEach(function(r) {
+    const orderId = tmv3_sn_clean_(tmv3_sn_first_(r, C.taskOrderId)), taskId = tmv3_sn_clean_(tmv3_sn_first_(r, C.taskId));
+    if (!/^\d+$/.test(orderId) || !/^\d+$/.test(taskId)) return;
+    const type = tmv3_sn_norm_(tmv3_sn_first_(r, C.taskType));
+    if (type && !TMV3_SN.SERVICE_TASK_TYPES.some(function(t) { return type.indexOf(t) >= 0; })) return;
+    if (TMV3_SN.CLOSED_TASK_STATUSES.indexOf(tmv3_sn_norm_(tmv3_sn_first_(r, C.taskStatus))) >= 0) return;
+    (tasks[orderId] = tasks[orderId] || []);
+    if (tasks[orderId].indexOf(taskId) < 0) tasks[orderId].push(taskId);
+    (taskRows[orderId] = taskRows[orderId] || []).push(JSON.stringify(r));
+  });
+  const seen = {};
+  tmv3_sn_reportRows_('WORK_ORDERS').forEach(function(r) {
+    const id = tmv3_sn_clean_(tmv3_sn_first_(r, C.orderId)), status = tmv3_sn_norm_(tmv3_sn_first_(r, C.orderStatus));
+    if (!/^\d+$/.test(id) || seen[id]) return;
+    if (status && status !== TMV3_SN.WORK_ORDER.statusName) return;
+    seen[id] = true;
+    out.push({ orderId: id, taskIds: (tasks[id] || []).sort(),
+      fingerprint: tmv3_hash_(JSON.stringify(r) + '|' + (taskRows[id] || []).sort().join('|')) });
+  });
+  return out;
+}
+
+/** Fresh Striven evidence for one Work Order. */
+function tmv3_sn_evaluate_(orderId, taskIds, nowWall) {
+  const order = tmv3_sn_getOrder_(orderId);
+  if (tmv3_sn_id_(order) !== String(orderId)) return { status: 'ORDER_READ_MISMATCH' };
+  if (!tmv3_sn_orderStatusOk_(order)) return { status: 'NOT_IN_PROGRESS' };
+  const base = { orderNumber: tmv3_sn_clean_(tmv3_sn_first_(order, ['orderNumber', 'OrderNumber', 'number', 'Number'])) };
+  const appt = tmv3_sn_matchAppointment_(order, (taskIds || []).map(tmv3_sn_getTaskSchedule_));
+  if (appt.status !== 'MATCHED') return Object.assign(base, appt);
+  if (appt.date < nowWall.date || (appt.date === nowWall.date && appt.windowStart <= nowWall.minutes)) {
+    return Object.assign(base, { status: 'APPOINTMENT_IN_PAST' });
+  }
+  const customer = order.customer || order.Customer || {}, customerId = tmv3_sn_id_(customer);
+  const contactId = tmv3_sn_id_(order.contact || order.Contact || {});
+  if (!/^\d+$/.test(customerId)) return Object.assign(base, { status: 'ORDER_CUSTOMER_MISSING' });
+  if (!/^\d+$/.test(contactId)) return Object.assign(base, { status: 'ORDER_CONTACT_MISSING' });
+  const contact = tmv3_sn_getContact_(contactId, customerId);
+  if (!contact.verified) return Object.assign(base, { status: 'CONTACT_NOT_OWNED_BY_CUSTOMER' });
+  if (!/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/.test(contact.email)) return Object.assign(base, { status: 'CONTACT_EMAIL_MISSING' });
+  const customerName = contact.name || tmv3_sn_clean_(tmv3_sn_first_(customer, ['name', 'Name']));
+  const address = tmv3_sn_orderAddress_(order);
+  if (!customerName) return Object.assign(base, { status: 'CUSTOMER_NAME_MISSING' });
+  if (!address) return Object.assign(base, { status: 'SERVICE_ADDRESS_MISSING' });
+  return Object.assign(base, appt, { status: 'READY', email: contact.email, customerName: customerName, address: address });
+}
+
+// ---------- state ----------
+function tmv3_sn_stateKey_(orderId) { return TMV3_SN.STATE_PREFIX + orderId; }
+function tmv3_sn_readState_(props, orderId) {
+  const raw = props.getProperty(tmv3_sn_stateKey_(orderId));
+  if (!raw) return null;
+  try { return JSON.parse(raw); } catch (e) { return { status: 'UNREADABLE' }; }
+}
+function tmv3_sn_writeState_(props, orderId, state) { props.setProperty(tmv3_sn_stateKey_(orderId), JSON.stringify(state)); }
+
+/** Is a fresh Striven read worth spending on this candidate now? */
+function tmv3_sn_due_(state, fingerprint, nowMs) {
+  if (!state) return true;
+  if (state.status === 'SENDING' || state.status === 'UNREADABLE') return false;
+  if (state.fingerprint !== fingerprint) return true;
+  const age = (nowMs - Number(state.checkedAt || 0)) / 60000;
+  return age >= (state.status === 'SENT' ? TMV3_SN.SENT_RECHECK_MINUTES : TMV3_SN.HELD_RECHECK_MINUTES);
+}
+
+function tmv3_sn_alertOffice_(subject, text) {
+  if (!TMV3_SN.OFFICE_ALERT_EMAIL || MailApp.getRemainingDailyQuota() < 2) return false;
+  MailApp.sendEmail({ to: TMV3_SN.OFFICE_ALERT_EMAIL, subject: subject, body: text, name: TMV3_SN.SENDER_NAME });
+  return true;
+}
+
+// ---------- run ----------
+function tmv3_sn_run_(send, options) {
+  options = options || {};
+  const props = PropertiesService.getScriptProperties();
+  const now = new Date(), nowMs = now.getTime();
+  const nowWall = { date: Utilities.formatDate(now, TMV3_TIMEZONE, 'yyyy-MM-dd'),
+    minutes: +Utilities.formatDate(now, TMV3_TIMEZONE, 'H') * 60 + +Utilities.formatDate(now, TMV3_TIMEZONE, 'm') };
+  const out = { mode: send ? 'SEND' : 'PREVIEW', candidates: 0, evaluated: 0, deferred: 0, sent: 0, held: 0,
+    unchanged: 0, errors: 0, items: [] };
+  const candidates = tmv3_sn_candidates_();
+  out.candidates = candidates.length;
+
+  candidates.forEach(function(c) {
+    const orderId = c.orderId, state = tmv3_sn_readState_(props, orderId);
+    const item = { orderId: orderId, taskIds: c.taskIds };
+    if (state && (state.status === 'SENDING' || state.status === 'UNREADABLE')) {
+      item.status = 'UNCERTAIN_PREVIOUS_SEND_NO_RETRY'; out.held++; out.items.push(item); return;
+    }
+    if (!options.forceAll && !tmv3_sn_due_(state, c.fingerprint, nowMs)) {
+      out.unchanged++; item.status = state.status === 'SENT' ? 'CONFIRMED_NO_CHANGE' : 'HELD_NO_CHANGE';
+      item.lastResult = state.lastResult; out.items.push(item); return;
+    }
+    if (out.evaluated >= TMV3_SN.MAX_FRESH_ORDERS_PER_RUN || (send && out.sent >= TMV3_SN.MAX_SENDS_PER_RUN)) {
+      out.deferred++; item.status = 'DEFERRED_NEXT_RUN'; out.items.push(item); return;
+    }
+    out.evaluated++;
+    try {
+      const ev = tmv3_sn_evaluate_(orderId, c.taskIds, nowWall);
+      Object.assign(item, ev);
+      const next = Object.assign({}, state || {}, { fingerprint: c.fingerprint, checkedAt: nowMs, lastResult: ev.status });
+      if (!state || state.status !== 'SENT') next.status = 'HELD';
+      const apptKey = ev.status === 'READY' ? ev.date + ' ' + ev.windowText : '';
+
+      if (ev.status !== 'READY') {
+        out.held++;
+        if (send && ev.mismatch) {
+          const fp = 'MISMATCH|' + ev.task + '|' + ev.workOrder;
+          if (next.lastAlert !== fp) {
+            tmv3_sn_alertOffice_('Service appointment mismatch - Work Order ' + (ev.orderNumber || orderId),
+              'The appointment confirmation for Work Order ' + (ev.orderNumber || orderId) + ' is on hold because Striven disagrees with itself.\n\n' +
+              'Service Task: ' + ev.task + '\nWork Order fields: ' + ev.workOrder + '\n\nCorrect one of them; the confirmation goes out on the next run.');
+            next.lastAlert = fp;
+            tmv3_sn_audit_(orderId, c.taskIds, 'APPOINTMENT_CONFIRMATION_MISMATCH', 'ATTENTION', { task: ev.task, workOrder: ev.workOrder });
+          }
+        } else if (send && (!state || state.lastResult !== ev.status)) {
+          tmv3_sn_audit_(orderId, c.taskIds, 'APPOINTMENT_CONFIRMATION_HELD', 'INFO', ev);
+        }
+        if (send) tmv3_sn_writeState_(props, orderId, next);
+        out.items.push(item); return;
+      }
+
+      let updated = false;
+      if (state && state.status === 'SENT') {
+        if (state.appointment === apptKey) {
+          out.unchanged++; item.status = 'ALREADY_CONFIRMED';
+          if (send) tmv3_sn_writeState_(props, orderId, next);
+          out.items.push(item); return;
+        }
+        if (TMV3_SN.RESCHEDULE_POLICY !== 'SEND_UPDATED') {
+          item.status = 'RESCHEDULED_OFFICE_ALERT'; out.held++;
+          if (send && state.lastAlert !== 'RESCHEDULE|' + apptKey) {
+            tmv3_sn_alertOffice_('Service appointment changed after confirmation - Work Order ' + (ev.orderNumber || orderId),
+              'Confirmed with the customer: ' + state.appointment + '\nNow in Striven: ' + apptKey + '\n\nThe customer has not been emailed again.');
+            next.lastAlert = 'RESCHEDULE|' + apptKey;
+            tmv3_sn_audit_(orderId, c.taskIds, 'APPOINTMENT_CONFIRMATION_RESCHEDULED', 'ATTENTION', { was: state.appointment, now: apptKey });
+          }
+          if (send) tmv3_sn_writeState_(props, orderId, next);
+          out.items.push(item); return;
+        }
+        updated = true;
+      }
+
+      const email = tmv3_sn_renderEmail_(ev, updated);
+      item.status = updated ? 'WOULD_SEND_UPDATE' : 'WOULD_SEND';
+      if (!send) { out.items.push(item); return; }
+      if (MailApp.getRemainingDailyQuota() < 3) { item.status = 'EMAIL_QUOTA_DEFERRED'; out.items.push(item); return; }
+
+      // Durable intent first: an interrupted send is never replayed automatically.
+      Object.assign(next, { status: 'SENDING', appointment: apptKey, to: ev.email, sentAt: new Date().toISOString(),
+        sends: Number(state && state.sends || 0) + 1 });
+      tmv3_sn_writeState_(props, orderId, next);
+      const msg = { to: ev.email, subject: email.subject, body: email.body, htmlBody: email.htmlBody, name: TMV3_SN.SENDER_NAME };
+      if (TMV3_SN.REPLY_TO) msg.replyTo = TMV3_SN.REPLY_TO;
+      if (TMV3_SN.BCC) msg.bcc = TMV3_SN.BCC;
+      MailApp.sendEmail(msg);
+      next.status = 'SENT'; next.lastResult = 'SENT';
+      tmv3_sn_writeState_(props, orderId, next);
+      out.sent++; item.status = updated ? 'SENT_UPDATE' : 'SENT'; out.items.push(item);
+      tmv3_sn_audit_(orderId, c.taskIds, 'APPOINTMENT_CONFIRMATION_EMAIL', item.status,
+        { orderNumber: ev.orderNumber, to: ev.email, appointment: apptKey });
+    } catch (err) {
+      out.errors++; item.status = 'ERROR'; item.error = String(err && err.message || err); out.items.push(item);
+      if (send) tmv3_sn_audit_(orderId, c.taskIds, 'APPOINTMENT_CONFIRMATION_EMAIL', 'ATTENTION', { error: item.error });
+    }
+  });
+  return out;
+}
+
+// ---------- entry points ----------
+/** Run from the editor. Fresh-reads every candidate and lists what would be sent; sends and stores nothing. */
+function tmv3_previewServiceNotifications() {
+  const r = tmv3_sn_run_(false, { forceAll: true });
+  Logger.log(JSON.stringify(r, null, 2));
+  return r;
+}
+
+/** Time-driven handler. */
+function tmv3_runServiceNotifications() {
+  const hour = +Utilities.formatDate(new Date(), TMV3_TIMEZONE, 'H');
+  if (hour < TMV3_SN.RUN_HOURS.from || hour >= TMV3_SN.RUN_HOURS.to) return { status: 'OUTSIDE_HOURS' };
+  if (TMV3.MODE !== 'PRODUCTION_WRITE' || TMV3_SN.SEND_ENABLED !== true) return { status: 'SEND_DISABLED' };
+  // Own lock so this never blocks the vertical production cycles' script lock.
+  const lock = LockService.getUserLock();
+  if (!lock.tryLock(5000)) return { status: 'LOCK_BUSY' };
+  try { const r = tmv3_sn_run_(true); Logger.log(JSON.stringify(r)); return r; } finally { lock.releaseLock(); }
+}
+
+/** Run once from the editor. Installs one trigger for this file only and reads it back. */
+function tmv3_installServiceNotificationsTrigger() {
+  const handler = TMV3_SN.HANDLER;
+  const existing = ScriptApp.getProjectTriggers().filter(function(t) { return t.getHandlerFunction() === handler; });
+  if (ScriptApp.getProjectTriggers().length - existing.length + 1 > 20) throw Error('SERVICE_NOTIFICATIONS_TRIGGER_CAPACITY');
+  existing.forEach(function(t) { ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger(handler).timeBased().everyMinutes(TMV3_SN.TRIGGER_MINUTES).create();
+  const count = ScriptApp.getProjectTriggers().filter(function(t) { return t.getHandlerFunction() === handler; }).length;
+  if (count !== 1) throw Error('SERVICE_NOTIFICATIONS_TRIGGER_READBACK_FAILED');
+  return { status: 'SERVICE_NOTIFICATIONS_TRIGGER_VERIFIED', handler: handler, everyMinutes: TMV3_SN.TRIGGER_MINUTES };
+}
+
+function tmv3_removeServiceNotificationsTrigger() {
+  let deleted = 0;
+  ScriptApp.getProjectTriggers().forEach(function(t) {
+    if (t.getHandlerFunction() === TMV3_SN.HANDLER) { ScriptApp.deleteTrigger(t); deleted++; }
+  });
+  return { status: 'REMOVED', deleted: deleted };
+}
+
+/** Clear saved state for one Work Order (e.g. after resolving an interrupted send by hand). */
+function tmv3_resetServiceNotificationState(orderId) {
+  PropertiesService.getScriptProperties().deleteProperty(tmv3_sn_stateKey_(String(orderId)));
+  return { status: 'RESET', orderId: String(orderId) };
+}
