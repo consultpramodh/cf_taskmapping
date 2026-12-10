@@ -2015,6 +2015,39 @@ function tmv3_probeServiceTaskFieldWrite() {
   return r;
 }
 
+/**
+ * Read-only, no Striven login used: fetches Striven's public API help pages for Tasks and logs the parts that
+ * mention custom fields, so we can see how Striven expects them to be written.
+ */
+function tmv3_readStrivenTaskApiDocs() {
+  const base = 'https://api.striven.com/Help';
+  const text = function(url) {
+    try {
+      const r = UrlFetchApp.fetch(url, { muteHttpExceptions: true, followRedirects: true });
+      const html = r.getContentText();
+      return { code: r.getResponseCode(), html: html, text: html.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ').replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim() };
+    } catch (e) { return { code: 0, html: '', text: 'FETCH FAILED: ' + e }; }
+  };
+  const index = text(base);
+  const links = [];
+  (index.html.match(/href="[^"]*"/gi) || []).forEach(function(h) {
+    const u = h.slice(6, -1);
+    if (/task/i.test(u) && /Help\/Api\//i.test(u) && links.indexOf(u) < 0) links.push(u);
+  });
+  const out = { indexCode: index.code, taskEndpoints: links, pages: [] };
+  links.filter(function(u) { return /(PATCH|POST|PUT)/i.test(u) || /customfield/i.test(u); }).slice(0, 12).forEach(function(u) {
+    const url = /^https?:/i.test(u) ? u : 'https://api.striven.com' + (u.charAt(0) === '/' ? '' : '/') + u;
+    const p = text(url), bits = [];
+    const re = /[^.]{0,300}(CustomField|customField)[^.]{0,500}/g; let m;
+    while ((m = re.exec(p.text)) && bits.length < 6) bits.push(m[0]);
+    out.pages.push({ url: url, code: p.code, start: p.text.slice(0, 700), customFieldText: bits });
+  });
+  if (!links.length) out.indexText = index.text.slice(0, 4000);
+  Logger.log(JSON.stringify(out, null, 2));
+  return out;
+}
+
 /** Run from the editor: what this file has saved for one Work Order (current mode). */
 function tmv3_showServiceNotificationState(workOrderId) {
   const orderId = tmv3_sn_testOrderId_(workOrderId), props = PropertiesService.getScriptProperties();
