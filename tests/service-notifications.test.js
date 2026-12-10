@@ -95,7 +95,7 @@ function scenario(over) {
   assert.strictEqual(t.sent.length, 0);
 }
 { // send once; unchanged orders cost no Striven calls; reschedule alerts office
-  const t = scenario({ SEND_ENABLED: 'true', OFFICE_ALERT_EMAIL: "'office@example.com'" });
+  const t = scenario({ TEST_MODE: 'false', SEND_ENABLED: 'true', OFFICE_ALERT_EMAIL: "'office@example.com'" });
   let r = t.ctx.tmv3_sn_run_(true);
   assert.strictEqual(r.sent, 1, JSON.stringify(r));
   const mail = t.sent[0];
@@ -117,7 +117,7 @@ function scenario(over) {
   assert.strictEqual(t.sent.length, 2, 'reschedule alert does not repeat');
 }
 { // SEND_UPDATED policy
-  const t = scenario({ SEND_ENABLED: 'true', RESCHEDULE_POLICY: "'SEND_UPDATED'" });
+  const t = scenario({ TEST_MODE: 'false', SEND_ENABLED: 'true', RESCHEDULE_POLICY: "'SEND_UPDATED'" });
   t.ctx.tmv3_sn_run_(true);
   t.move('13:00', '15:00', '1:00 PM - 3:00 PM');
   const r = t.ctx.tmv3_sn_run_(true);
@@ -139,7 +139,7 @@ function scenario(over) {
     [t => { delete t.world.orders[30123].ShipToLocation; }, 'SERVICE_ADDRESS_MISSING'],
   ];
   for (const [mutate, expected] of cases) {
-    const t = scenario({ SEND_ENABLED: 'true', OFFICE_ALERT_EMAIL: "'office@example.com'" });
+    const t = scenario({ TEST_MODE: 'false', SEND_ENABLED: 'true', OFFICE_ALERT_EMAIL: "'office@example.com'" });
     mutate(t);
     const r = t.ctx.tmv3_sn_run_(true);
     assert.strictEqual(r.items[0].status, expected, JSON.stringify(r.items[0]));
@@ -154,25 +154,76 @@ function scenario(over) {
   }
 }
 { // held order becomes sendable once Striven is fixed (report rows change)
-  const t = scenario({ SEND_ENABLED: 'true' });
+  const t = scenario({ TEST_MODE: 'false', SEND_ENABLED: 'true' });
   t.world.orders[30123].CustomFields[1].Value = '10-12 AM';
   t.ctx.tmv3_sn_run_(true);
   t.move('09:00', '11:00', '9-11 AM');
   assert.strictEqual(t.ctx.tmv3_sn_run_(true).sent, 1);
 }
 { // per-run cap on fresh reads
-  const t = scenario({ SEND_ENABLED: 'true', MAX_FRESH_ORDERS_PER_RUN: '1' });
+  const t = scenario({ TEST_MODE: 'false', SEND_ENABLED: 'true', MAX_FRESH_ORDERS_PER_RUN: '1' });
   t.world.woRows.push({ WorkOrderId: 30124, Status: 'In Progress' });
   t.world.orders[30124] = { Id: 30124, Status: { Id: 22 } };
   const r = t.ctx.tmv3_sn_run_(true);
   assert.strictEqual(r.evaluated, 1); assert.strictEqual(r.deferred, 1);
 }
 { // interrupted send is never retried
-  const t = scenario({ SEND_ENABLED: 'true' });
+  const t = scenario({ TEST_MODE: 'false', SEND_ENABLED: 'true' });
   t.ctx.MailApp.sendEmail = () => { throw new Error('timeout'); };
   assert.strictEqual(t.ctx.tmv3_sn_run_(true).items[0].status, 'ERROR');
   t.ctx.MailApp.sendEmail = m => t.sent.push(m);
   assert.strictEqual(t.ctx.tmv3_sn_run_(true).items[0].status, 'UNCERTAIN_PREVIOUS_SEND_NO_RETRY');
   assert.strictEqual(t.sent.length, 0);
+}
+{ // TEST MODE (default): everything goes to the test recipient, labelled, separate state
+  const t = scenario({ SEND_ENABLED: 'true', OFFICE_ALERT_EMAIL: "'office@example.com'" });
+  const testTo = vm.runInContext('TMV3.OPERATIONS.verticalFailureAlertEmail', t.ctx);
+  let r = t.ctx.tmv3_sn_run_(true);
+  assert.strictEqual(r.mode, 'SEND_TEST'); assert.strictEqual(r.sent, 1);
+  const m = t.sent[0];
+  assert.strictEqual(m.to, testTo); assert.ok(!m.bcc);
+  assert.strictEqual(m.subject, '[TEST] Appointment Confirmation - Classic Fireplace & BBQ Store');
+  assert.ok(m.body.startsWith('TEST EMAIL - not sent to the customer. Live mode would send this to: jane@example.com'));
+  assert.ok(m.htmlBody.includes('Live mode would send this to: jane@example.com'));
+  assert.ok(Object.keys(t.props).every(k => k.startsWith('TMV3_SN_TEST_')), 'test state is separate');
+  t.ctx.tmv3_sn_run_(true, { forceAll: true }); assert.strictEqual(t.sent.length, 1, 'once per order in test mode too');
+  // office alerts are redirected as well
+  t.move('13:00', '15:00', '10-12 AM');
+  t.ctx.tmv3_sn_run_(true);
+  assert.strictEqual(t.sent[1].to, testTo); assert.ok(t.sent[1].subject.startsWith('[TEST] Service appointment mismatch'));
+  assert.ok(t.sent[1].body.includes('office@example.com'));
+}
+{ // explicit TEST_RECIPIENT
+  const t = scenario({ SEND_ENABLED: 'true', TEST_RECIPIENT: "'tester@example.com'" });
+  t.ctx.tmv3_sn_run_(true);
+  assert.strictEqual(t.sent[0].to, 'tester@example.com');
+}
+{ // going live after testing still confirms the customer
+  const t = scenario({ SEND_ENABLED: 'true' });
+  t.ctx.tmv3_sn_run_(true);
+  const live = load({ TEST_MODE: 'false', SEND_ENABLED: 'true' });
+  Object.assign(live.world, t.world);
+  for (const k of Object.keys(t.props)) live.props[k] = t.props[k];
+  const r = live.ctx.tmv3_sn_run_(true);
+  assert.strictEqual(r.sent, 1); assert.strictEqual(live.sent[0].to, 'jane@example.com');
+}
+{ // sample email: no Striven calls
+  const t = scenario();
+  const r = t.ctx.tmv3_sendServiceNotificationSample();
+  assert.strictEqual(r.status, 'SAMPLE_SENT');
+  assert.ok(t.sent[0].subject.startsWith('[TEST SAMPLE]')); assert.ok(t.sent[0].body.includes('Hi Sample Customer,'));
+  assert.deepStrictEqual(t.calls, { order: 0, task: 0, contact: 0 });
+}
+{ // single Work Order test: ready, held, no state saved, even with live mode on
+  const t = scenario({ TEST_MODE: 'false' });
+  let r = t.ctx.tmv3_sendServiceNotificationTest(30123);
+  assert.strictEqual(r.status, 'READY'); assert.strictEqual(r.intended, 'jane@example.com');
+  assert.notStrictEqual(t.sent[0].to, 'jane@example.com');
+  assert.ok(t.sent[0].body.includes('Arrival Window: 9:00 AM – 11:00 AM'));
+  t.world.orders[30123].CustomFields[1].Value = '10-12 AM';
+  r = t.ctx.tmv3_sendServiceNotificationTest('30123');
+  assert.strictEqual(r.status, 'MISMATCH'); assert.ok(t.sent[1].subject.startsWith('[TEST] Held - Work Order 54321 - MISMATCH'));
+  assert.strictEqual(Object.keys(t.props).length, 0);
+  assert.throws(() => t.ctx.tmv3_sendServiceNotificationTest('SO#54321'));
 }
 console.log('ALL PASS');

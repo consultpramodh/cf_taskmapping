@@ -17,7 +17,12 @@
 // An interrupted send is never retried automatically.
 
 const TMV3_SN = Object.freeze({
-  SEND_ENABLED: false,              // master switch for customer emails; preview works while false
+  SEND_ENABLED: false,              // master switch for the trigger; preview and test functions work while false
+  // TEST MODE: every email (customer and office alerts) goes to TEST_RECIPIENT instead,
+  // marked [TEST] and showing the intended recipient. Test runs keep their own state,
+  // so switching to live later still confirms every customer. Set false only to go live.
+  TEST_MODE: true,
+  TEST_RECIPIENT: '',               // blank = TMV3.OPERATIONS.verticalFailureAlertEmail
 
   WORK_ORDER: Object.freeze({
     statusId: '25',                 // Striven Order Status: In Progress
@@ -333,8 +338,35 @@ function tmv3_sn_evaluate_(orderId, taskIds, nowWall) {
   return Object.assign(base, appt, { status: 'READY', email: contact.email, customerName: customerName, address: address });
 }
 
+// ---------- delivery ----------
+function tmv3_sn_testRecipient_() {
+  const to = tmv3_sn_norm_(TMV3_SN.TEST_RECIPIENT || (TMV3.OPERATIONS && TMV3.OPERATIONS.verticalFailureAlertEmail));
+  if (!/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/.test(to)) throw new Error('SERVICE_NOTIFICATIONS_TEST_RECIPIENT_MISSING');
+  return to;
+}
+
+/** Every email from this file goes through here. In TEST_MODE it is redirected and labelled. */
+function tmv3_sn_deliver_(msg, context) {
+  const out = Object.assign({}, msg);
+  if (TMV3_SN.TEST_MODE !== false) {
+    const intended = msg.to + (msg.bcc ? ' (bcc ' + msg.bcc + ')' : '');
+    const note = 'TEST EMAIL - not sent to the customer. Live mode would send this to: ' + intended +
+      (context ? ' | ' + context : '');
+    out.to = tmv3_sn_testRecipient_();
+    delete out.bcc;
+    out.subject = '[TEST] ' + msg.subject;
+    out.body = note + '\n\n' + msg.body;
+    if (msg.htmlBody) out.htmlBody = '<div style="background:#FFF4CE;border:1px solid #E0B000;padding:8px 12px;margin-bottom:16px;font-family:Arial,sans-serif;font-size:13px;">' +
+      tmv3_sn_esc_(note) + '</div>' + msg.htmlBody;
+  }
+  MailApp.sendEmail(out);
+  return out.to;
+}
+
 // ---------- state ----------
-function tmv3_sn_stateKey_(orderId) { return TMV3_SN.STATE_PREFIX + orderId; }
+function tmv3_sn_stateKey_(orderId) {
+  return TMV3_SN.STATE_PREFIX + (TMV3_SN.TEST_MODE !== false ? 'TEST_' : '') + orderId;
+}
 function tmv3_sn_readState_(props, orderId) {
   const raw = props.getProperty(tmv3_sn_stateKey_(orderId));
   if (!raw) return null;
@@ -353,7 +385,7 @@ function tmv3_sn_due_(state, fingerprint, nowMs) {
 
 function tmv3_sn_alertOffice_(subject, text) {
   if (!TMV3_SN.OFFICE_ALERT_EMAIL || MailApp.getRemainingDailyQuota() < 2) return false;
-  MailApp.sendEmail({ to: TMV3_SN.OFFICE_ALERT_EMAIL, subject: subject, body: text, name: TMV3_SN.SENDER_NAME });
+  tmv3_sn_deliver_({ to: TMV3_SN.OFFICE_ALERT_EMAIL, subject: subject, body: text, name: TMV3_SN.SENDER_NAME }, 'office alert');
   return true;
 }
 
@@ -364,7 +396,7 @@ function tmv3_sn_run_(send, options) {
   const now = new Date(), nowMs = now.getTime();
   const nowWall = { date: Utilities.formatDate(now, TMV3_TIMEZONE, 'yyyy-MM-dd'),
     minutes: +Utilities.formatDate(now, TMV3_TIMEZONE, 'H') * 60 + +Utilities.formatDate(now, TMV3_TIMEZONE, 'm') };
-  const out = { mode: send ? 'SEND' : 'PREVIEW', candidates: 0, evaluated: 0, deferred: 0, sent: 0, held: 0,
+  const out = { mode: send ? (TMV3_SN.TEST_MODE !== false ? 'SEND_TEST' : 'SEND_LIVE') : 'PREVIEW', candidates: 0, evaluated: 0, deferred: 0, sent: 0, held: 0,
     unchanged: 0, errors: 0, items: [] };
   const candidates = tmv3_sn_candidates_();
   out.candidates = candidates.length;
@@ -441,12 +473,12 @@ function tmv3_sn_run_(send, options) {
       const msg = { to: ev.email, subject: email.subject, body: email.body, htmlBody: email.htmlBody, name: TMV3_SN.SENDER_NAME };
       if (TMV3_SN.REPLY_TO) msg.replyTo = TMV3_SN.REPLY_TO;
       if (TMV3_SN.BCC) msg.bcc = TMV3_SN.BCC;
-      MailApp.sendEmail(msg);
+      const deliveredTo = tmv3_sn_deliver_(msg, 'Work Order ' + (ev.orderNumber || orderId));
       next.status = 'SENT'; next.lastResult = 'SENT';
       tmv3_sn_writeState_(props, orderId, next);
       out.sent++; item.status = updated ? 'SENT_UPDATE' : 'SENT'; out.items.push(item);
       tmv3_sn_audit_(orderId, c.taskIds, 'APPOINTMENT_CONFIRMATION_EMAIL', item.status,
-        { orderNumber: ev.orderNumber, to: ev.email, appointment: apptKey });
+        { orderNumber: ev.orderNumber, to: ev.email, deliveredTo: deliveredTo, testMode: TMV3_SN.TEST_MODE !== false, appointment: apptKey });
     } catch (err) {
       out.errors++; item.status = 'ERROR'; item.error = String(err && err.message || err); out.items.push(item);
       if (send) tmv3_sn_audit_(orderId, c.taskIds, 'APPOINTMENT_CONFIRMATION_EMAIL', 'ATTENTION', { error: item.error });
@@ -472,6 +504,52 @@ function tmv3_runServiceNotifications() {
   const lock = LockService.getUserLock();
   if (!lock.tryLock(5000)) return { status: 'LOCK_BUSY' };
   try { const r = tmv3_sn_run_(true); Logger.log(JSON.stringify(r)); return r; } finally { lock.releaseLock(); }
+}
+
+/** Run from the editor: emails a sample confirmation (made-up details) to the test recipient. No Striven calls. */
+function tmv3_sendServiceNotificationSample() {
+  const tomorrow = new Date(Date.now() + 86400000);
+  const email = tmv3_sn_renderEmail_({ customerName: 'Sample Customer',
+    dateText: tmv3_sn_formatDate_(Utilities.formatDate(tomorrow, TMV3_TIMEZONE, 'yyyy-MM-dd')),
+    windowText: '9:00 AM – 11:00 AM', address: '123 Sample St, Ajax, ON L1S 1A1' }, false);
+  const to = tmv3_sn_testRecipient_();
+  MailApp.sendEmail({ to: to, subject: '[TEST SAMPLE] ' + email.subject,
+    body: 'SAMPLE - made-up details, layout check only.\n\n' + email.body,
+    htmlBody: '<div style="background:#FFF4CE;border:1px solid #E0B000;padding:8px 12px;margin-bottom:16px;font-family:Arial,sans-serif;font-size:13px;">SAMPLE - made-up details, layout check only.</div>' + email.htmlBody,
+    name: TMV3_SN.SENDER_NAME });
+  return { status: 'SAMPLE_SENT', to: to };
+}
+
+/**
+ * Run from the editor with a Striven Work Order ID (the number in the order's URL),
+ * e.g. tmv3_sendServiceNotificationTest(30123). Does the full fresh check and emails the
+ * result to the test recipient only, whether it would send or be held. Saves no state.
+ */
+function tmv3_sendServiceNotificationTest(workOrderId) {
+  const orderId = tmv3_sn_clean_(workOrderId);
+  if (!/^\d+$/.test(orderId)) throw new Error('Pass the Striven Work Order ID, e.g. tmv3_sendServiceNotificationTest(30123)');
+  const to = tmv3_sn_testRecipient_();
+  const now = new Date();
+  const nowWall = { date: Utilities.formatDate(now, TMV3_TIMEZONE, 'yyyy-MM-dd'),
+    minutes: +Utilities.formatDate(now, TMV3_TIMEZONE, 'H') * 60 + +Utilities.formatDate(now, TMV3_TIMEZONE, 'm') };
+  const candidate = tmv3_sn_candidates_().filter(function(c) { return c.orderId === orderId; })[0];
+  const taskIds = candidate ? candidate.taskIds : [];
+  const ev = tmv3_sn_evaluate_(orderId, taskIds, nowWall);
+  const label = 'Work Order ' + (ev.orderNumber || orderId);
+  if (ev.status === 'READY') {
+    const email = tmv3_sn_renderEmail_(ev, false);
+    const note = 'TEST - single Work Order check. Live mode would send this to: ' + ev.email + ' | ' + label + ' | Tasks ' + taskIds.join(', ');
+    MailApp.sendEmail({ to: to, subject: '[TEST] ' + email.subject, body: note + '\n\n' + email.body,
+      htmlBody: '<div style="background:#FFF4CE;border:1px solid #E0B000;padding:8px 12px;margin-bottom:16px;font-family:Arial,sans-serif;font-size:13px;">' + tmv3_sn_esc_(note) + '</div>' + email.htmlBody,
+      name: TMV3_SN.SENDER_NAME });
+  } else {
+    MailApp.sendEmail({ to: to, subject: '[TEST] Held - ' + label + ' - ' + ev.status,
+      body: 'This Work Order would NOT be confirmed yet.\n\nReason: ' + ev.status +
+        (candidate ? '' : '\n(Not found as In Progress in the Service Work Orders report.)') +
+        '\n\nDetails: ' + JSON.stringify(ev, null, 2), name: TMV3_SN.SENDER_NAME });
+  }
+  tmv3_sn_audit_(orderId, taskIds, 'APPOINTMENT_CONFIRMATION_TEST', ev.status, { to: to, intended: ev.email || '' });
+  return { status: ev.status, to: to, intended: ev.email || '', workOrder: label };
 }
 
 /** Run once from the editor. Installs one trigger for this file only and reads it back. */
