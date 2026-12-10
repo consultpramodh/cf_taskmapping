@@ -1461,9 +1461,17 @@ function tmv3_sn_noticeName_(kind) {
 /** Web app entry point. Only answers Service response links (?sn=...). */
 function doGet(e) {
   const p = (e && e.parameter) || {};
-  if (p.sn) return tmv3_serviceResponsePage_(p);
-  return HtmlService.createHtmlOutput('<p style="font-family:Arial,sans-serif;padding:24px;">Classic Fireplace &amp; BBQ Store</p>')
-    .setTitle('Classic Fireplace & BBQ Store');
+  try {
+    if (p.ping) return HtmlService.createHtmlOutput('<p style="font-family:Arial,sans-serif;padding:24px;">Service response page is running.</p>');
+    if (p.sn) return tmv3_serviceResponsePage_(p);
+    return HtmlService.createHtmlOutput('<p style="font-family:Arial,sans-serif;padding:24px;">Classic Fireplace &amp; BBQ Store</p>')
+      .setTitle('Classic Fireplace & BBQ Store');
+  } catch (err) {
+    console.error('Service response page failed: ' + (err && err.stack || err));
+    return HtmlService.createHtmlOutput('<div style="font-family:Arial,sans-serif;padding:24px;max-width:520px;">' +
+      '<h2>Sorry, this page could not be loaded.</h2><p>Please call our service department at ' + tmv3_sn_esc_(TMV3_SN.PHONE_TEXT) + '.</p>' +
+      '<p style="color:#888;font-size:12px;">' + tmv3_sn_esc_(String(err && err.message || err)) + '</p></div>');
+  }
 }
 
 const TMV3_SN_PAGE_MESSAGES = Object.freeze({

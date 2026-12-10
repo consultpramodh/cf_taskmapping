@@ -363,6 +363,10 @@ const tokenOf = url => decodeURIComponent(url.match(/sn=([^&]+)/)[1]);
   assert.ok(!t.ctx.doGet({ parameter: { sn: token2 } }).html.includes('You confirmed'), 'previous answer does not carry to the new time');
   const up = t.ctx.tmv3_sn_upcoming_(t.ctx.PropertiesService.getScriptProperties(), t.ctx.tmv3_sn_nowWall_());
   assert.strictEqual(up[0].response, null, 'reminders and digest treat the new time as unanswered');
+  assert.ok(t.ctx.doGet({ parameter: { ping: '1' } }).html.includes('is running'));
+  const broken = t.ctx.tmv3_sn_pageHtml_; t.ctx.tmv3_sn_pageHtml_ = () => { throw new Error('boom'); };
+  assert.ok(t.ctx.doGet({ parameter: { sn: token } }).html.includes('could not be loaded') , 'errors show a page, not a blank screen');
+  t.ctx.tmv3_sn_pageHtml_ = broken;
   // doGet without a Service link
   assert.ok(t.ctx.doGet({ parameter: {} }).html.includes('Classic Fireplace'));
 }
