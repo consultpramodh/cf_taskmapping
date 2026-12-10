@@ -1,5 +1,5 @@
 // Tests the shared-core write lane tmv3_operationPatchServiceNotificationFields_ (10_Shared_Core.gs)
-// against a simulated Striven Task, and file 61's Task-field sync on top of it.
+// against a simulated Striven Task custom-fields endpoint, and file 61's Task-field sync on top of it.
 // Run: node tests/service-task-fields.test.js
 const fs = require('fs'), vm = require('vm'), path = require('path'), assert = require('assert');
 const dir = path.join(__dirname, '../apps-script/');
@@ -13,94 +13,91 @@ function core(opts) {
   if (opts.disabled) cfg = cfg.replace('serviceNotificationTaskFieldsEnabled: true', 'serviceNotificationTaskFieldsEnabled: false');
   vm.runInContext(cfg, ctx);
   vm.runInContext(fs.readFileSync(dir + '10_Shared_Core.gs', 'utf8'), ctx, { filename: '10_Shared_Core.gs' });
-  const task = { id: 19869, name: 'SO#586921 FP#1', startDate: '2026-12-10T15:30:00', infoCustomFields: [
-    { id: 701, name: 'Fireplace Type', fieldType: { id: 5, name: 'Select value from Custom List Items' }, value: '12', valueText: 'Gas Insert' },
-    { id: 702, name: 'Tech Notes', fieldType: { id: 4, name: 'Alphanumeric Multiline Field' }, value: 'Bring 3/8 fitting', valueText: null },
-    { id: 990, name: 'Customer Confirmation', fieldType: { id: 3, name: 'Alphanumeric Field' }, value: null, valueText: null },
-    { id: 991, name: 'Customer Confirmation Note', fieldType: { id: 4, name: 'Alphanumeric Multiline Field' }, value: null, valueText: null }] };
-  const log = { gets: 0, patches: [] };
+  // Shaped like Striven's GET /v2/tasks/{id}/custom-fields (CustomField): Id, Name, FieldType, Value, ValueText
+  const task = { fields: [
+    { Id: 701, Name: 'Fireplace Type', FieldType: { Id: 5, Name: 'Custom List' }, Value: '12', ValueText: 'Gas Insert' },
+    { Id: 702, Name: 'Tech Notes', FieldType: { Id: 4, Name: 'Alphanumeric Multiline Field' }, Value: 'Bring 3/8 fitting', ValueText: null },
+    { Id: 867, Name: 'Customer Confirmation', FieldType: { Id: 3, Name: 'Alphanumeric Field' }, Value: null, ValueText: null },
+    { Id: 868, Name: 'Customer Confirmation Note', FieldType: { Id: 4, Name: 'Alphanumeric Multiline Field' }, Value: null, ValueText: null }] };
+  const log = { gets: 0, posts: [], other: [] };
   ctx.tmv3_fetchJson_ = (url, o) => {
-    assert.ok(/\/v2\/tasks\/19869$/.test(url), url);
-    if ((o.method || 'get') === 'get') { log.gets++; return JSON.parse(JSON.stringify(task)); }
-    assert.strictEqual(o.method, 'patch');
-    const body = JSON.parse(o.payload); log.patches.push(body);
-    (opts.onPatch || ((t, b) => { t.infoCustomFields = b.InfoCustomFields.map(f => ({ ...f, valueText: f.valueText === undefined ? null : f.valueText })); }))(task, body);
-    return {};
+    if (!/\/v2\/tasks\/19869\/custom-fields$/.test(url)) { log.other.push(url); throw new Error('unexpected url ' + url); }
+    if ((o.method || 'get') === 'get') { log.gets++; return JSON.parse(JSON.stringify(opts.wrap ? { data: task.fields } : task.fields)); }
+    assert.strictEqual(o.method, 'post');
+    const body = JSON.parse(o.payload); log.posts.push(body);
+    // default: Striven merges the sent values into the Task's fields
+    (opts.onPost || ((t, b) => b.forEach(x => { t.fields.find(f => f.Id === x.Id).Value = x.Value; })))(task, body);
+    return null;
   };
   return { ctx, task, log };
 }
 const want = { 'Customer Confirmation': 'Confirmed - home and ready', 'Customer Confirmation Note': 'Customer confirmed Thu, Dec 10 12:58 PM' };
 
-{ // happy path: only the two fields change, verified by readback; payload carries nothing else
+{ // happy path: only our two fields sent as { Id, Value }, verified by readback
   const { ctx, task, log } = core();
   const r = ctx.tmv3_operationPatchServiceNotificationFields_(19869, want);
   assert.strictEqual(r.status, 'PATCHED_AND_VERIFIED');
-  assert.strictEqual(log.patches.length, 1);
-  assert.deepStrictEqual(Object.keys(log.patches[0]).sort(), ['Id', 'InfoCustomFields']);
-  assert.strictEqual(log.patches[0].InfoCustomFields.length, 4, 'every field echoed');
-  assert.strictEqual(task.infoCustomFields[0].valueText, 'Gas Insert');
-  assert.strictEqual(task.infoCustomFields[1].value, 'Bring 3/8 fitting');
-  assert.strictEqual(task.infoCustomFields[2].value, 'Confirmed - home and ready');
+  assert.strictEqual(log.posts.length, 1);
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(log.posts[0])), [
+    { Id: 867, Value: 'Confirmed - home and ready' }, { Id: 868, Value: 'Customer confirmed Thu, Dec 10 12:58 PM' }]);
+  assert.strictEqual(task.fields[0].ValueText, 'Gas Insert');
+  assert.strictEqual(task.fields[1].Value, 'Bring 3/8 fitting');
   assert.strictEqual(log.gets, 2, 'read before, read back after');
-  // second time: nothing to do, no PATCH
+  assert.strictEqual(log.other.length, 0, 'no other endpoint touched');
+  // second time: nothing to do, no POST
   assert.strictEqual(ctx.tmv3_operationPatchServiceNotificationFields_(19869, want).status, 'NOT_NEEDED');
-  assert.strictEqual(log.patches.length, 1);
+  assert.strictEqual(log.posts.length, 1);
 }
-{ // Striven replaces the whole list / clears another field: caught, with the before values attached
-  const { ctx } = core({ onPatch: (t, b) => { t.infoCustomFields = b.InfoCustomFields.map(f => f.id === 702 ? { ...f, value: null } : f); } });
+{ // only the changed field is sent
+  const { ctx, task, log } = core();
+  task.fields[2].Value = 'Confirmed - home and ready';
+  ctx.tmv3_operationPatchServiceNotificationFields_(19869, want);
+  assert.deepStrictEqual(log.posts[0].map(x => x.Id), [868]);
+}
+{ // response wrapped in { data: [...] } is accepted
+  const { ctx } = core({ wrap: true });
+  assert.strictEqual(ctx.tmv3_operationPatchServiceNotificationFields_(19869, want).status, 'PATCHED_AND_VERIFIED');
+}
+{ // Striven replaces the whole list (clears fields not sent): caught, with the before values attached
+  const { ctx } = core({ onPost: (t, b) => { t.fields.forEach(f => { const x = b.find(y => y.Id === f.Id); f.Value = x ? x.Value : null; f.ValueText = null; }); } });
   let err;
   try { ctx.tmv3_operationPatchServiceNotificationFields_(19869, want); } catch (e) { err = e; }
   assert.ok(err && /READBACK_MISMATCH.*Tech Notes changed/.test(err.message), err && err.message);
-  assert.strictEqual(err.beforeFields[1].value, 'Bring 3/8 fitting');
+  assert.strictEqual(err.beforeFields[1].Value, 'Bring 3/8 fitting');
 }
 { // our value does not save
-  const { ctx } = core({ onPatch: () => {} });
+  const { ctx } = core({ onPost: () => {} });
   assert.throws(() => ctx.tmv3_operationPatchServiceNotificationFields_(19869, want), /Customer Confirmation did not save/);
+}
+{ // Striven keeps the text in ValueText: accepted
+  const { ctx } = core({ onPost: (t, b) => b.forEach(x => { const f = t.fields.find(y => y.Id === x.Id); f.ValueText = x.Value; f.Value = null; }) });
+  assert.strictEqual(ctx.tmv3_operationPatchServiceNotificationFields_(19869, want).status, 'PATCHED_AND_VERIFIED');
+}
+{ // unexpected read shape: no write
+  const { ctx, task, log } = core();
+  task.fields = { odd: true };
+  ctx.tmv3_fetchJson_ = (u, o) => { if ((o.method || 'get') !== 'get') log.posts.push(1); return { odd: true }; };
+  assert.throws(() => ctx.tmv3_operationPatchServiceNotificationFields_(19869, want), /READ_UNEXPECTED/);
+  assert.strictEqual(log.posts.length, 0);
 }
 { // field not created yet: no write
   const { ctx, task, log } = core();
-  task.infoCustomFields = task.infoCustomFields.slice(0, 2);
+  task.fields = task.fields.slice(0, 2);
   const r = ctx.tmv3_operationPatchServiceNotificationFields_(19869, want);
-  assert.strictEqual(r.status, 'FIELD_NOT_ON_TASK'); assert.strictEqual(log.patches.length, 0);
+  assert.strictEqual(r.status, 'FIELD_NOT_ON_TASK'); assert.strictEqual(log.posts.length, 0);
 }
 { // guards
   const { ctx, task, log } = core();
   assert.throws(() => ctx.tmv3_operationPatchServiceNotificationFields_(19869, { 'Tech Notes': 'x' }), /FIELD_NOT_ALLOWED/);
   assert.throws(() => ctx.tmv3_operationPatchServiceNotificationFields_(19869, { 'Customer Confirmation': 'x'.repeat(1001) }), /TOO_LONG/);
   assert.throws(() => ctx.tmv3_operationPatchServiceNotificationFields_(0, want), /TASK_ID_REQUIRED/);
-  task.infoCustomFields.push({ id: 854, name: 'Install Notes', value: 'inspector' });
+  task.fields.push({ Id: 854, Name: 'Install Notes', Value: 'inspector' });
   assert.throws(() => ctx.tmv3_operationPatchServiceNotificationFields_(19869, want), /PROTECTED_FIELDS/);
-  assert.strictEqual(log.patches.length, 0);
+  assert.strictEqual(log.posts.length, 0);
   // the permission cannot be used for anything else, and other permissions cannot use this action
   assert.throws(() => ctx.tmv3_assertOperationWrite_('serviceNotificationFields', 'TASK_RELATIONSHIP_PATCH'), /SERVICE_NOTIFICATION_FIELDS_SCOPE/);
   assert.throws(() => ctx.tmv3_operationPatchTask_(19869, { Id: 19869, StartDateTime: 'x' }, 'serviceNotificationFields'), /SERVICE_NOTIFICATION_FIELDS_SCOPE/);
   assert.throws(() => ctx.tmv3_assertOperationWrite_('taskFirstProduction', 'SERVICE_NOTIFICATION_FIELD_PATCH'));
-}
-{ // probe: Striven ignores everything -> NOTHING_SAVED after 3 tries, other fields untouched
-  const { ctx, task, log } = core({ onPatch: () => {} });
-  const r = ctx.tmv3_operationProbeServiceNotificationFields_(19869, 'Awaiting customer answer');
-  assert.strictEqual(r.status, 'NOTHING_SAVED'); assert.strictEqual(r.tries.length, 3);
-  log.patches.forEach(b => assert.deepStrictEqual(Object.keys(b).sort(), ['Id', 'InfoCustomFields']));
-  assert.strictEqual(log.patches[1].InfoCustomFields.length, 2, 'shape B sends only ours');
-  assert.deepStrictEqual({ ...log.patches[2].InfoCustomFields[0] }, { Id: 990, Value: 'Awaiting customer answer' });
-}
-{ // probe: Striven keeps text in valueText only and only when sent alone -> SAVED_WITH_SHAPE_B; readback accepts valueText
-  const { ctx, task, log } = core({ onPatch: (t, b) => { if (b.InfoCustomFields.length === 2) b.InfoCustomFields.forEach(f => {
-    const x = t.infoCustomFields.find(y => y.id === f.id); x.value = null; x.valueText = f.valueText; }); } });
-  const r = ctx.tmv3_operationProbeServiceNotificationFields_(19869, 'Awaiting customer answer');
-  assert.strictEqual(r.status, 'SAVED_WITH_SHAPE_B'); assert.strictEqual(r.tries.length, 2);
-  assert.strictEqual(task.infoCustomFields[1].value, 'Bring 3/8 fitting');
-}
-{ // probe: a shape that wipes another field stops at once
-  const { ctx, task } = core({ onPatch: (t, b) => { t.infoCustomFields[1].value = null; } });
-  const r = ctx.tmv3_operationProbeServiceNotificationFields_(19869, 'x');
-  assert.strictEqual(r.status, 'STOPPED_OTHER_FIELDS_CHANGED'); assert.strictEqual(r.tries.length, 1);
-  assert.deepStrictEqual([...r.tries[0].othersChanged], ['Tech Notes']);
-}
-{ // lane readback accepts a value Striven keeps in valueText
-  const { ctx } = core({ onPatch: (t, b) => { b.InfoCustomFields.forEach(f => { const x = t.infoCustomFields.find(y => y.id === f.id);
-    if (x.id >= 990) { x.valueText = f.value; x.value = null; } }); } });
-  assert.strictEqual(ctx.tmv3_operationPatchServiceNotificationFields_(19869, want).status, 'PATCHED_AND_VERIFIED');
 }
 { // gated by project mode and the policy flag
   assert.throws(() => core({ mode: 'SHADOW_READ_ONLY' }).ctx.tmv3_operationPatchServiceNotificationFields_(19869, want), /gated by configuration/);

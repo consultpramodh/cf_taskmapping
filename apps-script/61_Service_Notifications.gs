@@ -1998,64 +1998,6 @@ function tmv3_resumeServiceTaskFieldWrites() {
   return { status: 'RESUMED', wasStoppedBecause: was || '(was not stopped)' };
 }
 
-/**
- * Run from the editor, test Work Order only: finds which way of sending the two text fields Striven saves.
- * Writes "Awaiting customer answer" to the TEST_WORK_ORDER_ID's Service Task(s) and logs what Striven kept.
- */
-function tmv3_probeServiceTaskFieldWrite() {
-  const stale = tmv3_sn_sharedFilesStale_();
-  if (typeof tmv3_operationProbeServiceNotificationFields_ !== 'function') stale.push('10_Shared_Core.gs in Apps Script has no tmv3_operationProbeServiceNotificationFields_. Paste the updated 10_Shared_Core.gs.');
-  if (stale.length) throw new Error(stale.join(' '));
-  const orderId = tmv3_sn_testOrderId_();
-  const r = { workOrderId: orderId, tasks: tmv3_sn_taskIdsForOrder_(orderId).map(function(t) {
-    return tmv3_operationProbeServiceNotificationFields_(t, TMV3_SN.TASK_FIELD_TEXT.awaiting);
-  }) };
-  if (!r.tasks.length) r.note = 'No open Service Task found for this Work Order.';
-  Logger.log(JSON.stringify(r, null, 2));
-  return r;
-}
-
-/**
- * Read-only, no Striven login used: fetches Striven's public API help pages for Tasks and logs the parts that
- * mention custom fields, so we can see how Striven expects them to be written.
- */
-function tmv3_readStrivenTaskApiDocs() {
-  const r = UrlFetchApp.fetch('https://api.striven.com/swagger/v1/swagger.json', { muteHttpExceptions: true });
-  if (r.getResponseCode() !== 200) throw new Error('Striven API description returned ' + r.getResponseCode());
-  const json = JSON.parse(r.getContentText());
-  const schemas = (json.components && json.components.schemas) || json.definitions || {};
-  const seen = {};
-  const collect = function(node) {
-    if (!node || typeof node !== 'object') return;
-    if (typeof node.$ref === 'string') {
-      const name = node.$ref.split('/').pop();
-      if (!seen[name] && schemas[name]) { seen[name] = schemas[name]; collect(schemas[name]); }
-      return;
-    }
-    Object.keys(node).forEach(function(k) { collect(node[k]); });
-  };
-  const out = { operations: {}, schemas: {} };
-  ['/v2/tasks/{id}/custom-fields', '/v2/tasks/types/{id}/custom-fields', '/v1/Tasks/{id}/custom-fields'].forEach(function(path) {
-    const ops = json.paths[path];
-    if (!ops) return;
-    Object.keys(ops).forEach(function(m) {
-      const op = ops[m];
-      out.operations[m.toUpperCase() + ' ' + path] = {
-        summary: op.summary || '', description: op.description || '',
-        parameters: (op.parameters || []).map(function(x) { return x.name + ' (' + x.in + ')'; }),
-        requestBody: op.requestBody ? op.requestBody.content : null,
-        responses: Object.keys(op.responses || {})
-      };
-      collect(op.requestBody); collect(op.responses);
-    });
-  });
-  Object.keys(seen).forEach(function(n) { out.schemas[n] = seen[n]; });
-  // Logger cuts long output, so log in pieces.
-  const text = JSON.stringify(out, null, 1);
-  for (let i = 0; i < text.length; i += 7000) Logger.log('part ' + (i / 7000 + 1) + ':\n' + text.slice(i, i + 7000));
-  return out;
-}
-
 /** Run from the editor: what this file has saved for one Work Order (current mode). */
 function tmv3_showServiceNotificationState(workOrderId) {
   const orderId = tmv3_sn_testOrderId_(workOrderId), props = PropertiesService.getScriptProperties();

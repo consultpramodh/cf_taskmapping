@@ -38,7 +38,8 @@ How it runs:
 Customer's answer on the Service Task (owner-approved; the first Striven write from file 61):
 - File 61 sets two Task custom fields: "Customer Confirmation" (Awaiting customer answer / Confirmed - home and ready / Wants a different time) and "Customer Confirmation Note". A Striven admin creates them as text fields on the Service task type.
 - Updated each run. After an appointment change the fields go back to "Awaiting".
-- The write goes through the new shared-core lane `tmv3_operationPatchServiceNotificationFields_`. It does a fresh read, echoes every other field unchanged, sends only `Id` and `InfoCustomFields`, and reads the Task back. A mismatch stops all such writes and alerts the office.
+- The write goes through the new shared-core lane `tmv3_operationPatchServiceNotificationFields_`. It reads the Task's custom fields from `GET /v2/tasks/{id}/custom-fields`, sends only the changed field(s) as `[{ Id, Value }]` to `POST /v2/tasks/{id}/custom-fields`, and reads them back. A mismatch, including any other field changing, stops all such writes and alerts the office.
+- Live test on 2026-12-10: Striven accepted custom fields sent with `PATCH /v2/tasks/{id}` but saved nothing. Striven's API description (`/swagger/v1/swagger.json`) shows the dedicated custom-fields endpoint, so the lane now uses it.
 - Never touches fields 854/852/853/860.
 - New shared config: `TMV3.OPERATIONS.serviceNotificationTaskFieldsEnabled` and `serviceNotificationTaskFieldNames`. New permission `serviceNotificationFields`, accepted only for this action.
 - File 61's `TASK_FIELDS_MODE` is `OFF` by default. `TEST_WORK_ORDER_ONLY` writes only the test Work Order's Tasks, and TEST_MODE caps `ON` to that.
