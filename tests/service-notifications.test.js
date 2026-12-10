@@ -28,6 +28,8 @@ function load(over) {
     PropertiesService: { getScriptProperties: () => ({ getProperty: k => props[k] ?? null, setProperty: (k, v) => { props[k] = String(v); },
       deleteProperty: k => { delete props[k]; }, getProperties: () => ({ ...props }) }) },
     HtmlService: { createHtmlOutput: html => ({ html, setTitle() { return this; }, addMetaTag() { return this; } }) },
+    ContentService: { MimeType: { JAVASCRIPT: 'JS', JSON: 'JSON' },
+      createTextOutput: text => ({ text, mime: '', setMimeType(m) { this.mime = m; return this; } }) },
     ScriptApp: { getService: () => ({ getUrl: () => '' }), getProjectTriggers: () => [] },
     MailApp: { getRemainingDailyQuota: () => 100, sendEmail: m => sent.push(m) },
     LockService: { getUserLock: () => ({ tryLock: () => true, releaseLock() {} }) },
@@ -35,7 +37,7 @@ function load(over) {
   vm.createContext(ctx);
   vm.runInContext(fs.readFileSync(dir + '00_Configuration.gs', 'utf8'), ctx);
   let src = fs.readFileSync(dir + '61_Service_Notifications.gs', 'utf8');
-  over = Object.assign({ APPOINTMENT_SOURCE: "'TASK_AND_WORK_ORDER'", WEB_APP_URL: "''" }, over || {});
+  over = Object.assign({ APPOINTMENT_SOURCE: "'TASK_AND_WORK_ORDER'", WEB_APP_URL: "''", PUBLIC_PAGE_URL: "''" }, over || {});
   if (over && over.__raw) { src = over.__raw(src); over = Object.assign({}, over); delete over.__raw; }
   for (const [k, v] of Object.entries(over || {})) src = src.replace(new RegExp(`(\\n  ${k}: )[^,\\n]+`), `$1${v}`);
   vm.runInContext(src, ctx, { filename: '61_Service_Notifications.gs' });
@@ -687,5 +689,51 @@ const tokenOf = url => decodeURIComponent(url.match(/sn=([^&]+)/)[1]);
   sweep.world.contacts[888].Email = '';
   const sr = sweep.ctx.tmv3_sn_run_(true);
   assert.strictEqual(sr.sent, 0); assert.strictEqual(sr.items[0].status, 'CONTACT_EMAIL_MISSING');
+}
+{ // website page: email buttons go to classicfireplace.ca, which talks to the script through the JSONP API
+  const PUB = "'https://classicfireplace.ca/pages/appointment'";
+  const t = scenario({ SEND_ENABLED: 'true', WEB_APP_URL: WEB, PUBLIC_PAGE_URL: PUB });
+  t.ctx.tmv3_sn_run_(true);
+  const html = t.sent[0].htmlBody;
+  assert.ok(html.includes('https://classicfireplace.ca/pages/appointment?sn='), 'buttons open our website');
+  assert.ok(!/script\.google\.com/.test(html), 'no script.google.com link in the email');
+  const tok = decodeURIComponent(html.match(/appointment\?sn=([^"&]+)&amp;a=c/)[1]);
+  const call = p => { const out = t.ctx.doGet({ parameter: Object.assign({ callback: 'saCb1' }, p) });
+    assert.strictEqual(out.mime, 'JS'); const m = out.text.match(/^\/\*\*\/saCb1\((.*)\);$/s); assert.ok(m, out.text); return JSON.parse(m[1]); };
+  let r = call({ api: 'ctx', sn: tok });
+  assert.strictEqual(r.ok, true); assert.strictEqual(r.answered, ''); assert.strictEqual(r.windowText, '9:00 AM – 11:00 AM');
+  assert.strictEqual(r.address, '29 Hilling Dr, Ajax, ON L1S 4Z7'); assert.strictEqual(r.test, true);
+  assert.strictEqual(t.props['TMV3_SN_R_TEST_30123'], undefined, 'reading the page records nothing');
+  r = call({ api: 'submit', sn: tok, type: 'CONFIRMED', home: '1', clear: '1', off: '' });
+  assert.strictEqual(r.ok, false); assert.strictEqual(r.error, 'CHECKLIST');
+  r = call({ api: 'submit', sn: tok, type: 'CONFIRMED', home: '1', clear: '1', off: '1' });
+  assert.strictEqual(r.ok, true); assert.ok(/You are confirmed for/.test(r.message));
+  assert.strictEqual(JSON.parse(t.props['TMV3_SN_R_TEST_30123']).type, 'CONFIRMED');
+  assert.strictEqual(call({ api: 'ctx', sn: tok }).answered, 'CONFIRMED');
+  r = call({ api: 'submit', sn: tok, type: 'RESCHEDULE', preferred: '<b>mornings</b>', phone: '905', note: 'x' });
+  assert.strictEqual(r.ok, true); assert.ok(t.sent.some(m => /Reschedule request/.test(m.subject)), 'office alerted');
+  assert.strictEqual(call({ api: 'ctx', sn: tok + 'x' }).error, 'INVALID');
+  assert.strictEqual(call({ api: 'nope' }).error, 'INVALID');
+  // the callback name is checked; "<" can't break out of the script; no callback -> plain JSON
+  const bad = t.ctx.doGet({ parameter: { api: 'ctx', sn: tok, callback: 'alert(1)//' } });
+  assert.strictEqual(bad.mime, 'JSON'); assert.ok(!/alert/.test(bad.text));
+  t.ctx.tmv3_sn_responseContext_ = () => ({ ok: true, appt: { customerName: '</script><script>x', dateText: 'd', windowText: 'w', address: 'a' } });
+  assert.ok(!t.ctx.doGet({ parameter: { api: 'ctx', sn: tok, callback: 'c' } }).text.includes('<'), 'no raw "<" in the reply');
+  assert.strictEqual(call({ api: 'ctx', sn: tok }).customerName, '</script><script>x', 'text still arrives intact');
+  t.ctx.tmv3_sn_responseContext_ = () => ({ ok: true, appt: { customerName: 'Zoë', dateText: 'd', windowText: '4:00 PM – 6:00 PM', address: 'a' } });
+  const ascii = t.ctx.doGet({ parameter: { api: 'ctx', sn: tok, callback: 'c' } }).text;
+  assert.ok(/^[\x20-\x7e]*$/.test(ascii), 'reply is plain ASCII'); assert.strictEqual(call({ api: 'ctx', sn: tok }).windowText, '4:00 PM – 6:00 PM');
+  t.ctx.tmv3_sn_responseContext_ = () => { throw new Error('boom'); };
+  assert.strictEqual(call({ api: 'ctx', sn: tok }).error, 'BUSY');
+  // the website page is used only when the script's own URL is known; otherwise the reply-email fallback
+  const noExec = scenario({ SEND_ENABLED: 'true', PUBLIC_PAGE_URL: PUB, REPLY_TO: "'service@example.com'" });
+  noExec.ctx.tmv3_sn_run_(true);
+  assert.ok(noExec.sent[0].htmlBody.includes('mailto:service@example.com') && !noExec.sent[0].htmlBody.includes('classicfireplace.ca/pages'));
+  // the script's own page still works when PUBLIC_PAGE_URL is ''
+  const own = scenario({ SEND_ENABLED: 'true', WEB_APP_URL: WEB });
+  own.ctx.tmv3_sn_run_(true);
+  assert.ok(own.sent[0].htmlBody.includes('script.google.com/macros/s/AKfyTEST/exec?sn='));
+  const src = fs.readFileSync(dir + '61_Service_Notifications.gs', 'utf8');
+  assert.ok(/\n  PUBLIC_PAGE_URL: 'https:\/\/classicfireplace\.ca\/pages\/appointment',/.test(src), 'ships with the website page');
 }
 console.log('ALL PASS');

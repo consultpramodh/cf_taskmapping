@@ -1,0 +1,209 @@
+{%- comment -%}
+  Service appointment response page (classicfireplace.ca/pages/appointment?sn=...&a=c|r).
+  Customers reach it from the buttons in the appointment emails sent by the Task Mapping Apps Script
+  (61_Service_Notifications.gs). The page reads the appointment from that script and sends the
+  customer's answer back to it in the background (JSONP, ?api=ctx / ?api=submit). Nothing is recorded
+  until the customer presses a button. Source: consultpramodh/cf_taskmapping, shopify/.
+{%- endcomment -%}
+<div class="sa" id="sa-{{ section.id }}" data-endpoint="{{ section.settings.endpoint | escape }}">
+  <div class="sa__card">
+    <p class="sa__dept">Service Department</p>
+    <div class="sa__loading" data-sa="loading" role="status">Loading your appointment&hellip;</div>
+
+    <div data-sa="error" hidden>
+      <h1 class="sa__h1" data-sa="error-title">Appointment not found</h1>
+      <p data-sa="error-text"></p>
+    </div>
+
+    <div data-sa="main" hidden>
+      <div class="sa__test" data-sa="test" hidden>TEST - answers are saved in test mode only.</div>
+      <h1 class="sa__h1">Hi <span data-sa="name"></span>,</h1>
+      <p class="sa__muted">Your fireplace service appointment:</p>
+      <dl class="sa__facts">
+        <div><dt>Date</dt><dd data-sa="date"></dd></div>
+        <div><dt>Arrival Window</dt><dd data-sa="window"></dd></div>
+        <div><dt>Service Address</dt><dd data-sa="address"></dd></div>
+      </dl>
+      <div class="sa__note" data-sa="answered" hidden></div>
+
+      <div data-sa="forms">
+        <div class="sa__tabs" role="tablist">
+          <button type="button" role="tab" data-sa-tab="c">&#10003; I&rsquo;ll be home and ready</button>
+          <button type="button" role="tab" data-sa-tab="r">I need a different time</button>
+        </div>
+
+        <div data-sa-panel="c">
+          <p>Please confirm:</p>
+          <label class="sa__ck"><input type="checkbox" data-sa="home"><span>Someone 18 or older will be home during the arrival window.</span></label>
+          <label class="sa__ck"><input type="checkbox" data-sa="clear"><span>The area around the fireplace will be clear of furniture and personal belongings.</span></label>
+          <label class="sa__ck"><input type="checkbox" data-sa="off"><span>The fireplace will be turned off at least 6 hours before the appointment.</span></label>
+          <button type="button" class="sa__go" data-sa-send="CONFIRMED">Confirm my appointment</button>
+        </div>
+
+        <div data-sa-panel="r" hidden>
+          <label class="sa__label" for="sa-pref-{{ section.id }}">Which days and times work better for you?</label>
+          <textarea id="sa-pref-{{ section.id }}" data-sa="pref" rows="3" maxlength="500" placeholder="e.g. weekday mornings, or any time after Dec 15"></textarea>
+          <label class="sa__label" for="sa-phone-{{ section.id }}">Best phone number (optional)</label>
+          <input id="sa-phone-{{ section.id }}" data-sa="phone" type="tel" maxlength="40" autocomplete="tel">
+          <label class="sa__label" for="sa-note-{{ section.id }}">Anything else we should know? (optional)</label>
+          <textarea id="sa-note-{{ section.id }}" data-sa="note" rows="3" maxlength="1000"></textarea>
+          <button type="button" class="sa__go sa__go--alt" data-sa-send="RESCHEDULE">Send my request</button>
+          <p class="sa__muted sa__small">Your current appointment stays booked until our team contacts you.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="sa__msg" data-sa="msg" role="status" aria-live="polite" hidden></div>
+  </div>
+  <p class="sa__foot">Questions? Call our service department at <a href="tel:{{ section.settings.phone_tel | escape }}">{{ section.settings.phone_text | escape }}</a></p>
+</div>
+
+<style>
+  #sa-{{ section.id }} { --sa-accent: #B5521B; --sa-ok: #2E7D4F; --sa-ok-bg: #E8F4EC; --sa-line: #E6E0D8; --sa-muted: #6B635A;
+    max-width: 560px; margin: 32px auto 48px; padding: 0 16px; font-size: 16px; line-height: 1.45; }
+  #sa-{{ section.id }} [hidden] { display: none !important; }
+  #sa-{{ section.id }} .sa__card { background: #fff; border: 1px solid var(--sa-line); border-top: 3px solid var(--sa-accent); border-radius: 10px; padding: 20px 22px; color: #2B2622; }
+  #sa-{{ section.id }} .sa__dept { font-size: 11px; letter-spacing: 1.5px; text-transform: uppercase; color: var(--sa-muted); margin: 0 0 10px; text-align: center; }
+  #sa-{{ section.id }} .sa__h1 { font-size: 22px; margin: 0 0 6px; }
+  #sa-{{ section.id }} p { margin: 0 0 12px; }
+  #sa-{{ section.id }} .sa__muted { color: var(--sa-muted); font-size: 14px; }
+  #sa-{{ section.id }} .sa__small { margin-top: 10px; }
+  #sa-{{ section.id }} .sa__loading { padding: 24px 0; text-align: center; color: var(--sa-muted); }
+  #sa-{{ section.id }} .sa__facts { background: #FBF8F4; border: 1px solid var(--sa-line); border-left: 4px solid var(--sa-accent); border-radius: 8px; margin: 14px 0; }
+  #sa-{{ section.id }} .sa__facts div { padding: 10px 14px; border-bottom: 1px solid var(--sa-line); }
+  #sa-{{ section.id }} .sa__facts div:last-child { border-bottom: 0; }
+  #sa-{{ section.id }} .sa__facts dt { font-size: 11px; letter-spacing: 1px; text-transform: uppercase; color: var(--sa-muted); font-weight: bold; }
+  #sa-{{ section.id }} .sa__facts dd { margin: 0; font-size: 17px; font-weight: bold; }
+  #sa-{{ section.id }} .sa__note { background: #F3F8F5; border: 1px solid #CFE5D8; border-radius: 8px; padding: 12px 14px; margin: 12px 0; font-size: 15px; }
+  #sa-{{ section.id }} .sa__test { background: #FFF4CE; border: 1px solid #E0B000; padding: 8px 12px; font-size: 13px; border-radius: 6px; margin-bottom: 12px; }
+  #sa-{{ section.id }} .sa__tabs { display: flex; gap: 8px; margin: 18px 0 12px; }
+  #sa-{{ section.id }} .sa__tabs button { flex: 1; padding: 12px 8px; border-radius: 8px; border: 2px solid var(--sa-line); background: #fff; font: inherit; font-weight: bold; color: #2B2622; cursor: pointer; }
+  #sa-{{ section.id }} .sa__tabs button[aria-selected="true"][data-sa-tab="c"] { border-color: var(--sa-ok); background: var(--sa-ok-bg); color: var(--sa-ok); }
+  #sa-{{ section.id }} .sa__tabs button[aria-selected="true"][data-sa-tab="r"] { border-color: var(--sa-accent); background: #FCEBDD; color: var(--sa-accent); }
+  #sa-{{ section.id }} .sa__ck { display: flex; gap: 10px; align-items: flex-start; padding: 10px 0; border-bottom: 1px solid var(--sa-line); cursor: pointer; }
+  #sa-{{ section.id }} .sa__ck input { width: 22px; height: 22px; margin-top: 1px; flex: none; }
+  #sa-{{ section.id }} .sa__label { display: block; font-weight: bold; font-size: 14px; margin: 12px 0 4px; }
+  #sa-{{ section.id }} textarea, #sa-{{ section.id }} input[type="tel"] { width: 100%; box-sizing: border-box; padding: 10px; border: 1px solid #CFC8BF; border-radius: 6px; font: inherit; }
+  #sa-{{ section.id }} .sa__go { width: 100%; margin-top: 16px; padding: 14px; border: 0; border-radius: 8px; font: inherit; font-weight: bold; color: #fff; background: var(--sa-ok); cursor: pointer; }
+  #sa-{{ section.id }} .sa__go--alt { background: var(--sa-accent); }
+  #sa-{{ section.id }} .sa__go:disabled { opacity: .6; cursor: default; }
+  #sa-{{ section.id }} .sa__msg { padding: 14px; border-radius: 8px; margin-top: 14px; }
+  #sa-{{ section.id }} .sa__msg.is-ok { background: var(--sa-ok-bg); color: var(--sa-ok); font-weight: bold; }
+  #sa-{{ section.id }} .sa__msg.is-bad { background: #FBE9E9; color: #A12C2C; }
+  #sa-{{ section.id }} .sa__foot { text-align: center; color: var(--sa-muted); font-size: 14px; margin-top: 16px; }
+  #sa-{{ section.id }} a { color: var(--sa-accent); }
+  #sa-{{ section.id }} button:focus-visible, #sa-{{ section.id }} input:focus-visible, #sa-{{ section.id }} textarea:focus-visible { outline: 2px solid var(--sa-accent); outline-offset: 2px; }
+</style>
+
+<script>
+  (function () {
+    var root = document.getElementById('sa-{{ section.id }}');
+    if (!root) return;
+    var API = root.getAttribute('data-endpoint') || '';
+    var BUSY = 'Something went wrong on our side. Please try again in a minute, or call us.';
+    var q = new URLSearchParams(window.location.search);
+    var sn = q.get('sn') || '';
+    var startTab = q.get('a') === 'r' ? 'r' : 'c';
+    function el(name) { return root.querySelector('[data-sa="' + name + '"]'); }
+    function show(name, on) { el(name).hidden = !on; }
+
+    // JSONP: the script answers ?callback=fn with fn({...}); no cookies or CORS needed.
+    function call(params, done) {
+      var name = 'saCb' + Date.now() + Math.floor(Math.random() * 1e6);
+      var s = document.createElement('script');
+      var finished = false;
+      function finish(data) {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        try { delete window[name]; } catch (e) { window[name] = undefined; }
+        if (s.parentNode) s.parentNode.removeChild(s);
+        done(data || { ok: false, error: 'BUSY', message: BUSY });
+      }
+      var timer = setTimeout(function () { finish(null); }, 25000);
+      window[name] = function (data) { finish(data); };
+      params.callback = name;
+      s.src = API + '?' + new URLSearchParams(params).toString();
+      s.async = true;
+      s.onerror = function () { finish(null); };
+      document.body.appendChild(s);
+    }
+
+    function message(text, ok) {
+      var m = el('msg');
+      m.textContent = text;
+      m.className = 'sa__msg ' + (ok ? 'is-ok' : 'is-bad');
+      m.hidden = false;
+    }
+    function fail(data) {
+      show('loading', false);
+      var titles = { CANCELLED: 'Appointment cancelled', PAST: 'Appointment passed', CHANGED: 'Your appointment has changed', LIMIT: 'Thank you', BUSY: 'Something went wrong' };
+      el('error-title').textContent = titles[data.error] || 'Appointment not found';
+      el('error-text').textContent = data.message || BUSY;
+      show('error', true);
+    }
+    function tab(t) {
+      root.querySelectorAll('[data-sa-tab]').forEach(function (b) { b.setAttribute('aria-selected', b.getAttribute('data-sa-tab') === t ? 'true' : 'false'); });
+      root.querySelectorAll('[data-sa-panel]').forEach(function (p) { p.hidden = p.getAttribute('data-sa-panel') !== t; });
+    }
+    root.querySelectorAll('[data-sa-tab]').forEach(function (b) {
+      b.addEventListener('click', function () { tab(b.getAttribute('data-sa-tab')); });
+    });
+    root.querySelectorAll('[data-sa-send]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var type = b.getAttribute('data-sa-send');
+        el('msg').hidden = true;
+        b.disabled = true;
+        call({
+          api: 'submit', sn: sn, type: type,
+          home: el('home').checked ? '1' : '', clear: el('clear').checked ? '1' : '', off: el('off').checked ? '1' : '',
+          preferred: el('pref').value, phone: el('phone').value, note: el('note').value
+        }, function (res) {
+          b.disabled = false;
+          message(res.message || BUSY, !!res.ok);
+          if (res.ok) show('forms', false);
+        });
+      });
+    });
+
+    if (!sn || !API) { fail({ error: 'INVALID', message: 'We could not find this appointment. Please use the button in your most recent email from us, or call us.' }); return; }
+    call({ api: 'ctx', sn: sn }, function (d) {
+      if (!d.ok) { fail(d); return; }
+      show('loading', false);
+      el('name').textContent = d.customerName || '';
+      el('date').textContent = d.dateText || '';
+      el('window').textContent = d.windowText || '';
+      el('address').textContent = d.address || '';
+      if (d.test) {
+        el('test').textContent = d.sample ? 'TEST - sample page, nothing is saved.' : 'TEST - answers are saved in test mode only.';
+        show('test', true);
+      }
+      if (d.answered) {
+        el('answered').textContent = d.answered === 'CONFIRMED'
+          ? '✓ You confirmed this appointment. Thank you! You can still ask for a different time below.'
+          : 'You asked for a different time. Our service team will contact you. You can send another note below.';
+        show('answered', true);
+      }
+      tab(startTab);
+      show('main', true);
+    });
+  })();
+</script>
+
+{% schema %}
+{
+  "name": "Service appointment",
+  "tag": "section",
+  "class": "section",
+  "settings": [
+    {
+      "type": "text",
+      "id": "endpoint",
+      "label": "Task Mapping web app URL (/exec)",
+      "default": "https://script.google.com/macros/s/AKfycbyjf4IoNxKm32bG6M83GQqsJZ252-3265p_C3UfHSW8Xizr826gVr873GGpKK08OFxY/exec"
+    },
+    { "type": "text", "id": "phone_text", "label": "Service phone (shown)", "default": "289-624-2929 Ext 1" },
+    { "type": "text", "id": "phone_tel", "label": "Service phone (dialled)", "default": "+12896242929,1" }
+  ]
+}
+{% endschema %}

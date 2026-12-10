@@ -47,6 +47,10 @@ const TMV3_SN = Object.freeze({
   // Blank = Script Property TMV3_SN_WEB_APP_URL, then the current deployment's URL. With no web app the
   // buttons fall back to a pre-filled email to REPLY_TO, and with neither they are left out.
   WEB_APP_URL: 'https://script.google.com/macros/s/AKfycbyjf4IoNxKm32bG6M83GQqsJZ252-3265p_C3UfHSW8Xizr826gVr873GGpKK08OFxY/exec',
+  // The page customers see when they press a button: a page on our own website that talks to this
+  // script in the background, so customers never see a script.google.com address. Leave '' to send
+  // customers to the script's own page (WEB_APP_URL) instead. Needs WEB_APP_URL as well.
+  PUBLIC_PAGE_URL: 'https://classicfireplace.ca/pages/appointment',
   CONFIRM_CHECKLIST_REQUIRED: true, // the customer must tick all three readiness items to confirm
 
   // ===== What gets sent =====
@@ -1100,8 +1104,14 @@ function tmv3_sn_webAppUrlSource_() {
   return { url: '', source: cfg ? 'WEB_APP_URL is not a /exec web app URL: ' + cfg : 'not found' };
 }
 /** {confirm, reschedule, via:'page'|'email'} for one appointment, or null when there is no way to answer. */
+function tmv3_sn_publicPageUrl_() {
+  const u = tmv3_sn_clean_(TMV3_SN.PUBLIC_PAGE_URL);
+  return /^https:\/\/[a-z0-9.-]+\.[a-z]{2,}\/[^?#\s]*$/i.test(u) ? u : '';
+}
 function tmv3_sn_responseLinks_(orderId, appt) {
-  const url = tmv3_sn_webAppUrl_();
+  const execUrl = tmv3_sn_webAppUrl_();
+  // The website page needs the script behind it, so it is used only when the script's URL is known.
+  const url = execUrl ? (tmv3_sn_publicPageUrl_() || execUrl) : '';
   if (url) {
     const t = encodeURIComponent(tmv3_sn_token_(orderId, appt.key));
     return { via: 'page', confirm: url + '?sn=' + t + '&a=c', reschedule: url + '?sn=' + t + '&a=r' };
@@ -1588,6 +1598,7 @@ function doGet(e) {
   const p = (e && e.parameter) || {};
   try {
     if (p.ping) return HtmlService.createHtmlOutput('<p style="font-family:Arial,sans-serif;padding:24px;">Service response page is running.</p>');
+    if (p.api) return tmv3_sn_api_(p);
     if (p.sn) return tmv3_serviceResponsePage_(p);
     return HtmlService.createHtmlOutput('<p style="font-family:Arial,sans-serif;padding:24px;">Classic Fireplace &amp; BBQ Store</p>')
       .setTitle('Classic Fireplace & BBQ Store');
@@ -1628,6 +1639,45 @@ function tmv3_sn_responseContext_(token) {
   if (tmv3_sn_apptStarted_(state.appt, tmv3_sn_nowWall_())) return { error: 'PAST' };
   const r = tmv3_sn_readJson_(props, tmv3_sn_responseKey_(t.orderId, t.tag));
   return { tag: t.tag, orderId: t.orderId, state: state, appt: state.appt, response: r && r.apptKey === state.appt.key ? r : null, previous: r };
+}
+
+/**
+ * Background API for the response page on our website (PUBLIC_PAGE_URL), answered as JSONP so the page can
+ * call it from classicfireplace.ca: ?api=ctx&sn=TOKEN&callback=fn reads the appointment;
+ * ?api=submit&sn=TOKEN&type=CONFIRMED|RESCHEDULE&home=1&clear=1&off=1&preferred=&phone=&note=&callback=fn records
+ * an answer through tmv3_serviceResponseSubmit (same checks, limits and records as the script's own page).
+ * Opening an email link never records anything: only the page's button calls api=submit.
+ */
+function tmv3_sn_api_(p) {
+  const cb = String(p.callback || '');
+  const reply = function(obj) {
+    // Plain ASCII only, so the reply reads the same whatever character set the browser assumes; no raw "<".
+    const json = JSON.stringify(obj).replace(/[<\u007f-\uffff]/g, function(c) { return '\\u' + ('000' + c.charCodeAt(0).toString(16)).slice(-4); });
+    if (/^[A-Za-z_$][\w$]{0,60}$/.test(cb)) {
+      return ContentService.createTextOutput('/**/' + cb + '(' + json + ');').setMimeType(ContentService.MimeType.JAVASCRIPT);
+    }
+    return ContentService.createTextOutput(json).setMimeType(ContentService.MimeType.JSON);
+  };
+  const busy = { ok: false, error: 'BUSY', message: TMV3_SN_PAGE_MESSAGES.BUSY };
+  try {
+    if (p.api === 'ctx') {
+      const ctx = tmv3_sn_responseContext_(String(p.sn || ''));
+      if (ctx.error) return reply({ ok: false, error: ctx.error, message: TMV3_SN_PAGE_MESSAGES[ctx.error] || TMV3_SN_PAGE_MESSAGES.BUSY });
+      const a = ctx.appt;
+      return reply({ ok: true, test: !!ctx.tag, sample: !!ctx.sample, customerName: a.customerName, dateText: a.dateText,
+        windowText: a.windowText, address: a.address, answered: ctx.response ? ctx.response.type : '',
+        checklistRequired: TMV3_SN.CONFIRM_CHECKLIST_REQUIRED !== false, phoneText: TMV3_SN.PHONE_TEXT, phoneTel: TMV3_SN.PHONE_TEL });
+    }
+    if (p.api === 'submit') {
+      const yes = function(v) { return v === '1' || v === 'true'; };
+      return reply(tmv3_serviceResponseSubmit(String(p.sn || ''), { type: p.type === 'RESCHEDULE' ? 'RESCHEDULE' : 'CONFIRMED',
+        home: yes(p.home), clear: yes(p.clear), off: yes(p.off), preferred: p.preferred || '', phone: p.phone || '', note: p.note || '' }));
+    }
+    return reply({ ok: false, error: 'INVALID', message: TMV3_SN_PAGE_MESSAGES.INVALID });
+  } catch (err) {
+    console.error('Service response API failed: ' + (err && err.stack || err));
+    return reply(busy);
+  }
 }
 
 function tmv3_serviceResponsePage_(p) {

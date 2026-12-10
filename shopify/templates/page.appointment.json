@@ -1,0 +1,11 @@
+{
+  "sections": {
+    "main": {
+      "type": "service-appointment",
+      "settings": {
+        "endpoint": "https://script.google.com/macros/s/AKfycbyjf4IoNxKm32bG6M83GQqsJZ252-3265p_C3UfHSW8Xizr826gVr873GGpKK08OFxY/exec"
+      }
+    }
+  },
+  "order": ["main"]
+}
