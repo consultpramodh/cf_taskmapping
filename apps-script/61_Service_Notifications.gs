@@ -1313,6 +1313,17 @@ function tmv3_sn_taskFieldNames_() {
   const n = (TMV3.OPERATIONS && TMV3.OPERATIONS.serviceNotificationTaskFieldNames) || [];
   return { status: n[0] || '', note: n[1] || '' };
 }
+// Names what is missing when 00_Configuration.gs / 10_Shared_Core.gs in Apps Script predate the Task-field lane.
+function tmv3_sn_sharedFilesStale_() {
+  const out = [], names = tmv3_sn_taskFieldNames_();
+  if (!names.status || !names.note) {
+    out.push('00_Configuration.gs in Apps Script is the old version: TMV3.OPERATIONS.serviceNotificationTaskFieldNames is not set. Paste the updated 00_Configuration.gs.');
+  }
+  if (typeof tmv3_operationPatchServiceNotificationFields_ !== 'function') {
+    out.push('10_Shared_Core.gs in Apps Script is the old version: tmv3_operationPatchServiceNotificationFields_ is missing. Paste the updated 10_Shared_Core.gs.');
+  }
+  return out;
+}
 function tmv3_sn_when_(iso) {
   const d = new Date(iso);
   if (!isFinite(d.getTime())) return '';
@@ -1946,6 +1957,8 @@ function tmv3_inspectServiceTaskFields(workOrderId) {
   const orderId = tmv3_sn_testOrderId_(workOrderId), names = tmv3_sn_taskFieldNames_();
   const taskIds = tmv3_sn_taskIdsForOrder_(orderId);
   const r = { workOrderId: orderId, lookingFor: [names.status, names.note], mode: tmv3_sn_taskFieldsMode_(), tasks: [] };
+  const stale = tmv3_sn_sharedFilesStale_();
+  if (stale.length) r.setupProblem = stale.join(' ');
   taskIds.forEach(function(t) {
     const raw = tmv3_rawTaskById_(t);
     const fields = tmv3_infoCustomFieldsRaw_(raw).map(function(f) {
@@ -1967,6 +1980,8 @@ function tmv3_syncServiceTaskFieldsNow() {
   if (tmv3_sn_taskFieldsMode_() === 'OFF') {
     throw new Error("TASK_FIELDS_MODE is 'OFF'. Set it to 'TEST_WORK_ORDER_ONLY' at the top of 61_Service_Notifications.gs to try it on TEST_WORK_ORDER_ID.");
   }
+  const stale = tmv3_sn_sharedFilesStale_();
+  if (stale.length) throw new Error(stale.join(' '));
   const lock = LockService.getUserLock();
   if (!lock.tryLock(10000)) throw new Error('The Service notifications run is busy; try again in a minute.');
   try {
