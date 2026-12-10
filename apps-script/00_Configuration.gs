@@ -208,6 +208,11 @@ const TMV3 = Object.freeze({
     taskFirstCanaryExpectedContactId: 56760,
     automationWritesEnabled: false,
     autoMaxWritesPerRun: 1,
+    // Service notifications (61_Service_Notifications.gs): the customer's answer on the Service Task.
+    // This lane may change ONLY these Task custom fields; every other field is echoed back and verified
+    // unchanged after the write. File 61's TASK_FIELDS_MODE decides whether it is used at all.
+    serviceNotificationTaskFieldsEnabled: true,
+    serviceNotificationTaskFieldNames: ['Customer Confirmation', 'Customer Confirmation Note'],
     canaryEventId: '2g1s53ho1qf09d19vsep0p3v0h@google.com',
     canaryVertical: 'PreInspection',
     canaryDate: '2026-09-30',

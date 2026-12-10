@@ -35,6 +35,15 @@ How it runs:
 - Ships with `SEND_ENABLED: false` and `TEST_MODE: true`; in test mode every customer and office email goes to the test recipient.
 - New editor functions: `tmv3_setupServiceNotifications`, `tmv3_sendServiceNotificationSamples`, `tmv3_sendServiceDigestNow`, `tmv3_sendServiceCallListNow`, `tmv3_sendServiceRemindersNow`, `tmv3_showServiceNotificationState`, `tmv3_clearServiceNotificationTestState`.
 
-Test: `node tests/service-notifications.test.js`. Not deployed.
+Customer's answer on the Service Task (owner-approved; the first Striven write from file 61):
+- File 61 sets two Task custom fields: "Customer Confirmation" (Awaiting customer answer / Confirmed - home and ready / Wants a different time) and "Customer Confirmation Note". A Striven admin creates them as text fields on the Service task type.
+- Updated each run. After an appointment change the fields go back to "Awaiting".
+- The write goes through the new shared-core lane `tmv3_operationPatchServiceNotificationFields_`. It does a fresh read, echoes every other field unchanged, sends only `Id` and `InfoCustomFields`, and reads the Task back. A mismatch stops all such writes and alerts the office.
+- Never touches fields 854/852/853/860.
+- New shared config: `TMV3.OPERATIONS.serviceNotificationTaskFieldsEnabled` and `serviceNotificationTaskFieldNames`. New permission `serviceNotificationFields`, accepted only for this action.
+- File 61's `TASK_FIELDS_MODE` is `OFF` by default. `TEST_WORK_ORDER_ONLY` writes only the test Work Order's Tasks, and TEST_MODE caps `ON` to that.
+- New tools: `tmv3_inspectServiceTaskFields` (read-only), `tmv3_syncServiceTaskFieldsNow`, `tmv3_resumeServiceTaskFieldWrites`.
+
+Tests: `node tests/service-notifications.test.js` and `node tests/service-task-fields.test.js`. The second runs the real shared-core lane against a simulated Striven Task. Not deployed.
 
 Imported 2026-11-10 live source capture as migration baseline. Not tested as a release; no Apps Script change or deployment.

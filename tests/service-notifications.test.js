@@ -35,7 +35,7 @@ function load(over) {
   vm.createContext(ctx);
   vm.runInContext(fs.readFileSync(dir + '00_Configuration.gs', 'utf8'), ctx);
   let src = fs.readFileSync(dir + '61_Service_Notifications.gs', 'utf8');
-  over = Object.assign({ APPOINTMENT_SOURCE: "'TASK_AND_WORK_ORDER'" }, over || {});
+  over = Object.assign({ APPOINTMENT_SOURCE: "'TASK_AND_WORK_ORDER'", WEB_APP_URL: "''" }, over || {});
   if (over && over.__raw) { src = over.__raw(src); over = Object.assign({}, over); delete over.__raw; }
   for (const [k, v] of Object.entries(over || {})) src = src.replace(new RegExp(`(\\n  ${k}: )[^,\\n]+`), `$1${v}`);
   vm.runInContext(src, ctx, { filename: '61_Service_Notifications.gs' });

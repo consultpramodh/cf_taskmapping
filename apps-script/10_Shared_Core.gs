@@ -13652,6 +13652,14 @@ function tmv3_operationWritesEnabled_(scope) {
       Number(policy.taskFirstProductionMaxWritesPerRun) === 1;
   }
 
+  // Service notifications: two named Task custom fields only (see tmv3_operationPatchServiceNotificationFields_).
+  if (mode === 'servicenotificationfields') {
+    return TMV3.MODE === 'PRODUCTION_WRITE' &&
+      policy.serviceNotificationTaskFieldsEnabled === true &&
+      Array.isArray(policy.serviceNotificationTaskFieldNames) &&
+      policy.serviceNotificationTaskFieldNames.length > 0;
+  }
+
   if (mode === 'taskfirstcanary19083') {
     return TMV3.MODE === 'CANARY_WRITE' &&
       policy.taskFirstCanaryEnabled === true &&
@@ -13688,6 +13696,9 @@ function tmv3_assertOperationWrite_(scope, action) {
   if ((normalizedScope === 'taskfirstproduction' || normalizedScope === 'taskfirstcanary19083') &&
       action !== 'TASK_RELATIONSHIP_REPAIR' && action !== 'TASK_RELATIONSHIP_PATCH') {
     throw new Error('RELATIONSHIP_ONLY_SCOPE: Task-first permission cannot authorize this action.');
+  }
+  if ((normalizedScope === 'servicenotificationfields') !== (action === 'SERVICE_NOTIFICATION_FIELD_PATCH')) {
+    throw new Error('SERVICE_NOTIFICATION_FIELDS_SCOPE: this permission only sets the customer-confirmation Task fields.');
   }
 }
 
@@ -14547,6 +14558,95 @@ function tmv3_operationPatchTask_(taskId, payload, scope) {
     payload: safe,
     readback: readback
   };
+}
+
+/**
+ * Service notifications lane (61_Service_Notifications.gs): set the customer-confirmation text fields
+ * on one Service Task. desiredByName: { 'Customer Confirmation': '...', 'Customer Confirmation Note': '...' }.
+ *
+ * Only the custom fields named in TMV3.OPERATIONS.serviceNotificationTaskFieldNames may change. The
+ * Task's current custom fields are read fresh, echoed back unchanged except for those, and read back
+ * after the PATCH: if any other field differs, or the new values did not save, it throws
+ * SERVICE_NOTIFICATION_FIELD_READBACK_MISMATCH with the before/after values. No dates, people,
+ * location, title, description or relationships are ever sent. Inspector-owned fields 854/852/853/860
+ * stop the write.
+ */
+function tmv3_operationPatchServiceNotificationFields_(taskId, desiredByName) {
+  tmv3_assertOperationWrite_('serviceNotificationFields', 'SERVICE_NOTIFICATION_FIELD_PATCH');
+  const id = Number(taskId || 0);
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error('SERVICE_NOTIFICATION_FIELD_TASK_ID_REQUIRED');
+  const allowed = (tmv3_operationPolicy_().serviceNotificationTaskFieldNames || []).map(tmv3_norm_);
+  const desired = {};
+  Object.keys(desiredByName || {}).forEach(function(name) {
+    const key = tmv3_norm_(name);
+    if (!key || allowed.indexOf(key) < 0) throw new Error('SERVICE_NOTIFICATION_FIELD_NOT_ALLOWED: ' + name);
+    const raw = desiredByName[name];
+    const value = raw === null || raw === undefined ? '' : String(raw);
+    if (value.length > 1000) throw new Error('SERVICE_NOTIFICATION_FIELD_VALUE_TOO_LONG: ' + name);
+    desired[key] = value;
+  });
+  if (!Object.keys(desired).length) throw new Error('SERVICE_NOTIFICATION_FIELD_NOTHING_REQUESTED');
+
+  const nameOf = function(f) { return tmv3_norm_(tmv3_first_(f || {}, ['name', 'Name', 'label', 'Label'])); };
+  const valueOf = function(f) { return tmv3_clean_(tmv3_fieldValue_(f)); };
+  const snapshot = function(f) {
+    const v = f.value !== undefined ? f.value : f.Value;
+    const t = f.valueText !== undefined ? f.valueText : f.ValueText;
+    return JSON.stringify([tmv3_clean_(v), tmv3_clean_(t)]);
+  };
+  const protectedIds = [854, 852, 853, 860];
+
+  const before = tmv3_rawTaskById_(id);
+  if (Number(tmv3_first_(before, ['id', 'Id']) || 0) !== id) throw new Error('SERVICE_NOTIFICATION_FIELD_TASK_READ_MISMATCH');
+  const fields = tmv3_infoCustomFieldsRaw_(before);
+  if (fields.some(function(f) { return protectedIds.indexOf(tmv3_fieldId_(f)) >= 0; })) {
+    throw new Error('SERVICE_NOTIFICATION_FIELD_PROTECTED_FIELDS_ON_TASK');
+  }
+  const missing = Object.keys(desired).filter(function(k) {
+    return fields.filter(function(f) { return nameOf(f) === k; }).length !== 1;
+  });
+  if (missing.length) return { status: 'FIELD_NOT_ON_TASK', taskId: id, missing: missing };
+  const changes = Object.keys(desired).filter(function(k) {
+    return valueOf(fields.filter(function(f) { return nameOf(f) === k; })[0]) !== tmv3_clean_(desired[k]);
+  });
+  if (!changes.length) return { status: 'NOT_NEEDED', taskId: id };
+
+  const payload = {
+    Id: id,
+    InfoCustomFields: fields.map(function(f) {
+      const copy = JSON.parse(JSON.stringify(f));
+      if (Object.prototype.hasOwnProperty.call(desired, nameOf(f))) tmv3_setExistingFieldValue_(copy, desired[nameOf(f)]);
+      return copy;
+    })
+  };
+  const safe = tmv3_safeTaskPatchPayload_(payload, id);
+  if (Object.keys(safe).sort().join(',') !== 'Id,InfoCustomFields') throw new Error('SERVICE_NOTIFICATION_FIELD_PAYLOAD_SHAPE');
+
+  tmv3_fetchJson_(
+    TMV3.API_BASE + '/v2/tasks/' + encodeURIComponent(id),
+    { method: 'patch', contentType: 'application/json', payload: JSON.stringify(safe) }
+  );
+
+  const afterFields = tmv3_infoCustomFieldsRaw_(tmv3_rawTaskById_(id));
+  const problems = [];
+  fields.forEach(function(f) {
+    const fid = tmv3_fieldId_(f), key = nameOf(f);
+    const a = afterFields.filter(function(x) { return tmv3_fieldId_(x) === fid; })[0];
+    const label = tmv3_first_(f, ['name', 'Name']) || ('field ' + fid);
+    if (!a) problems.push(label + ' missing after write');
+    else if (Object.prototype.hasOwnProperty.call(desired, key)) {
+      if (valueOf(a) !== tmv3_clean_(desired[key])) problems.push(label + ' did not save');
+    } else if (snapshot(a) !== snapshot(f)) {
+      problems.push(label + ' changed from ' + snapshot(f) + ' to ' + snapshot(a));
+    }
+  });
+  if (afterFields.length !== fields.length) problems.push('custom field count ' + fields.length + ' -> ' + afterFields.length);
+  if (problems.length) {
+    const err = new Error('SERVICE_NOTIFICATION_FIELD_READBACK_MISMATCH Task ' + id + ': ' + problems.join('; '));
+    err.beforeFields = fields;
+    throw err;
+  }
+  return { status: 'PATCHED_AND_VERIFIED', taskId: id, changed: changes };
 }
 
 function tmv3_operationAssignmentRequest_(taskId, assignment, method, scope) {
