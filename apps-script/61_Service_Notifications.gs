@@ -31,7 +31,7 @@ const TMV3_SN = Object.freeze({
   TEST_MODE: true,
   TEST_RECIPIENT: '',               // blank = TMV3.OPERATIONS.verticalFailureAlertEmail
   // Work Order used when the test functions are run from the editor's Run button (it cannot pass a value).
-  TEST_WORK_ORDER_ID: '29095',
+  TEST_WORK_ORDER_ID: '28656',
   // Go-live cut-off, 'yyyy-MM-dd': only appointments on or after this date are emailed, so customers the
   // office already confirmed by hand are not confirmed twice. Blank = no cut-off.
   GO_LIVE_DATE: '',
