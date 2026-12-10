@@ -31,7 +31,7 @@ const TMV3_SN = Object.freeze({
   TEST_MODE: true,
   TEST_RECIPIENT: '',               // blank = TMV3.OPERATIONS.verticalFailureAlertEmail
   // Work Order used when the test functions are run from the editor's Run button (it cannot pass a value).
-  TEST_WORK_ORDER_ID: '28656',
+  TEST_WORK_ORDER_ID: '28790',
   // Go-live cut-off, 'yyyy-MM-dd': only appointments on or after this date are emailed, so customers the
   // office already confirmed by hand are not confirmed twice. Blank = no cut-off.
   GO_LIVE_DATE: '',
@@ -885,7 +885,9 @@ function tmv3_sn_evaluate_(orderId, taskIds, nowWall, options) {
   if (!/^\d+$/.test(contactId)) return Object.assign(base, { status: 'ORDER_CONTACT_MISSING' });
   const contact = tmv3_sn_getContact_(contactId, customerId);
   if (!contact.verified) return Object.assign(base, { status: 'CONTACT_NOT_OWNED_BY_CUSTOMER' });
-  if (!/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/.test(contact.email)) return Object.assign(base, { status: 'CONTACT_EMAIL_MISSING' });
+  const noEmail = !/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/.test(contact.email);
+  // Only the single-order test in TEST_MODE goes on without an email; every email it sends goes to the tester.
+  if (noEmail && !options.allowMissingEmail) return Object.assign(base, { status: 'CONTACT_EMAIL_MISSING' });
   const customerName = contact.name || tmv3_sn_clean_(tmv3_sn_first_(customer, ['name', 'Name']));
   if (!customerName) return Object.assign(base, { status: 'CUSTOMER_NAME_MISSING' });
   // The order only carries ShipToLocation {Id, Name}; the address comes from the location itself.
@@ -902,7 +904,8 @@ function tmv3_sn_evaluate_(orderId, taskIds, nowWall, options) {
     }
     if (!address) return Object.assign(base, { status: 'SHIP_TO_LOCATION_NOT_FOUND', locationId: locationId });
   }
-  return Object.assign(base, appt, { status: 'READY', email: contact.email, customerName: customerName, address: address,
+  return Object.assign(base, appt, { status: 'READY', email: noEmail ? '' : contact.email, contactEmailMissing: noEmail || undefined,
+    customerName: customerName, address: address,
     workOrderUrl: tmv3_sn_orderDocumentLink_(order) });
 }
 
@@ -1883,7 +1886,7 @@ function tmv3_sendServiceNotificationTest(workOrderId) {
   const nowWall = tmv3_sn_nowWall_();
   const candidate = tmv3_sn_candidates_().filter(function(c) { return c.orderId === orderId; })[0];
   const taskIds = candidate ? candidate.taskIds : tmv3_sn_taskIdsForOrder_(orderId);
-  const ev = tmv3_sn_evaluate_(orderId, taskIds, nowWall, { allowPast: true, ignoreGoLive: true });
+  const ev = tmv3_sn_evaluate_(orderId, taskIds, nowWall, { allowPast: true, ignoreGoLive: true, allowMissingEmail: tmv3_sn_testing_() });
   const label = tmv3_sn_label_(ev.orderNumber, orderId);
   let saved = false;
   if (ev.status === 'READY') {
@@ -1904,7 +1907,8 @@ function tmv3_sendServiceNotificationTest(workOrderId) {
       links = url ? { via: 'page', confirm: url + '?sn=SAMPLE&a=c', reschedule: url + '?sn=SAMPLE&a=r' } : null;
     }
     const email = tmv3_sn_renderNotice_('CONFIRMATION', appt, { links: links, today: nowWall.date });
-    const note = 'TEST - single Work Order check. Live mode would send this to: ' + ev.email + ' | ' + label +
+    const note = 'TEST - single Work Order check. Live mode would send this to: ' +
+      (ev.contactEmailMissing ? '(nobody: the Work Order contact has no email, so live mode would hold this order)' : ev.email) + ' | ' + label +
       ' | Tasks ' + taskIds.join(', ') + ' | Date/time from: ' + (ev.source === 'TASK' ? 'Service Task' : 'Task + Work Order') +
       (ev.inPast ? ' | NOTE: appointment time has passed; a scheduled run would not send this' : '') +
       (TMV3_SN.GO_LIVE_DATE && ev.date < TMV3_SN.GO_LIVE_DATE ? ' | NOTE: before GO_LIVE_DATE; a scheduled run would not send this' : '') +

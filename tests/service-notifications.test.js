@@ -673,4 +673,19 @@ const tokenOf = url => decodeURIComponent(url.match(/sn=([^&]+)/)[1]);
   s2.ctx.tmv3_ss_ = () => { throw new Error('Service Spreadsheets timed out'); };
   assert.strictEqual(s2.ctx.tmv3_sn_run_(true).sent, 1);
 }
+{ // contact without email: the single-order test still runs in TEST_MODE (to the tester); live mode and the sweep hold it
+  const t = scenario({ WEB_APP_URL: WEB });
+  t.world.contacts[888].Email = '';
+  const r = t.ctx.tmv3_sendServiceNotificationTest(30123);
+  assert.strictEqual(r.status, 'READY'); assert.strictEqual(r.savedTestState, true); assert.strictEqual(r.intended, '');
+  assert.ok(t.sent[0].body.includes('the Work Order contact has no email, so live mode would hold this order'));
+  assert.ok(t.sent[0].htmlBody.includes('?sn='), 'buttons present');
+  const live = scenario({ TEST_MODE: 'false', WEB_APP_URL: WEB });
+  live.world.contacts[888].Email = '';
+  assert.strictEqual(live.ctx.tmv3_sendServiceNotificationTest(30123).status, 'CONTACT_EMAIL_MISSING');
+  const sweep = scenario({ SEND_ENABLED: 'true' });
+  sweep.world.contacts[888].Email = '';
+  const sr = sweep.ctx.tmv3_sn_run_(true);
+  assert.strictEqual(sr.sent, 0); assert.strictEqual(sr.items[0].status, 'CONTACT_EMAIL_MISSING');
+}
 console.log('ALL PASS');
