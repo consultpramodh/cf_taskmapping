@@ -57,20 +57,15 @@ const TMV3_SN = Object.freeze({
   SEND_CALL_LIST: true,
   SEND_DIGEST: true,
 
-  // ===== Customer's answer on the Service Task (the only Striven write from this file) =====
-  // Writes the Task custom fields named in TMV3.OPERATIONS.serviceNotificationTaskFieldNames
-  // ("Customer Confirmation", "Customer Confirmation Note"; a Striven admin creates them as text fields
-  // on the Service task type). Every other Task field is verified unchanged after each write.
+  // ===== Customer's answer in the Work Order's Internal Notes (the only Striven write from this file) =====
+  // Each answer (confirmed / wants a different time) becomes one new line at the TOP of the Service Work Order's
+  // Internal Notes; the existing notes stay below it. Striven only allows a full-order update, so the whole order
+  // is sent back as read and checked line by line afterwards; any other change stops all such writes.
   //   'OFF'                   never write
-  //   'TEST_WORK_ORDER_ONLY'  only the Tasks of TEST_WORK_ORDER_ID (also the most allowed while TEST_MODE is on)
+  //   'TEST_WORK_ORDER_ONLY'  only TEST_WORK_ORDER_ID (also the most allowed while TEST_MODE is on)
   //   'ON'                    every notified appointment (live mode)
-  TASK_FIELDS_MODE: 'OFF',
-  MAX_TASK_WRITES_PER_RUN: 10,       // Tasks per run; each costs about 3 Striven calls
-  TASK_FIELD_TEXT: Object.freeze({
-    awaiting: 'Awaiting customer answer',
-    confirmed: 'Confirmed - home and ready',
-    reschedule: 'Wants a different time'
-  }),
+  ORDER_NOTES_MODE: 'OFF',
+  MAX_NOTE_WRITES_PER_RUN: 5,        // Work Orders per run; each costs 3 Striven calls
 
   // ===== Schedule (Toronto time) =====
   TRIGGER_MINUTES: 30,
@@ -156,7 +151,7 @@ const TMV3_SN = Object.freeze({
   STATE_PREFIX: 'TMV3_SN_S_',       // per-order state (TEST_ inserted in test mode)
   RESPONSE_PREFIX: 'TMV3_SN_R_',    // customer responses, written only by the response page
   JOB_PREFIX: 'TMV3_SN_J_',         // last day each daily job ran
-  TASK_WRITE_HALT_PROPERTY: 'TMV3_SN_TASK_WRITE_HALT',   // set when a Task readback check fails
+  NOTES_WRITE_HALT_PROPERTY: 'TMV3_SN_NOTES_WRITE_HALT', // set when a Work Order readback check fails
   SECRET_PROPERTY: 'TMV3_SN_LINK_SECRET',
   WEB_APP_URL_PROPERTY: 'TMV3_SN_WEB_APP_URL',
   // Spreadsheet for the two tabs below. Blank = the Task Mapping spreadsheet. If that large spreadsheet keeps
@@ -1308,19 +1303,15 @@ function tmv3_sn_cleanup_(props, nowWall) {
   return removed;
 }
 
-// ---------- the customer's answer on the Service Task ----------
-function tmv3_sn_taskFieldNames_() {
-  const n = (TMV3.OPERATIONS && TMV3.OPERATIONS.serviceNotificationTaskFieldNames) || [];
-  return { status: n[0] || '', note: n[1] || '' };
-}
-// Names what is missing when 00_Configuration.gs / 10_Shared_Core.gs in Apps Script predate the Task-field lane.
+// ---------- the customer's answer in the Work Order's Internal Notes ----------
+// Names what is missing when 00_Configuration.gs / 10_Shared_Core.gs in Apps Script predate the notes lane.
 function tmv3_sn_sharedFilesStale_() {
-  const out = [], names = tmv3_sn_taskFieldNames_();
-  if (!names.status || !names.note) {
-    out.push('00_Configuration.gs in Apps Script is the old version: TMV3.OPERATIONS.serviceNotificationTaskFieldNames is not set. Paste the updated 00_Configuration.gs.');
+  const out = [];
+  if (!TMV3.OPERATIONS || TMV3.OPERATIONS.serviceNotificationOrderNotesEnabled === undefined) {
+    out.push('00_Configuration.gs in Apps Script is the old version: TMV3.OPERATIONS.serviceNotificationOrderNotesEnabled is not set. Paste the updated 00_Configuration.gs.');
   }
-  if (typeof tmv3_operationPatchServiceNotificationFields_ !== 'function') {
-    out.push('10_Shared_Core.gs in Apps Script is the old version: tmv3_operationPatchServiceNotificationFields_ is missing. Paste the updated 10_Shared_Core.gs.');
+  if (typeof tmv3_operationPrependServiceOrderInternalNote_ !== 'function') {
+    out.push('10_Shared_Core.gs in Apps Script is the old version: tmv3_operationPrependServiceOrderInternalNote_ is missing. Paste the updated 10_Shared_Core.gs.');
   }
   return out;
 }
@@ -1330,86 +1321,85 @@ function tmv3_sn_when_(iso) {
   return tmv3_sn_shortDate_(Utilities.formatDate(d, TMV3_TIMEZONE, 'yyyy-MM-dd')) + ' ' +
     tmv3_sn_formatMinutes_(+Utilities.formatDate(d, TMV3_TIMEZONE, 'H') * 60 + +Utilities.formatDate(d, TMV3_TIMEZONE, 'm'));
 }
-/** What the Task should say for this appointment: {status, note}. */
-function tmv3_sn_taskFieldValues_(state, response) {
-  const T = TMV3_SN.TASK_FIELD_TEXT, a = state.appt, appt = tmv3_sn_apptText_(a);
-  if (response && response.type === 'CONFIRMED') {
-    return { status: T.confirmed, note: 'Customer confirmed ' + tmv3_sn_when_(response.at) + ' for ' + appt +
-      ' (someone 18+ home, area clear, fireplace off 6h).' };
+/** The Internal Notes line for a customer's answer, or '' when there is nothing to record. */
+function tmv3_sn_noteLine_(state, response) {
+  if (!response || !state || !state.appt) return '';
+  const appt = tmv3_sn_apptText_(state.appt), when = tmv3_sn_when_(response.at);
+  if (response.type === 'CONFIRMED') {
+    return when + ' - CUSTOMER CONFIRMED (appointment email): home and ready for ' + appt +
+      '. Someone 18+ home, area clear, fireplace off 6 hours.';
   }
-  if (response && response.type === 'RESCHEDULE') {
-    return { status: T.reschedule, note: ('Customer asked ' + tmv3_sn_when_(response.at) + ' for a time other than ' + appt + '.' +
+  if (response.type === 'RESCHEDULE') {
+    return (when + ' - CUSTOMER WANTS A DIFFERENT TIME (appointment email) than ' + appt + '.' +
       (response.preferred ? ' Prefers: ' + response.preferred + '.' : '') + (response.phone ? ' Phone: ' + response.phone + '.' : '') +
-      (response.note ? ' Note: ' + response.note : '')).slice(0, 1000) };
+      (response.note ? ' Note: ' + response.note : '')).replace(/\s+/g, ' ').slice(0, 1000);
   }
-  const told = tmv3_sn_lastToldAt_(state, a.key);
-  const asked = (state.notices || []).filter(function(n) { return n.kind === 'CONFIRM_REMINDER' && n.apptKey === a.key; }).length;
-  return { status: T.awaiting, note: 'Confirmation emailed ' + (told ? tmv3_sn_when_(told) + ' ' : '') + 'for ' + appt + '.' +
-    (asked ? ' "Please confirm" reminder sent.' : '') + ' No answer yet.' };
+  return '';
 }
 /** The mode in force: TEST_MODE caps it at the test Work Order. */
-function tmv3_sn_taskFieldsMode_() {
-  const m = String(TMV3_SN.TASK_FIELDS_MODE || 'OFF').toUpperCase();
+function tmv3_sn_notesMode_() {
+  const m = String(TMV3_SN.ORDER_NOTES_MODE || 'OFF').toUpperCase();
   if (m === 'ON' && tmv3_sn_testing_()) return 'TEST_WORK_ORDER_ONLY';
   return m === 'ON' || m === 'TEST_WORK_ORDER_ONLY' ? m : 'OFF';
 }
 
-/** Brings each notified appointment's Service Task(s) in line with the customer's answer. */
-function tmv3_sn_syncTaskFields_(props, nowWall) {
-  const mode = tmv3_sn_taskFieldsMode_();
+/** Adds each new customer answer to the top of its Work Order's Internal Notes, once. */
+function tmv3_sn_syncOrderNotes_(props, nowWall) {
+  const mode = tmv3_sn_notesMode_();
   const out = { mode: mode, written: 0, notNeeded: 0, deferred: 0, skipped: 0, errors: 0, items: [] };
   if (mode === 'OFF') return out;
-  const halt = props.getProperty(TMV3_SN.TASK_WRITE_HALT_PROPERTY);
+  const halt = props.getProperty(TMV3_SN.NOTES_WRITE_HALT_PROPERTY);
   if (halt) { out.halted = halt; return out; }
-  const names = tmv3_sn_taskFieldNames_();
-  if (!names.status || !names.note) { out.error = 'TMV3.OPERATIONS.serviceNotificationTaskFieldNames needs two names'; return out; }
   const onlyOrder = mode === 'TEST_WORK_ORDER_ONLY' ? tmv3_sn_clean_(TMV3_SN.TEST_WORK_ORDER_ID) : '';
-  let tasksDone = 0, stop = false;
+  let done = 0, stop = false;
   tmv3_sn_upcoming_(props, nowWall).forEach(function(x) {
     if (stop || (onlyOrder && x.orderId !== onlyOrder)) return;
-    const want = tmv3_sn_taskFieldValues_(x.state, x.response);
-    const hash = tmv3_hash_(JSON.stringify([want.status, want.note, x.appt.taskIds || []]));
-    const prev = x.state.taskFields || {};
-    if (prev.hash === hash && (prev.status === 'WRITTEN' || nowWall.ms - Number(prev.checkedMs || 0) < 86400000)) return;
-    const taskIds = (x.appt.taskIds || []).filter(function(t) { return /^\d+$/.test(String(t)); });
-    const item = { orderId: x.orderId, orderNumber: x.appt.orderNumber, taskIds: taskIds, value: want.status };
-    if (!taskIds.length) { item.status = 'NO_TASK_ID'; out.skipped++; out.items.push(item); return; }
-    if (tasksDone + taskIds.length > TMV3_SN.MAX_TASK_WRITES_PER_RUN) { item.status = 'DEFERRED_NEXT_RUN'; out.deferred++; out.items.push(item); return; }
-    const desired = {}; desired[names.status] = want.status; desired[names.note] = want.note;
-    const results = [];
+    const line = tmv3_sn_noteLine_(x.state, x.response);
+    if (!line) return;
+    const key = tmv3_hash_(line);
+    const prev = x.state.orderNote || {};
+    if (prev.key === key && (prev.status === 'WRITTEN' || nowWall.ms - Number(prev.checkedMs || 0) < 86400000)) return;
+    const item = { orderId: x.orderId, orderNumber: x.appt.orderNumber, answer: x.response.type };
+    if (done >= TMV3_SN.MAX_NOTE_WRITES_PER_RUN) { item.status = 'DEFERRED_NEXT_RUN'; out.deferred++; out.items.push(item); return; }
+    done++;
+    let result;
     try {
-      taskIds.forEach(function(t) { tasksDone++; results.push(tmv3_operationPatchServiceNotificationFields_(t, desired)); });
+      result = tmv3_operationPrependServiceOrderInternalNote_(x.orderId, line, {
+        allowedStatusIds: [Number(TMV3_SN.WORK_ORDER.statusId)],
+        onBeforeWrite: function(orderJson) {
+          tmv3_sn_audit_(x.orderId, x.appt.taskIds || [], 'SERVICE_ORDER_NOTE', 'BEFORE_WRITE', { line: line, orderBefore: orderJson.slice(0, 45000) });
+        }
+      });
     } catch (err) {
       stop = true; out.errors++;
       const msg = String(err && err.message || err);
       item.status = 'ERROR'; item.error = msg; out.items.push(item);
-      tmv3_sn_audit_(x.orderId, taskIds, 'SERVICE_TASK_FIELDS', 'ATTENTION',
-        { error: msg, beforeFields: err && err.beforeFields ? JSON.stringify(err.beforeFields).slice(0, 20000) : '' });
+      tmv3_sn_audit_(x.orderId, x.appt.taskIds || [], 'SERVICE_ORDER_NOTE', 'ATTENTION',
+        { error: msg, differences: err && err.differences ? err.differences : [], orderBefore: err && err.beforeOrder ? err.beforeOrder.slice(0, 45000) : '' });
       if (/READBACK_MISMATCH/.test(msg)) {
-        // Something other than our two fields changed, or ours did not save: stop all Task writes until a person looks.
-        props.setProperty(TMV3_SN.TASK_WRITE_HALT_PROPERTY, new Date().toISOString() + ' ' + msg.slice(0, 400));
+        // Something other than Internal Notes changed, or the note did not save: stop all Work Order writes until a person looks.
+        props.setProperty(TMV3_SN.NOTES_WRITE_HALT_PROPERTY, new Date().toISOString() + ' ' + msg.slice(0, 400));
         try {
-          tmv3_sn_alertOffice_('Service Task update stopped - ' + tmv3_sn_label_(x.appt.orderNumber, x.orderId),
-            'Writing the customer\'s answer to the Service Task did not check out, so Task updates from the Service notifications are stopped.\n\n' +
-            msg + '\n\nThe Task\'s custom fields before the write are in the Task Mapping audit log (SERVICE_TASK_FIELDS).\n' +
-            'Check the Task in Striven, then run tmv3_resumeServiceTaskFieldWrites to resume.');
+          tmv3_sn_alertOffice_('Service Work Order update stopped - ' + tmv3_sn_label_(x.appt.orderNumber, x.orderId),
+            'Adding the customer\'s answer to the Work Order\'s Internal Notes did not check out, so these updates are stopped.\n\n' +
+            msg + '\n\nThe whole Work Order as it was before the write is in the Task Mapping audit log (SERVICE_ORDER_NOTE).\n' +
+            'Check the Work Order in Striven (line items, prices, notes), then run tmv3_resumeServiceWorkOrderNoteWrites to resume.');
         } catch (e) { /* audit already has it */ }
       }
       return;
     }
-    const missing = results.filter(function(r) { return r.status === 'FIELD_NOT_ON_TASK'; });
     const fresh = tmv3_sn_readState_(props, x.orderId) || x.state;   // the sweep may have saved it this run
-    fresh.taskFields = { hash: hash, status: missing.length ? 'FIELD_NOT_ON_TASK' : 'WRITTEN', checkedMs: nowWall.ms, value: want.status,
-      at: new Date().toISOString(), missing: missing.length ? missing[0].missing : undefined };
+    const written = result.status === 'PREPENDED_AND_VERIFIED' || result.status === 'NOT_NEEDED';
+    fresh.orderNote = { key: key, status: written ? 'WRITTEN' : result.status, checkedMs: nowWall.ms, at: new Date().toISOString() };
     tmv3_sn_writeState_(props, x.orderId, fresh);
-    if (missing.length) { item.status = 'FIELD_NOT_ON_TASK'; item.missing = missing[0].missing; out.skipped++; }
-    else if (results.every(function(r) { return r.status === 'NOT_NEEDED'; })) { item.status = 'ALREADY_SET'; out.notNeeded++; }
-    else {
-      item.status = 'WRITTEN'; out.written++;
-      tmv3_sn_audit_(x.orderId, taskIds, 'SERVICE_TASK_FIELDS', 'WRITTEN', { value: want.status, testMode: tmv3_sn_testing_() });
+    item.status = result.status === 'PREPENDED_AND_VERIFIED' ? 'WRITTEN' : result.status;
+    if (result.status === 'PREPENDED_AND_VERIFIED') {
+      out.written++;
+      tmv3_sn_audit_(x.orderId, x.appt.taskIds || [], 'SERVICE_ORDER_NOTE', 'WRITTEN', { line: line, testMode: tmv3_sn_testing_() });
       tmv3_sn_appendRow_(TMV3_SN.LOG_SHEET, TMV3_SN_LOG_HEADERS, [new Date(), tmv3_sn_testing_() ? 'TEST' : 'LIVE', x.appt.orderNumber || '',
-        x.orderId, x.appt.customerName || '', 'TASK_FIELDS', tmv3_sn_apptText_(x.appt), '', 'Task ' + taskIds.join(', '), 'WRITTEN', want.status + ' | ' + want.note]);
-    }
+        x.orderId, x.appt.customerName || '', 'ORDER_NOTE', tmv3_sn_apptText_(x.appt), '', 'Internal Notes', 'WRITTEN', line]);
+    } else if (result.status === 'NOT_NEEDED') out.notNeeded++;
+    else { item.orderStatusId = result.orderStatusId; out.skipped++; }
     out.items.push(item);
   });
   return out;
@@ -1781,8 +1771,8 @@ function tmv3_runServiceNotifications() {
   if (!lock.tryLock(5000)) return { status: 'LOCK_BUSY' };
   try {
     const r = { sweep: tmv3_sn_run_(true) };
-    try { r.taskFields = tmv3_sn_syncTaskFields_(PropertiesService.getScriptProperties(), tmv3_sn_nowWall_()); }
-    catch (err) { r.taskFields = { error: String(err && err.message || err) }; }
+    try { r.orderNotes = tmv3_sn_syncOrderNotes_(PropertiesService.getScriptProperties(), tmv3_sn_nowWall_()); }
+    catch (err) { r.orderNotes = { error: String(err && err.message || err) }; }
     r.jobs = tmv3_sn_runJobs_(tmv3_sn_nowWall_());
     Logger.log(JSON.stringify(r));
     return r;
@@ -1815,8 +1805,8 @@ function tmv3_setupServiceNotifications() {
     replyTo: TMV3_SN.REPLY_TO || 'NOT SET (replies go to the account that installed the trigger)',
     officeEmail: TMV3_SN.OFFICE_EMAIL || 'NOT SET' + (tmv3_sn_testing_() ? ' (test recipient used while testing)' : ' - digest, call list and alerts are not sent'),
     goLiveDate: TMV3_SN.GO_LIVE_DATE || 'NOT SET (every upcoming appointment is eligible)',
-    taskFields: tmv3_sn_taskFieldsMode_() + (PropertiesService.getScriptProperties().getProperty(TMV3_SN.TASK_WRITE_HALT_PROPERTY) ? ' - STOPPED, see tmv3_resumeServiceTaskFieldWrites' : '') +
-      ' (fields: ' + [tmv3_sn_taskFieldNames_().status, tmv3_sn_taskFieldNames_().note].join(', ') + ')',
+    orderNotes: tmv3_sn_notesMode_() + (PropertiesService.getScriptProperties().getProperty(TMV3_SN.NOTES_WRITE_HALT_PROPERTY) ? ' - STOPPED, see tmv3_resumeServiceWorkOrderNoteWrites' : '') +
+      (tmv3_sn_sharedFilesStale_().length ? ' - ' + tmv3_sn_sharedFilesStale_().join(' ') : ''),
     sender: 'Emails come from the account that installs the trigger; set REPLY_TO to the service mailbox'
   };
   Logger.log(JSON.stringify(r, null, 2));
@@ -1950,104 +1940,50 @@ function tmv3_sendServiceNotificationTest(workOrderId) {
 }
 
 /**
- * Read-only. For the Work Order's open Service Tasks (TEST_WORK_ORDER_ID from the Run button), lists the Task
- * custom fields Striven returns and whether the two customer-confirmation fields exist yet.
+ * Read-only. For TEST_WORK_ORDER_ID (or the given Work Order): the line the customer's current answer would add,
+ * the Work Order's status and current Internal Notes, and whether the write would go ahead.
  */
-function tmv3_inspectServiceTaskFields(workOrderId) {
-  const orderId = tmv3_sn_testOrderId_(workOrderId), names = tmv3_sn_taskFieldNames_();
-  const taskIds = tmv3_sn_taskIdsForOrder_(orderId);
-  const r = { workOrderId: orderId, lookingFor: [names.status, names.note], mode: tmv3_sn_taskFieldsMode_(), tasks: [] };
-  const stale = tmv3_sn_sharedFilesStale_();
-  if (stale.length) r.setupProblem = stale.join(' ');
-  taskIds.forEach(function(t) {
-    const raw = tmv3_rawTaskById_(t);
-    const fields = tmv3_infoCustomFieldsRaw_(raw).map(function(f) {
-      return { id: tmv3_sn_first_(f, ['id', 'Id']), name: tmv3_sn_first_(f, ['name', 'Name']),
-        fieldType: tmv3_sn_first_(f.fieldType || f.FieldType || {}, ['name', 'Name']),
-        value: f.value !== undefined ? f.value : f.Value, valueText: f.valueText !== undefined ? f.valueText : f.ValueText };
-    });
-    const has = function(n) { return fields.some(function(f) { return tmv3_sn_norm_(f.name) === tmv3_sn_norm_(n); }); };
-    r.tasks.push({ taskId: t, name: tmv3_sn_first_(raw, ['name', 'Name', 'title', 'Title']),
-      customerConfirmationField: has(names.status) ? 'FOUND' : 'MISSING', noteField: has(names.note) ? 'FOUND' : 'MISSING', customFields: fields });
-  });
-  if (!taskIds.length) r.note = 'No open Service Task found for this Work Order.';
+function tmv3_previewServiceWorkOrderNote(workOrderId) {
+  const orderId = tmv3_sn_testOrderId_(workOrderId), props = PropertiesService.getScriptProperties();
+  const state = tmv3_sn_readState_(props, orderId);
+  const response = state ? tmv3_sn_currentResponse_(props, orderId, state) : null;
+  const order = tmv3_fetchJson_(TMV3.API_BASE + '/v1/sales-orders/' + encodeURIComponent(orderId), { method: 'get' }) || {};
+  const notes = order.internalNotes || order.InternalNotes || {};
+  const r = { workOrderId: orderId, mode: tmv3_sn_notesMode_(),
+    stopped: props.getProperty(TMV3_SN.NOTES_WRITE_HALT_PROPERTY) || '',
+    setupProblem: tmv3_sn_sharedFilesStale_().join(' '),
+    orderStatus: tmv3_sn_first_(order.status || order.Status || {}, ['name', 'Name']),
+    customerAnswer: response ? response.type + ' ' + response.at : '(no answer for the current appointment)',
+    lineToAdd: tmv3_sn_noteLine_(state, response) || '(nothing to add)',
+    alreadyWritten: !!(state && state.orderNote && state.orderNote.status === 'WRITTEN' && state.orderNote.key === tmv3_hash_(tmv3_sn_noteLine_(state, response))),
+    currentInternalNotes: String(notes.notesText || notes.NotesText || '').slice(0, 2000),
+    lineItems: (order.lineItems || order.LineItems || []).length };
   Logger.log(JSON.stringify(r, null, 2));
   return r;
 }
 
-/** Run from the editor: writes the customer's answer to the Service Task(s) now (TASK_FIELDS_MODE must not be OFF). */
-function tmv3_syncServiceTaskFieldsNow() {
-  if (tmv3_sn_taskFieldsMode_() === 'OFF') {
-    throw new Error("TASK_FIELDS_MODE is 'OFF'. Set it to 'TEST_WORK_ORDER_ONLY' at the top of 61_Service_Notifications.gs to try it on TEST_WORK_ORDER_ID.");
+/** Run from the editor: adds the customer's answer to the Work Order's Internal Notes now (ORDER_NOTES_MODE must not be OFF). */
+function tmv3_syncServiceWorkOrderNotesNow() {
+  if (tmv3_sn_notesMode_() === 'OFF') {
+    throw new Error("ORDER_NOTES_MODE is 'OFF'. Set it to 'TEST_WORK_ORDER_ONLY' at the top of 61_Service_Notifications.gs to try it on TEST_WORK_ORDER_ID.");
   }
   const stale = tmv3_sn_sharedFilesStale_();
   if (stale.length) throw new Error(stale.join(' '));
   const lock = LockService.getUserLock();
   if (!lock.tryLock(10000)) throw new Error('The Service notifications run is busy; try again in a minute.');
   try {
-    const r = tmv3_sn_syncTaskFields_(PropertiesService.getScriptProperties(), tmv3_sn_nowWall_());
+    const r = tmv3_sn_syncOrderNotes_(PropertiesService.getScriptProperties(), tmv3_sn_nowWall_());
     Logger.log(JSON.stringify(r, null, 2));
     return r;
   } finally { lock.releaseLock(); }
 }
 
-/** Run from the editor after checking the Task in Striven: allows Task writes again after a failed check. */
-function tmv3_resumeServiceTaskFieldWrites() {
-  const props = PropertiesService.getScriptProperties(), was = props.getProperty(TMV3_SN.TASK_WRITE_HALT_PROPERTY);
-  props.deleteProperty(TMV3_SN.TASK_WRITE_HALT_PROPERTY);
+/** Run from the editor after checking the Work Order in Striven: lets Internal Notes writes run again. */
+function tmv3_resumeServiceWorkOrderNoteWrites() {
+  const props = PropertiesService.getScriptProperties(), was = props.getProperty(TMV3_SN.NOTES_WRITE_HALT_PROPERTY);
+  props.deleteProperty(TMV3_SN.NOTES_WRITE_HALT_PROPERTY);
+  props.deleteProperty('TMV3_SN_TASK_WRITE_HALT');   // left over from the earlier Task-field attempt
   return { status: 'RESUMED', wasStoppedBecause: was || '(was not stopped)' };
-}
-
-/**
- * Read-only. Finds how Striven updates a Sales Order's (Work Order's) internal notes, from Striven's public API
- * description, and shows TEST_WORK_ORDER_ID's current note fields, before any notes write is built.
- */
-function tmv3_inspectServiceWorkOrderNotesApi(workOrderId) {
-  const orderId = tmv3_sn_testOrderId_(workOrderId);
-  const out = { workOrderId: orderId, endpoints: [], writeOperations: {}, noteProperties: {}, order: {} };
-  const r = UrlFetchApp.fetch('https://api.striven.com/swagger/v1/swagger.json', { muteHttpExceptions: true });
-  if (r.getResponseCode() === 200) {
-    const json = JSON.parse(r.getContentText());
-    const schemas = (json.components && json.components.schemas) || {};
-    const resolve = function(node, depth) {
-      if (!node || typeof node !== 'object' || depth > 8) return null;
-      if (node.$ref) return resolve(schemas[node.$ref.split('/').pop()], depth + 1) && { name: node.$ref.split('/').pop(), schema: schemas[node.$ref.split('/').pop()] };
-      if (node.schema) return resolve(node.schema, depth + 1);
-      if (node.items) return resolve(node.items, depth + 1);
-      if (node.allOf) { let f = null; node.allOf.some(function(x) { f = resolve(x, depth + 1); return !!f; }); return f; }
-      if (node['application/json']) return resolve(node['application/json'], depth + 1);
-      return node.properties ? { name: '(inline)', schema: node } : null;
-    };
-    Object.keys(json.paths).filter(function(k) { return /sales-?orders?/i.test(k); }).forEach(function(k) {
-      const ops = Object.keys(json.paths[k]);
-      out.endpoints.push(k + ' [' + ops.join(',') + ']');
-      ops.filter(function(m) { return /post|put|patch/i.test(m) && !/search/i.test(k); }).forEach(function(m) {
-        const op = json.paths[k][m], body = op.requestBody && resolve(op.requestBody.content, 0);
-        const props = body && body.schema && (body.schema.properties || {});
-        if (/^\/v\d\/sales-orders\/\{id\}$/i.test(k) && /patch|put/i.test(m)) {
-          out.updateBodySchema = out.updateBodySchema || {};
-          out.updateBodySchema[m.toUpperCase() + ' ' + k] = JSON.stringify(body ? body.schema : null).slice(0, 3000);
-        }
-        out.writeOperations[m.toUpperCase() + ' ' + k] = {
-          summary: op.summary || '', description: String(op.description || '').slice(0, 500),
-          body: body ? body.name + (body.schema.type === 'array' ? ' (array)' : '') : null,
-          bodyProperties: props ? Object.keys(props) : []
-        };
-        Object.keys(props || {}).filter(function(n) { return /note|comment|memo/i.test(n); }).forEach(function(n) {
-          const sub = resolve(props[n], 0);
-          out.noteProperties[m.toUpperCase() + ' ' + k + ' -> ' + n] = JSON.stringify(sub ? sub.schema.properties || sub.schema : props[n]).slice(0, 600);
-        });
-      });
-    });
-  } else out.apiDescription = 'HTTP ' + r.getResponseCode();
-  const order = tmv3_fetchJson_(TMV3.API_BASE + '/v1/sales-orders/' + encodeURIComponent(orderId), { method: 'get' }) || {};
-  out.order.topLevelKeys = Object.keys(order);
-  Object.keys(order).filter(function(k) { return /note|comment|memo/i.test(k); }).forEach(function(k) {
-    out.order[k] = JSON.stringify(order[k]).slice(0, 600);
-  });
-  const text = JSON.stringify(out, null, 1);
-  for (let i = 0; i < text.length; i += 7000) Logger.log('part ' + (i / 7000 + 1) + ':\n' + text.slice(i, i + 7000));
-  return out;
 }
 
 /** Run from the editor: what this file has saved for one Work Order (current mode). */

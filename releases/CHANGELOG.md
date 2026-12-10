@@ -35,16 +35,14 @@ How it runs:
 - Ships with `SEND_ENABLED: false` and `TEST_MODE: true`; in test mode every customer and office email goes to the test recipient.
 - New editor functions: `tmv3_setupServiceNotifications`, `tmv3_sendServiceNotificationSamples`, `tmv3_sendServiceDigestNow`, `tmv3_sendServiceCallListNow`, `tmv3_sendServiceRemindersNow`, `tmv3_showServiceNotificationState`, `tmv3_clearServiceNotificationTestState`.
 
-Customer's answer on the Service Task (owner-approved; the first Striven write from file 61):
-- File 61 sets two Task custom fields: "Customer Confirmation" (Awaiting customer answer / Confirmed - home and ready / Wants a different time) and "Customer Confirmation Note". A Striven admin creates them as text fields on the Service task type.
-- Updated each run. After an appointment change the fields go back to "Awaiting".
-- The write goes through the new shared-core lane `tmv3_operationPatchServiceNotificationFields_`. It reads the Task's custom fields from `GET /v2/tasks/{id}/custom-fields`, sends only the changed field(s) as `[{ Id, Value }]` to `POST /v2/tasks/{id}/custom-fields`, and reads them back. A mismatch, including any other field changing, stops all such writes and alerts the office.
-- Live test on 2026-12-10: Striven accepted custom fields sent with `PATCH /v2/tasks/{id}` but saved nothing. Striven's API description (`/swagger/v1/swagger.json`) shows the dedicated custom-fields endpoint, so the lane now uses it.
-- Never touches fields 854/852/853/860.
-- New shared config: `TMV3.OPERATIONS.serviceNotificationTaskFieldsEnabled` and `serviceNotificationTaskFieldNames`. New permission `serviceNotificationFields`, accepted only for this action.
-- File 61's `TASK_FIELDS_MODE` is `OFF` by default. `TEST_WORK_ORDER_ONLY` writes only the test Work Order's Tasks, and TEST_MODE caps `ON` to that.
-- New tools: `tmv3_inspectServiceTaskFields` (read-only), `tmv3_syncServiceTaskFieldsNow`, `tmv3_resumeServiceTaskFieldWrites`.
+Customer's answer in the Work Order's Internal Notes (owner-approved; the only Striven write from file 61):
+- Each answer ("confirmed - home and ready", or "wants a different time" with preferred times, phone and note) becomes one new line at the top of the Service Work Order's Internal Notes. The existing notes stay below it, and each answer is written once.
+- Striven has no partial Sales Order update, so the new shared-core lane `tmv3_operationPrependServiceOrderInternalNote_` reads the order fresh and writes only to In Progress orders. It keeps the whole order in the audit log before writing, sends it back to `POST /v1/sales-orders` exactly as read except Internal Notes, then compares the whole order afterwards. Any other difference stops all such writes and alerts the office.
+- New shared config: `TMV3.OPERATIONS.serviceNotificationOrderNotesEnabled`. New permission `serviceNotificationOrderNotes`, accepted only for this action.
+- File 61's `ORDER_NOTES_MODE` is `OFF` by default. `TEST_WORK_ORDER_ONLY` writes only the test Work Order, and TEST_MODE caps `ON` to that.
+- New tools: `tmv3_previewServiceWorkOrderNote` (read-only), `tmv3_syncServiceWorkOrderNotesNow`, `tmv3_resumeServiceWorkOrderNoteWrites`.
+- Replaces the earlier Task custom-field approach. Live tests showed Striven ignores Task custom fields sent with a Task update, and refuses a custom-field save while the technician's required fields are empty. That lane and its tools are removed.
 
-Tests: `node tests/service-notifications.test.js` and `node tests/service-task-fields.test.js`. The second runs the real shared-core lane against a simulated Striven Task. Not deployed.
+Tests: `node tests/service-notifications.test.js` and `node tests/service-order-notes.test.js`. The second runs the real shared-core lane against a simulated Striven Sales Order. Not deployed.
 
 Imported 2026-11-10 live source capture as migration baseline. Not tested as a release; no Apps Script change or deployment.

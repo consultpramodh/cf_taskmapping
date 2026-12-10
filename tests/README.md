@@ -6,6 +6,6 @@ The baseline includes Apps Script regression functions in 90_Regression_Tests.gs
 
 ```
 node tests/service-notifications.test.js   # 61_Service_Notifications.gs with stubbed shared core
-node tests/service-task-fields.test.js     # shared-core Task custom-field lane (real code) against a simulated Striven Task, and file 61's sync
+node tests/service-order-notes.test.js     # shared-core Work Order Internal Notes lane (real code) against a simulated Striven Sales Order, and file 61's sync
 ```
 Both print `ALL PASS` and exit 0.

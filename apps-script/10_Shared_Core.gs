@@ -13652,12 +13652,11 @@ function tmv3_operationWritesEnabled_(scope) {
       Number(policy.taskFirstProductionMaxWritesPerRun) === 1;
   }
 
-  // Service notifications: two named Task custom fields only (see tmv3_operationPatchServiceNotificationFields_).
-  if (mode === 'servicenotificationfields') {
+  // Service notifications: one new line at the top of a Work Order's Internal Notes only
+  // (see tmv3_operationPrependServiceOrderInternalNote_).
+  if (mode === 'servicenotificationordernotes') {
     return TMV3.MODE === 'PRODUCTION_WRITE' &&
-      policy.serviceNotificationTaskFieldsEnabled === true &&
-      Array.isArray(policy.serviceNotificationTaskFieldNames) &&
-      policy.serviceNotificationTaskFieldNames.length > 0;
+      policy.serviceNotificationOrderNotesEnabled === true;
   }
 
   if (mode === 'taskfirstcanary19083') {
@@ -13697,8 +13696,8 @@ function tmv3_assertOperationWrite_(scope, action) {
       action !== 'TASK_RELATIONSHIP_REPAIR' && action !== 'TASK_RELATIONSHIP_PATCH') {
     throw new Error('RELATIONSHIP_ONLY_SCOPE: Task-first permission cannot authorize this action.');
   }
-  if ((normalizedScope === 'servicenotificationfields') !== (action === 'SERVICE_NOTIFICATION_FIELD_PATCH')) {
-    throw new Error('SERVICE_NOTIFICATION_FIELDS_SCOPE: this permission only sets the customer-confirmation Task fields.');
+  if ((normalizedScope === 'servicenotificationordernotes') !== (action === 'SERVICE_NOTIFICATION_ORDER_NOTE_PREPEND')) {
+    throw new Error('SERVICE_NOTIFICATION_ORDER_NOTES_SCOPE: this permission only adds a line to a Work Order\'s Internal Notes.');
   }
 }
 
@@ -14561,95 +14560,121 @@ function tmv3_operationPatchTask_(taskId, payload, scope) {
 }
 
 /**
- * Service notifications lane (61_Service_Notifications.gs): set the customer-confirmation text fields
- * on one Service Task. desiredByName: { 'Customer Confirmation': '...', 'Customer Confirmation Note': '...' }.
+ * Service notifications lane (61_Service_Notifications.gs): add one line at the top of a Service Work
+ * Order's Internal Notes, for the customer's answer to the appointment email.
  *
- * Striven ignores custom fields sent with PATCH /v2/tasks/{id}; they are saved with
- * POST /v2/tasks/{id}/custom-fields, a list of { Id, Value } (Striven API description, CustomFieldValue).
- * Only the custom fields named in TMV3.OPERATIONS.serviceNotificationTaskFieldNames are sent. The Task's
- * custom fields are read from the same endpoint before and after: if any other field differs afterwards, or
- * the new values did not save, it throws SERVICE_NOTIFICATION_FIELD_READBACK_MISMATCH with the before
- * values. Nothing else about the Task is sent. Inspector-owned fields 854/852/853/860 stop the write.
+ * Striven has no partial update for Sales Orders: POST /v1/sales-orders "performs full update for an
+ * existing sales order". So the order is read fresh (GET /v1/sales-orders/{id}), sent back exactly as read
+ * except Internal Notes (NotesText and NotesHtml, the new line first and the old notes kept below it), and
+ * read back. The whole order is compared before and after, every line item and custom field included, ignoring
+ * only Internal Notes and Striven's last-updated stamps. Any other difference, or notes that are not exactly
+ * the new line plus the old notes, throws SERVICE_NOTIFICATION_ORDER_NOTE_READBACK_MISMATCH with the order as it
+ * was before (err.beforeOrder) and the differences (err.differences).
+ *
+ * opts.allowedStatusIds: the order's status must be one of these (the caller passes In Progress).
+ * opts.onBeforeWrite(orderJson): called with the order as read, before anything is sent, so the caller can keep it.
  */
-function tmv3_operationPatchServiceNotificationFields_(taskId, desiredByName) {
-  tmv3_assertOperationWrite_('serviceNotificationFields', 'SERVICE_NOTIFICATION_FIELD_PATCH');
-  const id = Number(taskId || 0);
-  if (!Number.isSafeInteger(id) || id <= 0) throw new Error('SERVICE_NOTIFICATION_FIELD_TASK_ID_REQUIRED');
-  const allowed = (tmv3_operationPolicy_().serviceNotificationTaskFieldNames || []).map(tmv3_norm_);
-  const desired = {};
-  Object.keys(desiredByName || {}).forEach(function(name) {
-    const key = tmv3_norm_(name);
-    if (!key || allowed.indexOf(key) < 0) throw new Error('SERVICE_NOTIFICATION_FIELD_NOT_ALLOWED: ' + name);
-    const raw = desiredByName[name];
-    const value = raw === null || raw === undefined ? '' : String(raw);
-    if (value.length > 1000) throw new Error('SERVICE_NOTIFICATION_FIELD_VALUE_TOO_LONG: ' + name);
-    desired[key] = value;
-  });
-  if (!Object.keys(desired).length) throw new Error('SERVICE_NOTIFICATION_FIELD_NOTHING_REQUESTED');
+function tmv3_operationPrependServiceOrderInternalNote_(orderId, line, opts) {
+  tmv3_assertOperationWrite_('serviceNotificationOrderNotes', 'SERVICE_NOTIFICATION_ORDER_NOTE_PREPEND');
+  opts = opts || {};
+  const id = Number(orderId || 0);
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error('SERVICE_NOTIFICATION_ORDER_ID_REQUIRED');
+  const text = String(line === null || line === undefined ? '' : line).replace(/\s+/g, ' ').trim();
+  if (!text) throw new Error('SERVICE_NOTIFICATION_ORDER_NOTE_EMPTY');
+  if (text.length > 1000) throw new Error('SERVICE_NOTIFICATION_ORDER_NOTE_TOO_LONG');
 
-  const url = TMV3.API_BASE + '/v2/tasks/' + encodeURIComponent(id) + '/custom-fields';
+  const url = TMV3.API_BASE + '/v1/sales-orders/' + encodeURIComponent(id);
   const read = function() {
-    const r = tmv3_fetchJson_(url, { method: 'get' });
-    const list = Array.isArray(r) ? r : (r && (r.data || r.Data || r.customFields || r.CustomFields)) || null;
-    if (!Array.isArray(list)) throw new Error('SERVICE_NOTIFICATION_FIELD_READ_UNEXPECTED: ' + JSON.stringify(r).slice(0, 300));
-    return list;
-  };
-  const nameOf = function(f) { return tmv3_norm_(tmv3_first_(f || {}, ['name', 'Name', 'fieldName', 'FieldName'])); };
-  const valueOf = function(f) {
-    f = f || {};
-    const v = tmv3_clean_(f.value !== undefined ? f.value : f.Value);
-    return v || tmv3_clean_(f.valueText !== undefined ? f.valueText : f.ValueText);
-  };
-  const snapshot = function(f) {
-    const v = f.value !== undefined ? f.value : f.Value;
-    const t = f.valueText !== undefined ? f.valueText : f.ValueText;
-    return JSON.stringify([tmv3_clean_(v), tmv3_clean_(t)]);
-  };
-  const protectedIds = [854, 852, 853, 860];
-
-  const fields = read();
-  if (fields.some(function(f) { return protectedIds.indexOf(tmv3_fieldId_(f)) >= 0; })) {
-    throw new Error('SERVICE_NOTIFICATION_FIELD_PROTECTED_FIELDS_ON_TASK');
-  }
-  const missing = Object.keys(desired).filter(function(k) {
-    return fields.filter(function(f) { return nameOf(f) === k; }).length !== 1;
-  });
-  if (missing.length) return { status: 'FIELD_NOT_ON_TASK', taskId: id, missing: missing };
-  const changes = Object.keys(desired).filter(function(k) {
-    return valueOf(fields.filter(function(f) { return nameOf(f) === k; })[0]) !== tmv3_clean_(desired[k]);
-  });
-  if (!changes.length) return { status: 'NOT_NEEDED', taskId: id };
-
-  const body = changes.map(function(k) {
-    const f = fields.filter(function(x) { return nameOf(x) === k; })[0];
-    return { Id: tmv3_fieldId_(f), Value: desired[k] };
-  });
-  if (!body.length || body.some(function(x) {
-    return !x.Id || protectedIds.indexOf(x.Id) >= 0 || Object.keys(x).sort().join(',') !== 'Id,Value';
-  })) throw new Error('SERVICE_NOTIFICATION_FIELD_PAYLOAD_SHAPE');
-
-  tmv3_fetchJson_(url, { method: 'post', contentType: 'application/json', payload: JSON.stringify(body) });
-
-  const afterFields = read();
-  const problems = [];
-  fields.forEach(function(f) {
-    const fid = tmv3_fieldId_(f), key = nameOf(f);
-    const a = afterFields.filter(function(x) { return tmv3_fieldId_(x) === fid; })[0];
-    const label = tmv3_first_(f, ['name', 'Name', 'fieldName', 'FieldName']) || ('field ' + fid);
-    if (!a) problems.push(label + ' missing after write');
-    else if (Object.prototype.hasOwnProperty.call(desired, key)) {
-      if (valueOf(a) !== tmv3_clean_(desired[key])) problems.push(label + ' did not save');
-    } else if (snapshot(a) !== snapshot(f)) {
-      problems.push(label + ' changed from ' + snapshot(f) + ' to ' + snapshot(a));
+    const o = tmv3_fetchJson_(url, { method: 'get' });
+    if (!o || typeof o !== 'object' || Number(tmv3_first_(o, ['id', 'Id']) || 0) !== id) {
+      throw new Error('SERVICE_NOTIFICATION_ORDER_READ_MISMATCH');
     }
+    return o;
+  };
+  const keyOf = function(obj, name) {
+    const k = Object.keys(obj || {}).filter(function(x) { return x.toLowerCase() === name.toLowerCase(); });
+    return k.length ? k[0] : null;
+  };
+  const get = function(obj, name) { const k = keyOf(obj, name); return k ? obj[k] : undefined; };
+  const notesText = function(n) { const v = get(n || {}, 'notesText'); return v === null || v === undefined ? '' : String(v); };
+  const notesHtml = function(n) { const v = get(n || {}, 'notesHtml'); return v === null || v === undefined ? '' : String(v); };
+  const flat = function(v) { return String(v || '').replace(/\s+/g, ' ').trim(); };
+  const htmlToText = function(h) {
+    return flat(String(h || '').replace(/<br\s*\/?>|<\/(p|div|li)>/gi, ' ').replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&'));
+  };
+  const escapeHtml = function(v) {
+    return String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  };
+  const ignored = ['internalnotes', 'lastupdateddate', 'lastupdatedby'];
+  const canonical = function(v) {
+    if (Array.isArray(v)) return v.map(canonical);
+    if (v && typeof v === 'object') {
+      const o = {};
+      Object.keys(v).sort().forEach(function(k) { o[k.toLowerCase()] = canonical(v[k]); });
+      return o;
+    }
+    return v === undefined ? null : v;
+  };
+  const differences = function(a, b, path, out) {
+    if (out.length >= 15) return out;
+    if (JSON.stringify(a) === JSON.stringify(b)) return out;
+    if (a && b && typeof a === 'object' && typeof b === 'object' && Array.isArray(a) === Array.isArray(b)) {
+      const keys = Object.keys(a).concat(Object.keys(b)).filter(function(k, i, all) { return all.indexOf(k) === i; });
+      keys.forEach(function(k) { differences(a[k], b[k], path + (Array.isArray(a) ? '[' + k + ']' : '.' + k), out); });
+      return out;
+    }
+    out.push(path + ': ' + JSON.stringify(a === undefined ? null : a).slice(0, 120) + ' -> ' + JSON.stringify(b === undefined ? null : b).slice(0, 120));
+    return out;
+  };
+  const comparable = function(order) {
+    const c = canonical(order);
+    ignored.forEach(function(k) { delete c[k]; });
+    return c;
+  };
+
+  const before = read();
+  const status = get(before, 'status');
+  const statusId = Number(status && tmv3_first_(status, ['id', 'Id']) || 0);
+  if (Array.isArray(opts.allowedStatusIds) && opts.allowedStatusIds.map(Number).indexOf(statusId) < 0) {
+    return { status: 'ORDER_STATUS_NOT_ALLOWED', orderId: id, orderStatusId: statusId };
+  }
+  const notesKey = keyOf(before, 'internalNotes');
+  if (!notesKey) throw new Error('SERVICE_NOTIFICATION_ORDER_NOTES_PROPERTY_MISSING');
+  const oldNotes = before[notesKey];
+  const oldText = notesText(oldNotes), oldHtml = notesHtml(oldNotes);
+  if (flat(oldText).indexOf(text) >= 0 || htmlToText(oldHtml).indexOf(text) >= 0) {
+    return { status: 'NOT_NEEDED', orderId: id };
+  }
+
+  const payload = JSON.parse(JSON.stringify(before));
+  const notes = oldNotes && typeof oldNotes === 'object' ? JSON.parse(JSON.stringify(oldNotes)) : { Id: 0 };
+  notes[keyOf(notes, 'notesText') || 'NotesText'] = text + (oldText ? '\n' + oldText : '');
+  notes[keyOf(notes, 'notesHtml') || 'NotesHtml'] = '<p>' + escapeHtml(text) + '</p>' + oldHtml;
+  payload[notesKey] = notes;
+  // Only Internal Notes may differ from what was read.
+  const sentDiff = differences(comparable(before), comparable(payload), 'order', []);
+  if (sentDiff.length) throw new Error('SERVICE_NOTIFICATION_ORDER_PAYLOAD_SHAPE: ' + sentDiff.join('; '));
+  if (typeof opts.onBeforeWrite === 'function') opts.onBeforeWrite(JSON.stringify(before));
+
+  tmv3_fetchJson_(TMV3.API_BASE + '/v1/sales-orders', {
+    method: 'post', contentType: 'application/json', payload: JSON.stringify(payload)
   });
-  if (afterFields.length !== fields.length) problems.push('custom field count ' + fields.length + ' -> ' + afterFields.length);
+
+  const after = read();
+  const problems = differences(comparable(before), comparable(after), 'order', []);
+  const afterNotes = after[keyOf(after, 'internalNotes')];
+  const expected = flat(text + ' ' + oldText);
+  if (flat(notesText(afterNotes)) !== expected && htmlToText(notesHtml(afterNotes)) !== flat(text + ' ' + htmlToText(oldHtml))) {
+    problems.push('Internal Notes are not the new line followed by the old notes: ' + JSON.stringify(flat(notesText(afterNotes))).slice(0, 300));
+  }
   if (problems.length) {
-    const err = new Error('SERVICE_NOTIFICATION_FIELD_READBACK_MISMATCH Task ' + id + ': ' + problems.join('; '));
-    err.beforeFields = fields;
+    const err = new Error('SERVICE_NOTIFICATION_ORDER_NOTE_READBACK_MISMATCH Work Order ' + id + ': ' + problems.join('; '));
+    err.beforeOrder = JSON.stringify(before);
+    err.differences = problems;
     throw err;
   }
-  return { status: 'PATCHED_AND_VERIFIED', taskId: id, changed: changes };
+  return { status: 'PREPENDED_AND_VERIFIED', orderId: id };
 }
 
 function tmv3_operationAssignmentRequest_(taskId, assignment, method, scope) {
