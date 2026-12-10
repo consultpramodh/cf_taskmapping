@@ -76,6 +76,32 @@ const want = { 'Customer Confirmation': 'Confirmed - home and ready', 'Customer 
   assert.throws(() => ctx.tmv3_operationPatchTask_(19869, { Id: 19869, StartDateTime: 'x' }, 'serviceNotificationFields'), /SERVICE_NOTIFICATION_FIELDS_SCOPE/);
   assert.throws(() => ctx.tmv3_assertOperationWrite_('taskFirstProduction', 'SERVICE_NOTIFICATION_FIELD_PATCH'));
 }
+{ // probe: Striven ignores everything -> NOTHING_SAVED after 3 tries, other fields untouched
+  const { ctx, task, log } = core({ onPatch: () => {} });
+  const r = ctx.tmv3_operationProbeServiceNotificationFields_(19869, 'Awaiting customer answer');
+  assert.strictEqual(r.status, 'NOTHING_SAVED'); assert.strictEqual(r.tries.length, 3);
+  log.patches.forEach(b => assert.deepStrictEqual(Object.keys(b).sort(), ['Id', 'InfoCustomFields']));
+  assert.strictEqual(log.patches[1].InfoCustomFields.length, 2, 'shape B sends only ours');
+  assert.deepStrictEqual({ ...log.patches[2].InfoCustomFields[0] }, { Id: 990, Value: 'Awaiting customer answer' });
+}
+{ // probe: Striven keeps text in valueText only and only when sent alone -> SAVED_WITH_SHAPE_B; readback accepts valueText
+  const { ctx, task, log } = core({ onPatch: (t, b) => { if (b.InfoCustomFields.length === 2) b.InfoCustomFields.forEach(f => {
+    const x = t.infoCustomFields.find(y => y.id === f.id); x.value = null; x.valueText = f.valueText; }); } });
+  const r = ctx.tmv3_operationProbeServiceNotificationFields_(19869, 'Awaiting customer answer');
+  assert.strictEqual(r.status, 'SAVED_WITH_SHAPE_B'); assert.strictEqual(r.tries.length, 2);
+  assert.strictEqual(task.infoCustomFields[1].value, 'Bring 3/8 fitting');
+}
+{ // probe: a shape that wipes another field stops at once
+  const { ctx, task } = core({ onPatch: (t, b) => { t.infoCustomFields[1].value = null; } });
+  const r = ctx.tmv3_operationProbeServiceNotificationFields_(19869, 'x');
+  assert.strictEqual(r.status, 'STOPPED_OTHER_FIELDS_CHANGED'); assert.strictEqual(r.tries.length, 1);
+  assert.deepStrictEqual([...r.tries[0].othersChanged], ['Tech Notes']);
+}
+{ // lane readback accepts a value Striven keeps in valueText
+  const { ctx } = core({ onPatch: (t, b) => { b.InfoCustomFields.forEach(f => { const x = t.infoCustomFields.find(y => y.id === f.id);
+    if (x.id >= 990) { x.valueText = f.value; x.value = null; } }); } });
+  assert.strictEqual(ctx.tmv3_operationPatchServiceNotificationFields_(19869, want).status, 'PATCHED_AND_VERIFIED');
+}
 { // gated by project mode and the policy flag
   assert.throws(() => core({ mode: 'SHADOW_READ_ONLY' }).ctx.tmv3_operationPatchServiceNotificationFields_(19869, want), /gated by configuration/);
   assert.throws(() => core({ disabled: true }).ctx.tmv3_operationPatchServiceNotificationFields_(19869, want), /gated by configuration/);

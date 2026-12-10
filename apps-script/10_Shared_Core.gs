@@ -14588,7 +14588,11 @@ function tmv3_operationPatchServiceNotificationFields_(taskId, desiredByName) {
   if (!Object.keys(desired).length) throw new Error('SERVICE_NOTIFICATION_FIELD_NOTHING_REQUESTED');
 
   const nameOf = function(f) { return tmv3_norm_(tmv3_first_(f || {}, ['name', 'Name', 'label', 'Label'])); };
-  const valueOf = function(f) { return tmv3_clean_(tmv3_fieldValue_(f)); };
+  const valueOf = function(f) {
+    f = f || {};
+    const v = tmv3_clean_(f.value !== undefined ? f.value : f.Value);
+    return v || tmv3_clean_(f.valueText !== undefined ? f.valueText : f.ValueText);
+  };
   const snapshot = function(f) {
     const v = f.value !== undefined ? f.value : f.Value;
     const t = f.valueText !== undefined ? f.valueText : f.ValueText;
@@ -14647,6 +14651,74 @@ function tmv3_operationPatchServiceNotificationFields_(taskId, desiredByName) {
     throw err;
   }
   return { status: 'PATCHED_AND_VERIFIED', taskId: id, changed: changes };
+}
+
+/**
+ * Diagnostic for the Service notifications lane, one Task only: tries up to three payload shapes for the two
+ * customer-confirmation text fields, reading the Task back after each, and stops at the first one that saves.
+ * Shapes: A = every field echoed, ours with Value and ValueText set; B = only our two fields, full objects;
+ * C = only our two fields as { Id, Value }. If any other custom field changes it stops at once. Returns the raw
+ * field JSON before and after each try and Striven's PATCH response, so the lane can be fixed from evidence.
+ */
+function tmv3_operationProbeServiceNotificationFields_(taskId, text) {
+  tmv3_assertOperationWrite_('serviceNotificationFields', 'SERVICE_NOTIFICATION_FIELD_PATCH');
+  const id = Number(taskId || 0);
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error('SERVICE_NOTIFICATION_FIELD_TASK_ID_REQUIRED');
+  const value = String(text || 'Awaiting customer answer').slice(0, 200);
+  const allowed = (tmv3_operationPolicy_().serviceNotificationTaskFieldNames || []).map(tmv3_norm_);
+  const nameOf = function(f) { return tmv3_norm_(tmv3_first_(f || {}, ['name', 'Name'])); };
+  const ours = function(f) { return allowed.indexOf(nameOf(f)) >= 0; };
+  const textOf = function(f) {
+    const v = tmv3_clean_(f.value !== undefined ? f.value : f.Value);
+    return v || tmv3_clean_(f.valueText !== undefined ? f.valueText : f.ValueText);
+  };
+  const snap = function(f) { return JSON.stringify(f); };
+  const read = function() {
+    const raw = tmv3_rawTaskById_(id);
+    if (Number(tmv3_first_(raw, ['id', 'Id']) || 0) !== id) throw new Error('SERVICE_NOTIFICATION_FIELD_TASK_READ_MISMATCH');
+    return tmv3_infoCustomFieldsRaw_(raw);
+  };
+  const setBoth = function(copy) {
+    ['value', 'Value', 'valueText', 'ValueText'].forEach(function(k) { if (Object.prototype.hasOwnProperty.call(copy, k)) copy[k] = value; });
+    if (!Object.prototype.hasOwnProperty.call(copy, 'value') && !Object.prototype.hasOwnProperty.call(copy, 'Value')) copy.Value = value;
+    return copy;
+  };
+  const before = read();
+  if (before.some(function(f) { return [854, 852, 853, 860].indexOf(tmv3_fieldId_(f)) >= 0; })) {
+    throw new Error('SERVICE_NOTIFICATION_FIELD_PROTECTED_FIELDS_ON_TASK');
+  }
+  if (before.filter(ours).length !== 2) return { status: 'FIELD_NOT_ON_TASK', taskId: id };
+  const shapes = {
+    A: function(fields) { return fields.map(function(f) { const c = JSON.parse(JSON.stringify(f)); return ours(f) ? setBoth(c) : c; }); },
+    B: function(fields) { return fields.filter(ours).map(function(f) { return setBoth(JSON.parse(JSON.stringify(f))); }); },
+    C: function(fields) { return fields.filter(ours).map(function(f) { return { Id: tmv3_fieldId_(f), Value: value }; }); }
+  };
+  const out = { taskId: id, text: value, ourFieldsBefore: before.filter(ours), tries: [] };
+  let current = before;
+  ['A', 'B', 'C'].some(function(k) {
+    const payload = tmv3_safeTaskPatchPayload_({ Id: id, InfoCustomFields: shapes[k](current) }, id);
+    if (Object.keys(payload).sort().join(',') !== 'Id,InfoCustomFields') throw new Error('SERVICE_NOTIFICATION_FIELD_PAYLOAD_SHAPE');
+    const t = { shape: k, sentOurFields: payload.InfoCustomFields.filter(ours) };
+    try {
+      t.response = JSON.stringify(tmv3_fetchJson_(TMV3.API_BASE + '/v2/tasks/' + encodeURIComponent(id),
+        { method: 'patch', contentType: 'application/json', payload: JSON.stringify(payload) })).slice(0, 3000);
+    } catch (e) { t.error = String(e && e.message || e).slice(0, 1500); }
+    const after = read();
+    t.ourFieldsAfter = after.filter(ours);
+    t.othersChanged = current.filter(function(f) { return !ours(f); }).filter(function(f) {
+      const a = after.filter(function(x) { return tmv3_fieldId_(x) === tmv3_fieldId_(f); })[0];
+      return !a || snap(a) !== snap(f);
+    }).map(function(f) { return tmv3_first_(f, ['name', 'Name']); });
+    if (after.length !== current.length) t.othersChanged.push('field count ' + current.length + ' -> ' + after.length);
+    t.saved = t.ourFieldsAfter.length === 2 && t.ourFieldsAfter.every(function(f) { return textOf(f) === value; });
+    out.tries.push(t);
+    current = after;
+    if (t.othersChanged.length) { out.status = 'STOPPED_OTHER_FIELDS_CHANGED'; return true; }
+    if (t.saved) { out.status = 'SAVED_WITH_SHAPE_' + k; return true; }
+    return false;
+  });
+  if (!out.status) out.status = 'NOTHING_SAVED';
+  return out;
 }
 
 function tmv3_operationAssignmentRequest_(taskId, assignment, method, scope) {

@@ -1998,6 +1998,23 @@ function tmv3_resumeServiceTaskFieldWrites() {
   return { status: 'RESUMED', wasStoppedBecause: was || '(was not stopped)' };
 }
 
+/**
+ * Run from the editor, test Work Order only: finds which way of sending the two text fields Striven saves.
+ * Writes "Awaiting customer answer" to the TEST_WORK_ORDER_ID's Service Task(s) and logs what Striven kept.
+ */
+function tmv3_probeServiceTaskFieldWrite() {
+  const stale = tmv3_sn_sharedFilesStale_();
+  if (typeof tmv3_operationProbeServiceNotificationFields_ !== 'function') stale.push('10_Shared_Core.gs in Apps Script has no tmv3_operationProbeServiceNotificationFields_. Paste the updated 10_Shared_Core.gs.');
+  if (stale.length) throw new Error(stale.join(' '));
+  const orderId = tmv3_sn_testOrderId_();
+  const r = { workOrderId: orderId, tasks: tmv3_sn_taskIdsForOrder_(orderId).map(function(t) {
+    return tmv3_operationProbeServiceNotificationFields_(t, TMV3_SN.TASK_FIELD_TEXT.awaiting);
+  }) };
+  if (!r.tasks.length) r.note = 'No open Service Task found for this Work Order.';
+  Logger.log(JSON.stringify(r, null, 2));
+  return r;
+}
+
 /** Run from the editor: what this file has saved for one Work Order (current mode). */
 function tmv3_showServiceNotificationState(workOrderId) {
   const orderId = tmv3_sn_testOrderId_(workOrderId), props = PropertiesService.getScriptProperties();
