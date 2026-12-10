@@ -73,10 +73,6 @@ function tmv3_standardVerticalSlot_(vertical,slot) {
   if(vertical==='Install') {
     result.reminders=tmv3_installReminderCheck();
   }
-  if(vertical==='Service') {
-    try { result.appointmentConfirmations=tmv3_serviceAppointmentConfirmationCheck(); }
-    catch(err) { result.appointmentConfirmations={status:'ATTENTION',error:String(err && err.message || err)}; }
-  }
   tmv3_audit_(vertical,'','','STANDARD_DAILY_SLOT',result.status,JSON.stringify({slot:slot,result:result}));
   return result;
 }

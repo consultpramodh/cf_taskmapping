@@ -101,17 +101,7 @@ const TMV3_HARD_RULES = Object.freeze({
     taskCreationOwner:'STRIVEN_WORKFLOW',
     taskMappingCreatePolicy:'DO_NOT_CREATE_OR_RECREATE',
     removePoolOnlyAfterTechnicianEstablished:true,
-    removeOnlyConflictingKnownServiceTechnicians:true,
-    appointmentConfirmation:Object.freeze({
-      trigger:'WORK_ORDER_IN_PROGRESS_WITH_TECHNICIAN_CALENDAR_EVENT',
-      requiredOrderStatusId:25,
-      requiredOrderType:'WORK_ORDER',
-      orderEvidence:'CALENDAR_WORK_ORDER_LINK_PLUS_FRESH_ORDER_GET',
-      recipient:'WORK_ORDER_CONTACT_EMAIL_OWNERSHIP_VERIFIED',
-      dedupe:'ONCE_PER_WORK_ORDER_AND_CALENDAR_EVENT',
-      reschedulePolicy:'AUDIT_ONLY_NO_RESEND',
-      uncertainSendPolicy:'NO_RETRY'
-    })
+    removeOnlyConflictingKnownServiceTechnicians:true
   }),
   PreInspection:Object.freeze({
     lockedStandardId:'2026-11-10-r1',
@@ -226,12 +216,6 @@ const TMV3 = Object.freeze({
     canaryExpectedAction: 'CREATE_TASK',
     canaryApiExtraCalls: 50,
     installRemindersEnabled: true,
-    // Customer-facing Service appointment confirmations. Off until approved.
-    serviceAppointmentEmailsEnabled: false,
-    serviceAppointmentEmailLookaheadDays: 60,
-    serviceAppointmentEmailMaxPerRun: 25,
-    serviceAppointmentEmailReplyTo: '',
-    serviceAppointmentEmailBcc: '',
     preInspectionMissingDetailEmailsEnabled: true,
     preInspectionFailureAlertsEnabled: true,
     preInspectionFailureAlertEmail: 'pramodh@classicfireplace.ca',
