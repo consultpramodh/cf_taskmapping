@@ -1317,17 +1317,8 @@ function tmv3_sn_cleanup_(props, nowWall) {
 }
 
 // ---------- the customer's answer in the Work Order's Internal Notes ----------
-// Names what is missing when 00_Configuration.gs / 10_Shared_Core.gs in Apps Script predate the notes lane.
-function tmv3_sn_sharedFilesStale_() {
-  const out = [];
-  if (!TMV3.OPERATIONS || TMV3.OPERATIONS.serviceNotificationOrderNotesEnabled === undefined) {
-    out.push('00_Configuration.gs in Apps Script is the old version: TMV3.OPERATIONS.serviceNotificationOrderNotesEnabled is not set. Paste the updated 00_Configuration.gs.');
-  }
-  if (typeof tmv3_operationPrependServiceOrderInternalNote_ !== 'function') {
-    out.push('10_Shared_Core.gs in Apps Script is the old version: tmv3_operationPrependServiceOrderInternalNote_ is missing. Paste the updated 10_Shared_Core.gs.');
-  }
-  return out;
-}
+// Everything Service notifications need is in this file; nothing extra is needed in 00 or 10.
+function tmv3_sn_sharedFilesStale_() { return []; }
 function tmv3_sn_when_(iso) {
   const d = new Date(iso);
   if (!isFinite(d.getTime())) return '';
@@ -1356,6 +1347,152 @@ function tmv3_sn_notesMode_() {
   return m === 'ON' || m === 'TEST_WORK_ORDER_ONLY' ? m : 'OFF';
 }
 
+/**
+ * Service notifications: add one line at the top of a Service Work
+ * Order's Internal Notes, for the customer's answer to the appointment email.
+ *
+ * Striven has no partial update for Sales Orders: POST /v1/sales-orders "performs full update for an
+ * existing sales order". So the order is read fresh (GET /v1/sales-orders/{id}), sent back exactly as read
+ * except Internal Notes (NotesText and NotesHtml, the new line first and the old notes kept below it), and
+ * read back. The whole order is compared before and after, every line item and custom field included, ignoring
+ * only Internal Notes and Striven's last-updated stamps. Any other difference, or notes that are not exactly
+ * the new line plus the old notes, throws SERVICE_NOTIFICATION_ORDER_NOTE_READBACK_MISMATCH with the order as it
+ * was before (err.beforeOrder) and the differences (err.differences).
+ *
+ * opts.allowedStatusIds: the order's status must be one of these (the caller passes In Progress).
+ * opts.onBeforeWrite(orderJson): called with the order as read, before anything is sent, so the caller can keep it.
+ */
+function tmv3_sn_prependOrderNote_(orderId, line, opts) {
+  // The project's production gate and hard rules apply; ORDER_NOTES_MODE (checked by the caller) decides the rest.
+  if (typeof tmv3_assertHardRules_ === 'function') tmv3_assertHardRules_();
+  if (TMV3.MODE !== 'PRODUCTION_WRITE') throw new Error('TM V3 serviceNotificationOrderNotes external write is gated by configuration.');
+  opts = opts || {};
+  const id = Number(orderId || 0);
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error('SERVICE_NOTIFICATION_ORDER_ID_REQUIRED');
+  const text = String(line === null || line === undefined ? '' : line).replace(/\s+/g, ' ').trim();
+  if (!text) throw new Error('SERVICE_NOTIFICATION_ORDER_NOTE_EMPTY');
+  if (text.length > 1000) throw new Error('SERVICE_NOTIFICATION_ORDER_NOTE_TOO_LONG');
+
+  const url = TMV3.API_BASE + '/v1/sales-orders/' + encodeURIComponent(id);
+  const read = function() {
+    const o = tmv3_fetchJson_(url, { method: 'get' });
+    if (!o || typeof o !== 'object' || Number(tmv3_first_(o, ['id', 'Id']) || 0) !== id) {
+      throw new Error('SERVICE_NOTIFICATION_ORDER_READ_MISMATCH');
+    }
+    return o;
+  };
+  const keyOf = function(obj, name) {
+    const k = Object.keys(obj || {}).filter(function(x) { return x.toLowerCase() === name.toLowerCase(); });
+    return k.length ? k[0] : null;
+  };
+  const get = function(obj, name) { const k = keyOf(obj, name); return k ? obj[k] : undefined; };
+  const notesText = function(n) { const v = get(n || {}, 'notesText'); return v === null || v === undefined ? '' : String(v); };
+  const notesHtml = function(n) { const v = get(n || {}, 'notesHtml'); return v === null || v === undefined ? '' : String(v); };
+  const flat = function(v) { return String(v || '').replace(/\s+/g, ' ').trim(); };
+  const htmlToText = function(h) {
+    return flat(String(h || '').replace(/<br\s*\/?>|<\/(p|div|li)>/gi, ' ').replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&'));
+  };
+  const escapeHtml = function(v) {
+    return String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  };
+  const ignored = ['internalnotes', 'lastupdateddate', 'lastupdatedby'];
+  const canonical = function(v) {
+    if (Array.isArray(v)) return v.map(canonical);
+    if (v && typeof v === 'object') {
+      const o = {};
+      Object.keys(v).sort().forEach(function(k) { o[k.toLowerCase()] = canonical(v[k]); });
+      return o;
+    }
+    return v === undefined ? null : v;
+  };
+  const differences = function(a, b, path, out) {
+    if (out.length >= 15) return out;
+    if (JSON.stringify(a) === JSON.stringify(b)) return out;
+    if (a && b && typeof a === 'object' && typeof b === 'object' && Array.isArray(a) === Array.isArray(b)) {
+      const keys = Object.keys(a).concat(Object.keys(b)).filter(function(k, i, all) { return all.indexOf(k) === i; });
+      keys.forEach(function(k) { differences(a[k], b[k], path + (Array.isArray(a) ? '[' + k + ']' : '.' + k), out); });
+      return out;
+    }
+    out.push(path + ': ' + JSON.stringify(a === undefined ? null : a).slice(0, 120) + ' -> ' + JSON.stringify(b === undefined ? null : b).slice(0, 120));
+    return out;
+  };
+  const comparable = function(order) {
+    const c = canonical(order);
+    ignored.forEach(function(k) { delete c[k]; });
+    return c;
+  };
+
+  const before = read();
+  const status = get(before, 'status');
+  const statusId = Number(status && tmv3_first_(status, ['id', 'Id']) || 0);
+  if (Array.isArray(opts.allowedStatusIds) && opts.allowedStatusIds.map(Number).indexOf(statusId) < 0) {
+    return { status: 'ORDER_STATUS_NOT_ALLOWED', orderId: id, orderStatusId: statusId };
+  }
+  const notesKey = keyOf(before, 'internalNotes');
+  if (!notesKey) throw new Error('SERVICE_NOTIFICATION_ORDER_NOTES_PROPERTY_MISSING');
+  const oldNotes = before[notesKey];
+  const oldText = notesText(oldNotes), oldHtml = notesHtml(oldNotes);
+  if (flat(oldText).indexOf(text) >= 0 || htmlToText(oldHtml).indexOf(text) >= 0) {
+    return { status: 'NOT_NEEDED', orderId: id };
+  }
+
+  // Striven reads some order custom fields in a form it will not accept back (live test 2026-12-10):
+  // attachment fields cannot be saved through the API at all, and date fields come back as
+  // "2026-12-18 00:00:00.0000000" but must be sent as "2026-12-18". So the copy sent leaves attachment
+  // fields out and sends dates in plain form. Neither changes any value; the readback still compares every
+  // field, attachment fields included, with what was read.
+  const fieldTypeName = function(f) {
+    const t = get(f, 'fieldType');
+    return String(t && typeof t === 'object' ? tmv3_first_(t, ['name', 'Name']) : (t || ''));
+  };
+  const isAttachmentField = function(f) { return /attach|file|photo|image|picture|signature/i.test(fieldTypeName(f)); };
+  const sendable = function(order) {
+    const copy = JSON.parse(JSON.stringify(order));
+    const cfKey = keyOf(copy, 'customFields');
+    if (cfKey && Array.isArray(copy[cfKey])) {
+      copy[cfKey] = copy[cfKey].filter(function(f) { return !isAttachmentField(f); }).map(function(f) {
+        const vKey = keyOf(f, 'value');
+        const v = vKey ? f[vKey] : null;
+        if (vKey && typeof v === 'string' && /^\d{4}-\d{2}-\d{2}[ T]00:00:00(\.0+)?$/.test(v) &&
+            (/date/i.test(fieldTypeName(f)) || !fieldTypeName(f))) {
+          f[vKey] = v.slice(0, 10);
+        }
+        return f;
+      });
+    }
+    return copy;
+  };
+  const payload = sendable(before);
+  const notes = oldNotes && typeof oldNotes === 'object' ? JSON.parse(JSON.stringify(oldNotes)) : { Id: 0 };
+  notes[keyOf(notes, 'notesText') || 'NotesText'] = text + (oldText ? '\n' + oldText : '');
+  notes[keyOf(notes, 'notesHtml') || 'NotesHtml'] = '<p>' + escapeHtml(text) + '</p>' + oldHtml;
+  payload[notesKey] = notes;
+  // Only Internal Notes may differ from the sendable copy of what was read.
+  const sentDiff = differences(comparable(sendable(before)), comparable(payload), 'order', []);
+  if (sentDiff.length) throw new Error('SERVICE_NOTIFICATION_ORDER_PAYLOAD_SHAPE: ' + sentDiff.join('; '));
+  if (typeof opts.onBeforeWrite === 'function') opts.onBeforeWrite(JSON.stringify(before));
+
+  tmv3_fetchJson_(TMV3.API_BASE + '/v1/sales-orders', {
+    method: 'post', contentType: 'application/json', payload: JSON.stringify(payload)
+  });
+
+  const after = read();
+  const problems = differences(comparable(before), comparable(after), 'order', []);
+  const afterNotes = after[keyOf(after, 'internalNotes')];
+  const expected = flat(text + ' ' + oldText);
+  if (flat(notesText(afterNotes)) !== expected && htmlToText(notesHtml(afterNotes)) !== flat(text + ' ' + htmlToText(oldHtml))) {
+    problems.push('Internal Notes are not the new line followed by the old notes: ' + JSON.stringify(flat(notesText(afterNotes))).slice(0, 300));
+  }
+  if (problems.length) {
+    const err = new Error('SERVICE_NOTIFICATION_ORDER_NOTE_READBACK_MISMATCH Work Order ' + id + ': ' + problems.join('; '));
+    err.beforeOrder = JSON.stringify(before);
+    err.differences = problems;
+    throw err;
+  }
+  return { status: 'PREPENDED_AND_VERIFIED', orderId: id };
+}
+
 /** Adds each new customer answer to the top of its Work Order's Internal Notes, once. */
 function tmv3_sn_syncOrderNotes_(props, nowWall) {
   const mode = tmv3_sn_notesMode_();
@@ -1377,7 +1514,7 @@ function tmv3_sn_syncOrderNotes_(props, nowWall) {
     done++;
     let result;
     try {
-      result = tmv3_operationPrependServiceOrderInternalNote_(x.orderId, line, {
+      result = tmv3_sn_prependOrderNote_(x.orderId, line, {
         allowedStatusIds: [Number(TMV3_SN.WORK_ORDER.statusId)],
         onBeforeWrite: function(orderJson) {
           tmv3_sn_audit_(x.orderId, x.appt.taskIds || [], 'SERVICE_ORDER_NOTE', 'BEFORE_WRITE', { line: line, orderBefore: orderJson.slice(0, 45000) });

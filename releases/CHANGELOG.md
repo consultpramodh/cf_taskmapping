@@ -37,13 +37,16 @@ How it runs:
 
 Customer's answer in the Work Order's Internal Notes (owner-approved; the only Striven write from file 61):
 - Each answer ("confirmed - home and ready", or "wants a different time" with preferred times, phone and note) becomes one new line at the top of the Service Work Order's Internal Notes. The existing notes stay below it, and each answer is written once.
-- Striven has no partial Sales Order update, so the new shared-core lane `tmv3_operationPrependServiceOrderInternalNote_` reads the order fresh and writes only to In Progress orders. It keeps the whole order in the audit log before writing, sends it back to `POST /v1/sales-orders` exactly as read except Internal Notes, then compares the whole order afterwards. Any other difference stops all such writes and alerts the office.
+- Striven has no partial Sales Order update, so file 61's own `tmv3_sn_prependOrderNote_` (under the project's `PRODUCTION_WRITE` gate; nothing added to 00 or 10) reads the order fresh and writes only to In Progress orders. It keeps the whole order in the audit log before writing, sends it back to `POST /v1/sales-orders` exactly as read except Internal Notes, then compares the whole order afterwards. Any other difference stops all such writes and alerts the office.
 - Striven won't take two kinds of order custom field back as it gives them out (live test, Work Order 28790). Attachment fields can't be saved through the API, and dates are read as `2026-12-18 00:00:00.0000000` but must be sent as `2026-12-18`. The copy sent leaves attachment fields out and shortens dates; the readback still compares every field.
-- New shared config: `TMV3.OPERATIONS.serviceNotificationOrderNotesEnabled`. New permission `serviceNotificationOrderNotes`, accepted only for this action.
 - File 61's `ORDER_NOTES_MODE` is `OFF` by default. `TEST_WORK_ORDER_ONLY` writes only the test Work Order, and TEST_MODE caps `ON` to that.
 - New tools: `tmv3_previewServiceWorkOrderNote` (read-only), `tmv3_syncServiceWorkOrderNotesNow`, `tmv3_resumeServiceWorkOrderNoteWrites`.
 - Replaces the earlier Task custom-field approach. Live tests showed Striven ignores Task custom fields sent with a Task update, and refuses a custom-field save while the technician's required fields are empty. That lane and its tools are removed.
 
-Tests: `node tests/service-notifications.test.js` and `node tests/service-order-notes.test.js`. The second runs the real shared-core lane against a simulated Striven Sales Order. Not deployed.
+Customer page on our own website: the email buttons open `https://classicfireplace.ca/pages/appointment` (`PUBLIC_PAGE_URL`), a Shopify page (`shopify/`) that talks to the web app's new JSONP API (`?api=ctx`, `?api=submit`). Customers never see a script.google.com address.
+
+Everything is in `61_Service_Notifications.gs`; 00 and 10 are unchanged from main.
+
+Tests: `node tests/service-notifications.test.js` and `node tests/service-order-notes.test.js`. The second runs file 61's Internal Notes write, with the real 00 and 10, against a simulated Striven Sales Order. Not deployed.
 
 Imported 2026-11-10 live source capture as migration baseline. Not tested as a release; no Apps Script change or deployment.

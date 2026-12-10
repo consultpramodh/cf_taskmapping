@@ -1,4 +1,4 @@
-// Tests the shared-core write lane tmv3_operationPrependServiceOrderInternalNote_ (10_Shared_Core.gs) against a
+// Tests file 61's Work Order Internal Notes write (tmv3_sn_prependOrderNote_, with the real 00 and 10) against a
 // simulated Striven Sales Order, and file 61's Internal Notes sync on top of it.
 // Run: node tests/service-order-notes.test.js
 const fs = require('fs'), vm = require('vm'), path = require('path'), assert = require('assert');
@@ -18,9 +18,9 @@ function core(opts) {
   vm.createContext(ctx);
   let cfg = fs.readFileSync(dir + '00_Configuration.gs', 'utf8');
   if (opts.mode) cfg = cfg.replace(/const TMV3_MODE = '[A-Z_]+';/, `const TMV3_MODE = '${opts.mode}';`);
-  if (opts.disabled) cfg = cfg.replace('serviceNotificationOrderNotesEnabled: true', 'serviceNotificationOrderNotesEnabled: false');
   vm.runInContext(cfg, ctx);
   vm.runInContext(fs.readFileSync(dir + '10_Shared_Core.gs', 'utf8'), ctx, { filename: '10_Shared_Core.gs' });
+  vm.runInContext(fs.readFileSync(dir + '61_Service_Notifications.gs', 'utf8'), ctx, { filename: '61_Service_Notifications.gs' });
   // Shaped like Striven's GET /v1/sales-orders/{id} (camelCase)
   const world = { order: {
     id: 28656, orderNumber: '586921', status: { id: 25, name: 'In Progress' },
@@ -52,7 +52,7 @@ function core(opts) {
   return { ctx, world, log };
 }
 const LINE = 'Thu, Dec 10 2:58 PM - CUSTOMER CONFIRMED (appointment email): home and ready for Thu, Dec 10, 3:30 PM – 5:30 PM.';
-const call = (t, line, o) => t.ctx.tmv3_operationPrependServiceOrderInternalNote_(28656, line || LINE,
+const call = (t, line, o) => t.ctx.tmv3_sn_prependOrderNote_(28656, line || LINE,
   Object.assign({ allowedStatusIds: [25], onBeforeWrite: j => t.log.before.push({ json: j, postsSoFar: t.log.posts.length }) }, o || {}));
 
 { // empty notes: the line becomes the notes; the whole order is sent back unchanged otherwise; verified
@@ -119,18 +119,17 @@ const call = (t, line, o) => t.ctx.tmv3_operationPrependServiceOrderInternalNote
   const t = core();
   assert.throws(() => call(t, '   '), /NOTE_EMPTY/);
   assert.throws(() => call(t, 'x'.repeat(1001)), /TOO_LONG/);
-  assert.throws(() => t.ctx.tmv3_operationPrependServiceOrderInternalNote_(0, LINE), /ORDER_ID_REQUIRED/);
+  assert.throws(() => t.ctx.tmv3_sn_prependOrderNote_(0, LINE), /ORDER_ID_REQUIRED/);
   t.world.order.id = 1; assert.throws(() => call(t), /ORDER_READ_MISMATCH/); t.world.order.id = 28656;
   delete t.world.order.internalNotes; assert.throws(() => call(t), /NOTES_PROPERTY_MISSING/);
   assert.strictEqual(t.log.posts.length, 0);
-  // the permission cannot be used for anything else, and other permissions cannot use this action
-  assert.throws(() => t.ctx.tmv3_assertOperationWrite_('serviceNotificationOrderNotes', 'TASK_RELATIONSHIP_PATCH'), /ORDER_NOTES_SCOPE/);
-  assert.throws(() => t.ctx.tmv3_operationPatchTask_(19869, { Id: 19869, StartDateTime: 'x' }, 'serviceNotificationOrderNotes'), /ORDER_NOTES_SCOPE/);
-  assert.throws(() => t.ctx.tmv3_assertOperationWrite_('taskFirstProduction', 'SERVICE_NOTIFICATION_ORDER_NOTE_PREPEND'));
 }
-{ // gated by project mode and the policy flag
-  assert.throws(() => call(core({ mode: 'SHADOW_READ_ONLY' })), /gated by configuration/);
-  assert.throws(() => call(core({ disabled: true })), /gated by configuration/);
+{ // gated by the project's production mode
+  const g = core({ mode: 'SHADOW_READ_ONLY' });
+  assert.throws(() => call(g), /gated by configuration/); assert.strictEqual(g.log.gets, 0);
+  // 00 and 10 need nothing for this feature
+  const shared = fs.readFileSync(dir + '00_Configuration.gs', 'utf8') + fs.readFileSync(dir + '10_Shared_Core.gs', 'utf8');
+  assert.ok(!/serviceNotification|ServiceOrderInternalNote/.test(shared), 'Service notifications live entirely in file 61');
 }
 
 // ---------- file 61 sync, using the harness from service-notifications.test.js ----------
@@ -141,7 +140,7 @@ eval(head.replace("const fs = require('fs'), vm = require('vm'), path = require(
 
 function withNotes(t) {
   t.notes = {}; t.writes = []; t.status = 25;
-  t.ctx.tmv3_operationPrependServiceOrderInternalNote_ = (id, line, opts) => {
+  t.ctx.tmv3_sn_prependOrderNote_ = (id, line, opts) => {
     if (t.failWith) throw Object.assign(new Error(t.failWith), { beforeOrder: '{"id":' + id + ',"lineItems":[1]}', differences: ['order.lineitems[0]: 1 -> null'] });
     if (opts.allowedStatusIds.indexOf(t.status) < 0) return { status: 'ORDER_STATUS_NOT_ALLOWED', orderStatusId: t.status };
     const cur = t.notes[id] || '';

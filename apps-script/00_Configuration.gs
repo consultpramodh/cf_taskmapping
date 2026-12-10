@@ -208,11 +208,6 @@ const TMV3 = Object.freeze({
     taskFirstCanaryExpectedContactId: 56760,
     automationWritesEnabled: false,
     autoMaxWritesPerRun: 1,
-    // Service notifications (61_Service_Notifications.gs): the customer's answer as a new line at the top of
-    // the Service Work Order's Internal Notes. Striven only offers a full-order update, so the lane echoes the
-    // whole order unchanged except Internal Notes and verifies the whole order after the write.
-    // File 61's ORDER_NOTES_MODE decides whether it is used at all.
-    serviceNotificationOrderNotesEnabled: true,
     canaryEventId: '2g1s53ho1qf09d19vsep0p3v0h@google.com',
     canaryVertical: 'PreInspection',
     canaryDate: '2026-09-30',
