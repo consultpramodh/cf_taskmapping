@@ -41,12 +41,14 @@ const TMV3_SN = Object.freeze({
   ARRIVAL_WINDOW_MINUTES: 0,
 
   REPORT_COLUMNS: Object.freeze({
-    orderId: ['WorkOrderId', 'Work Order ID', 'WorkOrder ID', 'SalesOrderId', 'Sales Order ID', 'OrderId', 'Order ID', 'Id'],
+    // Live Service Work Orders report columns: SOId, SONumber, SOStatus (checked 2026-12-10).
+    orderId: ['SOId', 'WorkOrderId', 'Work Order ID', 'WorkOrder ID', 'SalesOrderId', 'Sales Order ID', 'OrderId', 'Order ID', 'Id'],
     orderStatus: ['Status', 'SOStatus', 'SalesOrderStatus', 'Order Status'],
-    orderNumber: ['OrderNumber', 'Order Number', 'SONumber', 'SO Number', 'SalesOrderNumber', 'Sales Order Number', 'WorkOrderNumber', 'Work Order Number', 'SO #'],
+    orderNumber: ['SONumber', 'OrderNumber', 'Order Number', 'SONumber', 'SO Number', 'SalesOrderNumber', 'Sales Order Number', 'WorkOrderNumber', 'Work Order Number', 'SO #'],
     taskId: ['TaskId', 'Task ID', 'ServiceTaskId', 'Id'],
     taskOrderId: ['SalesOrderId', 'Sales Order ID', 'WorkOrderId', 'Work Order ID', 'OrderId', 'Order ID'],
-    taskOrderNumber: ['SalesOrderNumber', 'Sales Order Number', 'OrderNumber', 'Order Number', 'WorkOrderNumber', 'Work Order Number', 'SO Number', 'SO #'],
+    // Live Service Tasks report columns: Type, TaskId, TaskName, Status, SONumber, ... (no order ID column).
+    taskOrderNumber: ['SONumber', 'SalesOrderNumber', 'Sales Order Number', 'OrderNumber', 'Order Number', 'WorkOrderNumber', 'Work Order Number', 'SO Number', 'SO #'],
     taskStatus: ['TaskStatus', 'Task Status', 'Status'],
     taskType: ['TaskType', 'Task Type', 'TaskTypeName', 'Task Type Name', 'Type']
   }),

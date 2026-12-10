@@ -312,4 +312,22 @@ function scenario(over) {
   t.ctx.tmv3_sn_run_(true);
   assert.ok(t.sent[0].body.includes('Service Address: 29 Hilling Dr, Ajax, ON L1S 4Z7'));
 }
+{ // live report shapes (Work Order 29095 / SO 587359, 2026-12-10)
+  const t = scenario({ TEST_MODE: 'false', SEND_ENABLED: 'true' });
+  t.world.woRows = [{ CreatedOn: '11/27/2026 01:31 PM', SONumber: '54321', SOName: 'Clean and Service', CustomerNumber: '31854',
+    CustomerName: 'Jane Doe', ShipToAddressId: 57847, ShipToFullAddress: '29 Hilling Dr, Ajax, ON L1S 4Z7', SOId: 30123,
+    SOStatus: 'In Progress', ServiceWorkOrderScheduledDate: '12/10/2026', ServiceWorkOrderServiceTech: 'Ryan' }];
+  t.world.taskRows = [
+    { Type: 'Service', TaskId: 901, TaskName: 'SO#54321 FP#1', Status: 'Open', SONumber: '54321', Customer: 'Jane Doe', TaskStartDate: '12/15/2026', AssignedTo: 'Ryan' },
+    { Type: 'Service', TaskId: 902, TaskName: 'SO#54321 FP#2', Status: 'Open', SONumber: '54321', Customer: 'Jane Doe' },
+    { Type: 'Service', TaskId: 903, TaskName: 'old', Status: 'Completed', SONumber: '54321' },
+    { Type: 'Service', TaskId: 950, TaskName: 'other', Status: 'Open', SONumber: '99999' }];
+  const r = t.ctx.tmv3_sn_run_(true);
+  assert.strictEqual(r.candidates, 1);
+  assert.deepStrictEqual([...r.items[0].taskIds], ['901', '902']);
+  assert.strictEqual(r.sent, 1, JSON.stringify(r.items[0]));
+  t.world.taskRows = [];   // like SO 587359 today: no Service Task in the report
+  const held = t.ctx.tmv3_sendServiceNotificationTest(30123);
+  assert.strictEqual(held.status, 'NO_OPEN_SERVICE_TASK');
+}
 console.log('ALL PASS');
