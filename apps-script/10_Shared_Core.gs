@@ -14647,13 +14647,39 @@ function tmv3_operationPrependServiceOrderInternalNote_(orderId, line, opts) {
     return { status: 'NOT_NEEDED', orderId: id };
   }
 
-  const payload = JSON.parse(JSON.stringify(before));
+  // Striven reads some order custom fields in a form it will not accept back (live test 2026-12-10):
+  // attachment fields cannot be saved through the API at all, and date fields come back as
+  // "2026-12-18 00:00:00.0000000" but must be sent as "2026-12-18". So the copy sent leaves attachment
+  // fields out and sends dates in plain form. Neither changes any value; the readback still compares every
+  // field, attachment fields included, with what was read.
+  const fieldTypeName = function(f) {
+    const t = get(f, 'fieldType');
+    return String(t && typeof t === 'object' ? tmv3_first_(t, ['name', 'Name']) : (t || ''));
+  };
+  const isAttachmentField = function(f) { return /attach|file|photo|image|picture|signature/i.test(fieldTypeName(f)); };
+  const sendable = function(order) {
+    const copy = JSON.parse(JSON.stringify(order));
+    const cfKey = keyOf(copy, 'customFields');
+    if (cfKey && Array.isArray(copy[cfKey])) {
+      copy[cfKey] = copy[cfKey].filter(function(f) { return !isAttachmentField(f); }).map(function(f) {
+        const vKey = keyOf(f, 'value');
+        const v = vKey ? f[vKey] : null;
+        if (vKey && typeof v === 'string' && /^\d{4}-\d{2}-\d{2}[ T]00:00:00(\.0+)?$/.test(v) &&
+            (/date/i.test(fieldTypeName(f)) || !fieldTypeName(f))) {
+          f[vKey] = v.slice(0, 10);
+        }
+        return f;
+      });
+    }
+    return copy;
+  };
+  const payload = sendable(before);
   const notes = oldNotes && typeof oldNotes === 'object' ? JSON.parse(JSON.stringify(oldNotes)) : { Id: 0 };
   notes[keyOf(notes, 'notesText') || 'NotesText'] = text + (oldText ? '\n' + oldText : '');
   notes[keyOf(notes, 'notesHtml') || 'NotesHtml'] = '<p>' + escapeHtml(text) + '</p>' + oldHtml;
   payload[notesKey] = notes;
-  // Only Internal Notes may differ from what was read.
-  const sentDiff = differences(comparable(before), comparable(payload), 'order', []);
+  // Only Internal Notes may differ from the sendable copy of what was read.
+  const sentDiff = differences(comparable(sendable(before)), comparable(payload), 'order', []);
   if (sentDiff.length) throw new Error('SERVICE_NOTIFICATION_ORDER_PAYLOAD_SHAPE: ' + sentDiff.join('; '));
   if (typeof opts.onBeforeWrite === 'function') opts.onBeforeWrite(JSON.stringify(before));
 

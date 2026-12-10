@@ -5,6 +5,13 @@ const fs = require('fs'), vm = require('vm'), path = require('path'), assert = r
 const dir = path.join(__dirname, '../apps-script/');
 const plain = v => JSON.parse(JSON.stringify(v));
 
+// What Striven does with a full update: saves what it is sent, keeps custom fields it was not sent,
+// gives dates back in its long form, and stamps the update.
+function save(w, b) {
+  const keep = w.order.customFields;
+  w.order = plain(b); w.order.lastUpdatedDate = '2026-12-10T15:00:00';
+  w.order.customFields = keep.map(f => { const sent = (b.customFields || []).find(x => x.id === f.id); return sent && f.id !== 661 ? { ...f, value: sent.value } : f; });
+}
 function core(opts) {
   opts = opts || {};
   const ctx = { console, Logger: { log() {} }, Utilities: { formatDate: () => '' } };
@@ -22,7 +29,11 @@ function core(opts) {
     customerNotes: { id: 4, notesHtml: '<p>Gate code 1234</p>', notesText: 'Gate code 1234' },
     lineItems: [{ id: 1, item: { id: 9, name: 'Fireplace Service Level 1' }, qty: 1, price: 189, taxable: true,
       customColumns: [{ id: 3, name: 'Tech', value: null, valueText: null, isRequired: false }] }],
-    customFields: [{ id: 661, name: 'Scheduled Date', value: '2026-12-10', valueText: null }],
+    customFields: [
+      { id: 96, name: 'Photo Of Fireplace/Part', fieldType: { id: 9, name: 'Attachment' }, value: '5512', valueText: 'fp.jpg' },
+      { id: 661, name: 'Scheduled Date', fieldType: { id: 2, name: 'Date Field' }, value: '2026-12-18 00:00:00.0000000', valueText: null },
+      { id: 662, name: 'Scheduled Time', fieldType: { id: 3, name: 'Time Field' }, value: '16:00:00', valueText: null },
+      { id: 164, name: 'Scheduled?', fieldType: { id: 1, name: 'Yes/No Field' }, value: 'True', valueText: null }],
     orderTotal: 213.57, notesLogCount: 0, lastUpdatedDate: '2026-12-10T10:00:00', lastUpdatedBy: { id: 1, name: 'A' } } };
   const log = { gets: 0, posts: [], before: [], other: [] };
   ctx.tmv3_fetchJson_ = (url, o) => {
@@ -31,7 +42,9 @@ function core(opts) {
     if (m === 'post' && /\/v1\/sales-orders$/.test(url)) {
       const body = JSON.parse(o.payload); log.posts.push(body);
       // default: Striven saves what it is sent and stamps the update
-      (opts.onPost || ((w, b) => { w.order = plain(b); w.order.lastUpdatedDate = '2026-12-10T15:00:00'; }))(world, body);
+      const bad = (body.customFields || []).filter(f => f.id === 96 || / 00:00:00/.test(String(f.value)));
+      if (bad.length && !opts.lenient) throw new Error('Striven request failed HTTP 400: ' + bad.map(f => f.id).join(','));
+      (opts.onPost || save)(world, body);
       return null;
     }
     log.other.push(m + ' ' + url); throw new Error('unexpected ' + m + ' ' + url);
@@ -49,7 +62,10 @@ const call = (t, line, o) => t.ctx.tmv3_operationPrependServiceOrderInternalNote
   assert.strictEqual(t.log.posts.length, 1); assert.strictEqual(t.log.gets, 2);
   const sent = plain(t.log.posts[0]);
   assert.deepStrictEqual(sent.internalNotes, { Id: 0, NotesText: LINE, NotesHtml: '<p>' + LINE.replace('–', '–') + '</p>' });
-  delete sent.internalNotes; delete before.internalNotes;
+  assert.deepStrictEqual(sent.customFields.map(f => f.id), [661, 662, 164], 'attachment field left out');
+  assert.strictEqual(sent.customFields[0].value, '2026-12-18', 'date sent in plain form');
+  assert.strictEqual(sent.customFields[1].value, '16:00:00');
+  delete sent.internalNotes; delete before.internalNotes; delete sent.customFields; delete before.customFields;
   assert.deepStrictEqual(sent, before, 'everything else sent exactly as read');
   assert.strictEqual(t.log.before.length, 1); assert.strictEqual(t.log.before[0].postsSoFar, 0, 'kept before the write');
   assert.strictEqual(JSON.parse(t.log.before[0].json).lineItems[0].price, 189);
@@ -65,26 +81,32 @@ const call = (t, line, o) => t.ctx.tmv3_operationPrependServiceOrderInternalNote
 }
 { // Striven rebuilds the plain text from the html with different spacing: accepted
   const t = core({ notes: { id: 77, notesHtml: '<p>Old note</p>', notesText: 'Old note' }, onPost: (w, b) => {
-    w.order = plain(b); w.order.internalNotes.notesText = LINE + '\n\n Old note\n'; } });
+    save(w, b); w.order.internalNotes.notesText = LINE + '\n\n Old note\n'; } });
   assert.strictEqual(call(t).status, 'PREPENDED_AND_VERIFIED');
 }
 { // Striven drops or changes a line item: caught, with the order as it was and the differences
-  const t = core({ onPost: (w, b) => { w.order = plain(b); w.order.lineItems = []; } });
+  const t = core({ onPost: (w, b) => { save(w, b); w.order.lineItems = []; } });
   let err; try { call(t); } catch (e) { err = e; }
   assert.ok(err && /ORDER_NOTE_READBACK_MISMATCH Work Order 28656/.test(err.message), err && err.message);
   assert.ok(err.differences.some(d => /lineitems/.test(d)), err.differences.join('\n'));
   assert.strictEqual(JSON.parse(err.beforeOrder).lineItems.length, 1);
-  const u = core({ onPost: (w, b) => { w.order = plain(b); w.order.orderTotal = 189; } });
+  const u = core({ onPost: (w, b) => { save(w, b); w.order.orderTotal = 189; } });
   assert.throws(() => call(u), /orderTotal|ordertotal/);
-  const v = core({ onPost: (w, b) => { w.order = plain(b); w.order.customerNotes = null; } });
+  const v = core({ onPost: (w, b) => { save(w, b); w.order.customerNotes = null; } });
   assert.throws(() => call(v), /customernotes/);
+}
+{ // Striven clears the photo field or changes the date: caught
+  const t = core({ onPost: (w, b) => { const keep = w.order.customFields; w.order = plain(b); w.order.customFields = keep.filter(f => f.id !== 96); } });
+  assert.throws(() => call(t), /READBACK_MISMATCH.*customfields/);
+  const u = core({ onPost: (w, b) => { const keep = plain(w.order.customFields); w.order = plain(b); keep[1].value = '2026-12-19 00:00:00.0000000'; w.order.customFields = keep; } });
+  assert.throws(() => call(u), /2026-12-19/);
 }
 { // the note does not save
   const t = core({ onPost: () => {} });
   assert.throws(() => call(t), /Internal Notes are not the new line/);
 }
 { // only the last-updated stamps may change besides the notes
-  const t = core({ onPost: (w, b) => { w.order = plain(b); w.order.lastUpdatedBy = { id: 2, name: 'API' }; w.order.lastUpdatedDate = 'z'; } });
+  const t = core({ onPost: (w, b) => { save(w, b); w.order.lastUpdatedBy = { id: 2, name: 'API' }; w.order.lastUpdatedDate = 'z'; } });
   assert.strictEqual(call(t).status, 'PREPENDED_AND_VERIFIED');
 }
 { // order not In Progress: no write
