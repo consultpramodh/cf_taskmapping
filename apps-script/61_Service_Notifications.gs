@@ -1998,6 +1998,72 @@ function tmv3_resumeServiceTaskFieldWrites() {
   return { status: 'RESUMED', wasStoppedBecause: was || '(was not stopped)' };
 }
 
+/**
+ * Read-only. Finds how Striven saves Sales Order (Work Order) custom fields, from Striven's public API description,
+ * and lists TEST_WORK_ORDER_ID's custom fields: which are required and still empty (Striven refuses a custom-field
+ * save while any required field is empty), and whether the two customer-confirmation fields exist on the Work Order.
+ */
+function tmv3_inspectServiceWorkOrderFieldApi(workOrderId) {
+  const orderId = tmv3_sn_testOrderId_(workOrderId), names = tmv3_sn_taskFieldNames_();
+  const out = { workOrderId: orderId, lookingFor: [names.status, names.note], endpoints: [], operations: {}, schemas: {} };
+  const r = UrlFetchApp.fetch('https://api.striven.com/swagger/v1/swagger.json', { muteHttpExceptions: true });
+  if (r.getResponseCode() === 200) {
+    const json = JSON.parse(r.getContentText());
+    const schemas = (json.components && json.components.schemas) || {};
+    const seen = {};
+    const collect = function(node) {
+      if (!node || typeof node !== 'object') return;
+      if (typeof node.$ref === 'string') {
+        const n = node.$ref.split('/').pop();
+        if (!seen[n] && schemas[n] && Object.keys(seen).length < 12) { seen[n] = schemas[n]; collect(schemas[n]); }
+        return;
+      }
+      Object.keys(node).forEach(function(k) { collect(node[k]); });
+    };
+    Object.keys(json.paths).filter(function(k) { return /sales-?orders?/i.test(k); }).forEach(function(k) {
+      const ops = Object.keys(json.paths[k]);
+      out.endpoints.push(k + ' [' + ops.join(',') + ']');
+      if (/custom-?field/i.test(k) || ops.some(function(m) { return /patch|put/i.test(m); }) && /\{id\}$/i.test(k)) {
+        ops.forEach(function(m) {
+          const op = json.paths[k][m];
+          out.operations[m.toUpperCase() + ' ' + k] = { summary: op.summary || '', description: String(op.description || '').slice(0, 400),
+            requestBody: op.requestBody ? JSON.stringify(op.requestBody.content).slice(0, 600) : null };
+          if (/custom-?field/i.test(k)) collect(op.requestBody);
+        });
+      }
+    });
+    Object.keys(seen).forEach(function(n) { out.schemas[n] = JSON.stringify(seen[n].properties || seen[n]).slice(0, 1500); });
+  } else out.apiDescription = 'HTTP ' + r.getResponseCode();
+
+  const read = function(path) {
+    try { return tmv3_fetchJson_(TMV3.API_BASE + path, { method: 'get' }); } catch (e) { return { readError: String(e && e.message || e).slice(0, 300) }; }
+  };
+  const order = read('/v1/sales-orders/' + encodeURIComponent(orderId)) || {};
+  const fromOrder = order.customFields || order.CustomFields || [];
+  let fields = fromOrder, source = 'GET /v1/sales-orders/{id}';
+  ['/v2/sales-orders/' + orderId + '/custom-fields', '/v1/sales-orders/' + orderId + '/custom-fields'].some(function(p) {
+    if (!out.endpoints.some(function(e) { return e.toLowerCase().indexOf(p.replace(orderId, '{id}').toLowerCase()) === 0; })) return false;
+    const x = read(p);
+    if (Array.isArray(x)) { fields = x; source = 'GET ' + p.replace(orderId, '{id}'); return true; }
+    out.customFieldReadAttempt = { path: p, result: JSON.stringify(x).slice(0, 300) };
+    return false;
+  });
+  const val = function(f) {
+    const v = tmv3_sn_clean_(f.value !== undefined ? f.value : f.Value);
+    return v || tmv3_sn_clean_(f.valueText !== undefined ? f.valueText : f.ValueText);
+  };
+  const nm = function(f) { return tmv3_sn_first_(f, ['name', 'Name', 'fieldName', 'FieldName']); };
+  const req = function(f) { return f.isRequired !== undefined ? f.isRequired : f.IsRequired; };
+  out.fieldsFrom = source;
+  out.customerConfirmationField = (fields || []).some(function(f) { return tmv3_sn_norm_(nm(f)) === tmv3_sn_norm_(names.status); }) ? 'FOUND' : 'MISSING';
+  out.noteField = (fields || []).some(function(f) { return tmv3_sn_norm_(nm(f)) === tmv3_sn_norm_(names.note); }) ? 'FOUND' : 'MISSING';
+  out.requiredButEmpty = (fields || []).filter(function(f) { return req(f) === true && !val(f); }).map(function(f) { return tmv3_sn_first_(f, ['id', 'Id']) + ' ' + nm(f); });
+  out.fields = (fields || []).map(function(f) { return { id: tmv3_sn_first_(f, ['id', 'Id']), name: nm(f), required: req(f), value: val(f) }; });
+  const text = JSON.stringify(out, null, 1);
+  for (let i = 0; i < text.length; i += 7000) Logger.log('part ' + (i / 7000 + 1) + ':\n' + text.slice(i, i + 7000));
+  return out;
+}
+
 /** Run from the editor: what this file has saved for one Work Order (current mode). */
 function tmv3_showServiceNotificationState(workOrderId) {
   const orderId = tmv3_sn_testOrderId_(workOrderId), props = PropertiesService.getScriptProperties();
