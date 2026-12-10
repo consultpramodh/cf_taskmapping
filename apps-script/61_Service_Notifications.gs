@@ -2020,58 +2020,39 @@ function tmv3_probeServiceTaskFieldWrite() {
  * mention custom fields, so we can see how Striven expects them to be written.
  */
 function tmv3_readStrivenTaskApiDocs() {
-  const fetchText = function(url) {
-    try {
-      const r = UrlFetchApp.fetch(url, { muteHttpExceptions: true, followRedirects: true });
-      const raw = r.getContentText();
-      return { code: r.getResponseCode(), raw: raw, text: raw.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, ' ')
-        .replace(/<[^>]+>/g, ' ').replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim() };
-    } catch (e) { return { code: 0, raw: '', text: 'FETCH FAILED: ' + e }; }
-  };
-  const excerpts = function(t) {
-    const bits = [], re = /[\s\S]{0,250}(CustomField|customField)[\s\S]{0,450}/g; let m;
-    while ((m = re.exec(t)) && bits.length < 6) { bits.push(m[0]); re.lastIndex = m.index + m[0].length; }
-    return bits;
-  };
-  const index = fetchText('https://api.striven.com/Help');
-  const refs = [];
-  (index.raw.match(/(?:href|src|data-url|url)\s*[=:]\s*["'][^"']+["']/gi) || []).forEach(function(h) {
-    const u = h.replace(/^[^"']*["']/, '').replace(/["']$/, '');
-    if (refs.indexOf(u) < 0) refs.push(u);
-  });
-  const out = { indexLinks: refs.slice(0, 120), taskMentionsInIndexHtml: [], tries: [] };
-  const re = /[\s\S]{0,120}tasks?[\/"'\-][\s\S]{0,120}/gi; let m;
-  while ((m = re.exec(index.raw)) && out.taskMentionsInIndexHtml.length < 8) { out.taskMentionsInIndexHtml.push(m[0]); re.lastIndex = m.index + m[0].length; }
-  [
-    'https://api.striven.com/swagger/docs/v1', 'https://api.striven.com/swagger/docs/v2',
-    'https://api.striven.com/swagger/v1/swagger.json', 'https://api.striven.com/swagger/v2/swagger.json',
-    'https://api.striven.com/Help/Api/PATCH-v2-tasks-id', 'https://api.striven.com/Help/Api/POST-v2-tasks',
-    'https://api.striven.com/Help/Api/POST-v1-tasks', 'https://api.striven.com/Help/Api/GET-v2-tasks-id',
-    'https://api.striven.com/Help/Tasks', 'https://api.striven.com/Help/v2/Tasks'
-  ].forEach(function(url) {
-    const p = fetchText(url), t = { url: url, code: p.code, length: p.raw.length };
-    if (p.code === 200) {
-      let json = null; try { json = JSON.parse(p.raw); } catch (e) {}
-      if (json && json.paths) {
-        t.taskPaths = Object.keys(json.paths).filter(function(k) { return /task/i.test(k); }).map(function(k) {
-          return k + ' [' + Object.keys(json.paths[k]).join(',') + ']';
-        });
-        const defs = json.definitions || (json.components && json.components.schemas) || {};
-        t.customFieldSchemas = {};
-        Object.keys(defs).filter(function(k) { return /customfield|task/i.test(k); }).slice(0, 25).forEach(function(k) {
-          t.customFieldSchemas[k] = JSON.stringify(defs[k].properties || defs[k]).slice(0, 1500);
-        });
-        ['/v2/tasks/{id}', '/v2/tasks/{taskId}', '/v2/tasks', '/v1/tasks'].forEach(function(k) {
-          if (json.paths[k]) t['op ' + k] = JSON.stringify(json.paths[k]).slice(0, 2500);
-        });
-      } else {
-        t.start = p.text.slice(0, 400);
-        t.customFieldText = excerpts(p.text);
-      }
+  const r = UrlFetchApp.fetch('https://api.striven.com/swagger/v1/swagger.json', { muteHttpExceptions: true });
+  if (r.getResponseCode() !== 200) throw new Error('Striven API description returned ' + r.getResponseCode());
+  const json = JSON.parse(r.getContentText());
+  const schemas = (json.components && json.components.schemas) || json.definitions || {};
+  const seen = {};
+  const collect = function(node) {
+    if (!node || typeof node !== 'object') return;
+    if (typeof node.$ref === 'string') {
+      const name = node.$ref.split('/').pop();
+      if (!seen[name] && schemas[name]) { seen[name] = schemas[name]; collect(schemas[name]); }
+      return;
     }
-    out.tries.push(t);
+    Object.keys(node).forEach(function(k) { collect(node[k]); });
+  };
+  const out = { operations: {}, schemas: {} };
+  ['/v2/tasks/{id}/custom-fields', '/v2/tasks/types/{id}/custom-fields', '/v1/Tasks/{id}/custom-fields'].forEach(function(path) {
+    const ops = json.paths[path];
+    if (!ops) return;
+    Object.keys(ops).forEach(function(m) {
+      const op = ops[m];
+      out.operations[m.toUpperCase() + ' ' + path] = {
+        summary: op.summary || '', description: op.description || '',
+        parameters: (op.parameters || []).map(function(x) { return x.name + ' (' + x.in + ')'; }),
+        requestBody: op.requestBody ? op.requestBody.content : null,
+        responses: Object.keys(op.responses || {})
+      };
+      collect(op.requestBody); collect(op.responses);
+    });
   });
-  Logger.log(JSON.stringify(out, null, 2));
+  Object.keys(seen).forEach(function(n) { out.schemas[n] = seen[n]; });
+  // Logger cuts long output, so log in pieces.
+  const text = JSON.stringify(out, null, 1);
+  for (let i = 0; i < text.length; i += 7000) Logger.log('part ' + (i / 7000 + 1) + ':\n' + text.slice(i, i + 7000));
   return out;
 }
 
