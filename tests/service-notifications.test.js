@@ -27,6 +27,7 @@ function load(over) {
   vm.createContext(ctx);
   vm.runInContext(fs.readFileSync(dir + '00_Configuration.gs', 'utf8'), ctx);
   let src = fs.readFileSync(dir + '61_Service_Notifications.gs', 'utf8');
+  over = Object.assign({ APPOINTMENT_SOURCE: "'TASK_AND_WORK_ORDER'" }, over || {});
   if (over && over.__raw) { src = over.__raw(src); over = Object.assign({}, over); delete over.__raw; }
   for (const [k, v] of Object.entries(over || {})) src = src.replace(new RegExp(`(\\n  ${k}: )[^,\\n]+`), `$1${v}`);
   vm.runInContext(src, ctx, { filename: '61_Service_Notifications.gs' });
@@ -340,5 +341,29 @@ function scenario(over) {
   assert.ok(mail.subject.includes('Work Order #54321 (Striven ID 30123)'), mail.subject);
   assert.ok(mail.body.includes('Why: No open Service Task is linked'));
   assert.ok(mail.body.includes('- Scheduled Time: 09:00:00') && mail.body.includes('- Open Service Tasks found: none'));
+}
+{ // APPOINTMENT_SOURCE = 'TASK' (testing): date/time from the Service Task only
+  const t = scenario({ TEST_MODE: 'false', SEND_ENABLED: 'true', APPOINTMENT_SOURCE: "'TASK'" });
+  t.field('Scheduled?').value = 'False'; t.field('Scheduled Time').value = null;   // like WO 28656
+  t.world.tasks[901].start = t.world.tasks[902].start = `${t.ymd}T13:30:00`;
+  t.world.tasks[901].end = t.world.tasks[902].end = `${t.ymd}T15:00:00`;
+  const r = t.ctx.tmv3_sn_run_(true);
+  assert.strictEqual(r.sent, 1, JSON.stringify(r.items[0]));
+  assert.ok(t.sent[0].body.includes('Arrival Window: 1:30 PM – 3:00 PM'));
+  const s = load({ TEST_MODE: 'false', APPOINTMENT_SOURCE: "'TASK'" });
+  Object.assign(s.world, t.world);
+  const one = s.ctx.tmv3_sendServiceNotificationTest(30123);
+  assert.strictEqual(one.status, 'READY');
+  assert.ok(s.sent[0].body.includes('Date/time from: Service Task'));
+  assert.ok(s.sent[0].body.includes('Scheduled? is not Yes') && s.sent[0].body.includes('Scheduled Time is empty'));
+}
+{ // single test shows today's already-passed appointment; scheduled run does not send it
+  const t = scenario({ TEST_MODE: 'false', SEND_ENABLED: 'true', APPOINTMENT_SOURCE: "'TASK'" });
+  const today = fmt(new Date(), 'America/Toronto', 'yyyy-MM-dd'); t.ymd = today;
+  t.world.tasks[901] = t.world.tasks[902] = { start: `${today}T00:00:00`, end: `${today}T00:30:00` };
+  assert.strictEqual(t.ctx.tmv3_sn_run_(true).items[0].status, 'APPOINTMENT_IN_PAST');
+  const one = t.ctx.tmv3_sendServiceNotificationTest(30123);
+  assert.strictEqual(one.status, 'READY');
+  assert.ok(t.sent[0].body.includes('appointment time has passed'));
 }
 console.log('ALL PASS');

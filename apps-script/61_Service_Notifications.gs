@@ -38,6 +38,11 @@ const TMV3_SN = Object.freeze({
     typeNames: ['Service Work Order'] // order Type.Name must be one of these; [] = not checked
   }),
 
+  // Where the appointment date and time come from:
+  //   'TASK'                 Service Task start/end only (TESTING). Work Order fields are reported, not required.
+  //   'TASK_AND_WORK_ORDER'  Task must match Scheduled? = Yes, Scheduled Date and Scheduled Time (intended live rule).
+  APPOINTMENT_SOURCE: 'TASK',
+
   // Arrival Window shown to the customer:
   //   0  = the Service Task's booked start to end time
   //   N  = Scheduled Time plus N minutes (e.g. 120 for a 2-hour window)
@@ -274,6 +279,27 @@ function tmv3_sn_matchAppointment_(order, schedules) {
   if (Object.keys(keys).length !== 1) return { status: 'TASKS_SCHEDULED_DIFFERENTLY', taskIds: parsed.map(function(p) { return p.taskId; }) };
   const task = parsed[0];
   if (task.start.date !== task.end.date || task.end.minutes <= task.start.minutes) return { status: 'TASK_SCHEDULE_NOT_SAME_DAY' };
+
+  if (TMV3_SN.APPOINTMENT_SOURCE === 'TASK') {
+    const ids0 = parsed.map(function(p) { return p.taskId; });
+    const extra0 = Number(TMV3_SN.ARRIVAL_WINDOW_MINUTES || 0);
+    const end0 = extra0 > 0 ? Math.min(task.start.minutes + extra0, 23 * 60 + 59) : task.end.minutes;
+    const notes = [];
+    const f0 = tmv3_sn_customField_(order, TMV3_SN.WORK_ORDER.scheduledFlag);
+    if (!f0.found || tmv3_sn_norm_(f0.value) !== 'true') notes.push('Scheduled? is not Yes');
+    const d0 = tmv3_sn_customField_(order, TMV3_SN.WORK_ORDER.dateField);
+    const dv = d0.found && d0.value ? tmv3_sn_parseDate_(d0.value, TMV3_SN.WORK_ORDER.dateFormat) : '';
+    if (!dv) notes.push('Scheduled Date is empty');
+    else if (dv !== task.start.date) notes.push('Scheduled Date ' + dv + ' differs from Task date ' + task.start.date);
+    const t0 = tmv3_sn_customField_(order, TMV3_SN.WORK_ORDER.timeField);
+    const tv = t0.found && t0.value ? tmv3_sn_parseTime_(t0.value) : null;
+    if (tv === null) notes.push('Scheduled Time is empty');
+    else if (tv !== task.start.minutes) notes.push('Scheduled Time ' + tmv3_sn_formatMinutes_(tv) + ' differs from Task start ' + tmv3_sn_formatMinutes_(task.start.minutes));
+    return { status: 'MATCHED', source: 'TASK', date: task.start.date, windowStart: task.start.minutes, windowEnd: end0,
+      dateText: tmv3_sn_formatDate_(task.start.date),
+      windowText: tmv3_sn_formatMinutes_(task.start.minutes) + ' – ' + tmv3_sn_formatMinutes_(end0),
+      taskIds: ids0, workOrderNotes: notes };
+  }
 
   const flag = tmv3_sn_customField_(order, TMV3_SN.WORK_ORDER.scheduledFlag);
   if (!flag.found || tmv3_sn_norm_(flag.value) !== 'true') return { status: 'NOT_MARKED_SCHEDULED' };
@@ -537,7 +563,8 @@ function tmv3_sn_taskIdsForOrder_(orderId) {
 }
 
 /** Fresh Striven evidence for one Work Order. */
-function tmv3_sn_evaluate_(orderId, taskIds, nowWall) {
+function tmv3_sn_evaluate_(orderId, taskIds, nowWall, options) {
+  options = options || {};
   const order = tmv3_sn_getOrder_(orderId);
   if (tmv3_sn_id_(order) !== String(orderId)) return { status: 'ORDER_READ_MISMATCH' };
   if (!tmv3_sn_orderStatusOk_(order)) return { status: 'NOT_IN_PROGRESS' };
@@ -549,9 +576,9 @@ function tmv3_sn_evaluate_(orderId, taskIds, nowWall) {
   const base = { orderNumber: tmv3_sn_clean_(tmv3_sn_first_(order, ['orderNumber', 'OrderNumber', 'number', 'Number'])) };
   const appt = tmv3_sn_matchAppointment_(order, (taskIds || []).map(tmv3_sn_getTaskSchedule_));
   if (appt.status !== 'MATCHED') return Object.assign(base, appt);
-  if (appt.date < nowWall.date || (appt.date === nowWall.date && appt.windowStart <= nowWall.minutes)) {
-    return Object.assign(base, { status: 'APPOINTMENT_IN_PAST' });
-  }
+  const past = appt.date < nowWall.date || (appt.date === nowWall.date && appt.windowStart <= nowWall.minutes);
+  if (past && !options.allowPast) return Object.assign(base, { status: 'APPOINTMENT_IN_PAST' });
+  if (past) appt.inPast = true;
   const customer = order.customer || order.Customer || {}, customerId = tmv3_sn_id_(customer);
   const contactId = tmv3_sn_id_(order.contact || order.Contact || {});
   if (!/^\d+$/.test(customerId)) return Object.assign(base, { status: 'ORDER_CUSTOMER_MISSING' });
@@ -781,11 +808,14 @@ function tmv3_sendServiceNotificationTest(workOrderId) {
     minutes: +Utilities.formatDate(now, TMV3_TIMEZONE, 'H') * 60 + +Utilities.formatDate(now, TMV3_TIMEZONE, 'm') };
   const candidate = tmv3_sn_candidates_().filter(function(c) { return c.orderId === orderId; })[0];
   const taskIds = candidate ? candidate.taskIds : tmv3_sn_taskIdsForOrder_(orderId);
-  const ev = tmv3_sn_evaluate_(orderId, taskIds, nowWall);
+  const ev = tmv3_sn_evaluate_(orderId, taskIds, nowWall, { allowPast: true });
   const label = tmv3_sn_label_(ev.orderNumber, orderId);
   if (ev.status === 'READY') {
     const email = tmv3_sn_renderEmail_(ev, false);
-    const note = 'TEST - single Work Order check. Live mode would send this to: ' + ev.email + ' | ' + label + ' | Tasks ' + taskIds.join(', ');
+    const note = 'TEST - single Work Order check. Live mode would send this to: ' + ev.email + ' | ' + label +
+      ' | Tasks ' + taskIds.join(', ') + ' | Date/time from: ' + (ev.source === 'TASK' ? 'Service Task' : 'Task + Work Order') +
+      (ev.inPast ? ' | NOTE: appointment time has passed; a scheduled run would not send this' : '') +
+      (ev.workOrderNotes && ev.workOrderNotes.length ? ' | Work Order: ' + ev.workOrderNotes.join('; ') : '');
     MailApp.sendEmail({ to: to, subject: '[TEST] ' + email.subject, body: note + '\n\n' + email.body,
       htmlBody: '<div style="background:#FFF4CE;border:1px solid #E0B000;padding:8px 12px;margin-bottom:16px;font-family:Arial,sans-serif;font-size:13px;">' + tmv3_sn_esc_(note) + '</div>' + email.htmlBody,
       name: TMV3_SN.SENDER_NAME });
