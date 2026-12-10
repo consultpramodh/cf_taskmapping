@@ -266,6 +266,8 @@ const TMV3_INSTALL_NOTICE_BCC = Object.freeze(['pramodh@classicfireplace.ca']);
 // One-off special projects: booked without a Sales Order on purpose (operator 2026-11-13).
 // Their Install notice never asks for an SO #.
 const TMV3_INSTALL_SPECIAL_PROJECTS = Object.freeze([/^\s*Times\s*-\s*Chatsworth\b/i]);
+// Placeholder bookings ("Hold by Jay"): not a real install yet, so no Install notice at all (operator 2026-12-10).
+const TMV3_INSTALL_NOTICE_SKIP_TITLES = Object.freeze([/^\s*Hold\b/i]);
 
 /** Fresh Striven status of the SO on an Install event: {status:'FOUND', orderId, number, statusId, statusName} or a reason. */
 function tmv3_installFreshOrderStatus_(record) {
@@ -301,6 +303,9 @@ function tmv3_installInvalidSoNumber_(record, typedSo) {
 function tmv3_installNoticeAssessment_(record) {
   const missing = [];
   let order = null;
+  if (TMV3_INSTALL_NOTICE_SKIP_TITLES.some(function(rx) { return rx.test(String(record.title || '')); })) {
+    return {missing:missing,order:order,creatorEmail:'',shouldNotify:false,skipped:'HOLD'};
+  }
   // Sales Orders are 6 digits. A 5-digit number (e.g. "#59298") is a customer #, not an SO.
   // Also read "SO585380-…" / "SO 585380" written straight after other text in the title or notes.
   let so = String(tmv3_clean_(record.orderNumber));

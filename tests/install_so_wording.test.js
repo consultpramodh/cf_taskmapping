@@ -22,6 +22,7 @@ function extract(name) {
 const ctx = {
   TMV3_INSTALL_SPECIAL_PROJECTS: [/^\s*Times\s*-\s*Chatsworth\b/i],
   TMV3_INSTALL_SO_NOT_APPROVED: {},
+  TMV3_INSTALL_NOTICE_SKIP_TITLES: [/^\s*Hold\b/i],
   tmv3_clean_: function(v) { return v === null || v === undefined ? '' : String(v).trim(); },
   tmv3_preInspectionCreatorEmail_: function() { return 'creator@example.com'; },
   tmv3_installFreshOrderStatus_: function(r) { return {status:'FOUND',orderId:1,number:r.orderNumber,statusId:'1',statusName:'approved'}; }
@@ -63,4 +64,16 @@ assert.strictEqual(codes(a), '');
 a = assess({title:'Times - Chatsworth phase 2'});
 assert.strictEqual(codes(a), '');
 
-console.log('install_so_wording: 7 cases passed');
+// 8. Hold placeholder: no notice at all, even with no SO and no address.
+a = assess({title:'Hold by Jay', location:''});
+assert.strictEqual(codes(a), '');
+assert.strictEqual(a.shouldNotify, false);
+
+// 9. A name that merely starts with "Hold..." is not a hold.
+a = assess({title:'Holden Smith install'});
+assert.strictEqual(codes(a), 'SALES_ORDER');
+
+// 10. Hold constant in the source matches the one used here.
+assert(/TMV3_INSTALL_NOTICE_SKIP_TITLES = Object\.freeze\(\[\/\^\\s\*Hold\\b\/i\]\)/.test(src));
+
+console.log('install_so_wording: 10 cases passed');
