@@ -238,7 +238,7 @@ function scenario(over) {
   assert.ok(t.sent[0].body.includes('Arrival Window: 9:00 AM – 11:00 AM'));
   t.field('Scheduled Time').value = '10:00:00';
   r = t.ctx.tmv3_sendServiceNotificationTest('30123');
-  assert.strictEqual(r.status, 'MISMATCH'); assert.ok(t.sent[1].subject.startsWith('[TEST] Held - Work Order 54321 - MISMATCH'));
+  assert.strictEqual(r.status, 'MISMATCH'); assert.ok(t.sent[1].subject.startsWith('[TEST] Held - Work Order #54321 (Striven ID 30123) - MISMATCH'));
   assert.strictEqual(Object.keys(t.props).length, 0);
   assert.throws(() => t.ctx.tmv3_sendServiceNotificationTest('SO#54321'));
 }
