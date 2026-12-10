@@ -226,4 +226,39 @@ function scenario(over) {
   assert.strictEqual(Object.keys(t.props).length, 0);
   assert.throws(() => t.ctx.tmv3_sendServiceNotificationTest('SO#54321'));
 }
+{ // Work Order link: only https links on allowed Striven hosts, only when present
+  const t = scenario({ TEST_MODE: 'false', SEND_ENABLED: 'true' });
+  const f = t.ctx.tmv3_sn_orderDocumentLink_;
+  assert.strictEqual(f({ PublicPrintLink: 'https://classicfireplace.striven.com/p/abc' }), 'https://classicfireplace.striven.com/p/abc');
+  assert.strictEqual(f({ Links: { PrintUrl: 'https://classicfireplace.striven.com/print/1' } }), 'https://classicfireplace.striven.com/print/1');
+  assert.strictEqual(f({ PublicPrintLink: 'https://evil.example.com/x' }), '');
+  assert.strictEqual(f({ PublicPrintLink: 'http://classicfireplace.striven.com/x' }), '');
+  assert.strictEqual(f({ Notes: 'https://classicfireplace.striven.com/x' }), '');
+  t.ctx.tmv3_sn_run_(true);
+  assert.ok(!t.sent[0].htmlBody.includes('View Work Order'), 'no button without a link');
+  const t2 = scenario({ TEST_MODE: 'false', SEND_ENABLED: 'true' });
+  t2.world.orders[30123].PublicPrintLink = 'https://classicfireplace.striven.com/p/abc';
+  t2.ctx.tmv3_sn_run_(true);
+  assert.ok(t2.sent[0].htmlBody.includes('href="https://classicfireplace.striven.com/p/abc"'));
+  assert.ok(t2.sent[0].body.includes('View your Work Order: https://classicfireplace.striven.com/p/abc'));
+  // approved wording in HTML; extras off by default
+  const h = t2.sent[0].htmlBody;
+  for (const phrase of ['has been confirmed.&nbsp; Please find the appointment details below:',
+    'Please ensure the area around the fireplace is accessible and clear of furniture or personal belongings.',
+    'The fireplace should be turned off at least 6 hours before the appointment to allow it to cool.',
+    'can accept all major credit cards (Visa, Mastercard and American Express), debit and cash.&nbsp; E-transfer payments can also be arranged through our office.',
+    'If you have any questions or need to make changes to your appointment, please contact our service department at',
+    'Thank you for choosing Classic Fireplace &amp; BBQ Store!']) assert.ok(h.includes(phrase), phrase);
+  for (const extra of ['View on map', 'Add to calendar', 'Reference: Work Order', 'will arrive within']) assert.ok(!h.includes(extra), extra);
+}
+{ // inspector is read-only and reports fields and links
+  const t = scenario();
+  t.world.orders[30123].PublicPrintLink = 'https://classicfireplace.striven.com/p/abc';
+  const r = t.ctx.tmv3_inspectServiceWorkOrder(30123);
+  assert.ok(r.topLevelFields.includes('CustomFields'));
+  assert.deepStrictEqual(r.customFields.map(f => f.name), ['Service Date', 'Arrival Window']);
+  assert.ok(r.linkValues.some(l => l.startsWith('PublicPrintLink = ')));
+  assert.strictEqual(r.workOrderLinkUsed, 'https://classicfireplace.striven.com/p/abc');
+  assert.strictEqual(t.sent.length, 0); assert.strictEqual(Object.keys(t.props).length, 0);
+}
 console.log('ALL PASS');

@@ -62,6 +62,14 @@ const TMV3_SN = Object.freeze({
   BCC: '',
   OFFICE_ALERT_EMAIL: '',           // mismatch / reschedule alerts; blank = audit only
 
+  // Optional extras in the HTML email. The wording itself is the service department's approved text.
+  SHOW_WORK_ORDER_LINK: true,       // "View Work Order" button, only when Striven returns a printable link
+  SHOW_MAP_LINK: false,             // "View on map" under the address
+  SHOW_CALENDAR_LINK: false,        // "Add to calendar" for the arrival window
+  SHOW_ORDER_REFERENCE: false,      // "Reference: Work Order #"
+  // Hosts a Work Order link may point to; anything else is ignored.
+  WORK_ORDER_LINK_HOSTS: ['classicfireplace.striven.com', 'striven.com'],
+
   SUBJECT: 'Appointment Confirmation - Classic Fireplace & BBQ Store',
   UPDATED_SUBJECT: 'Updated Appointment Confirmation - Classic Fireplace & BBQ Store',
   PHONE_TEXT: '289-624-2929 Ext 1',
@@ -177,6 +185,25 @@ function tmv3_sn_customField_(order, spec) {
   return { found: true, value: tmv3_sn_clean_(v) };
 }
 
+/** A printable/PDF link on the Striven order response, if any, restricted to allowed hosts. */
+function tmv3_sn_orderDocumentLink_(order) {
+  const hosts = TMV3_SN.WORK_ORDER_LINK_HOSTS.map(tmv3_sn_norm_);
+  const keyRx = /(public.*(print|link|url|pdf))|(print.*(link|url))|pdf/i;
+  const found = [];
+  const walk = function(obj, depth) {
+    if (!obj || typeof obj !== 'object' || depth > 2) return;
+    Object.keys(obj).forEach(function(k) {
+      const val = obj[k];
+      if (typeof val === 'string' && keyRx.test(k) && /^https:\/\//i.test(val.trim())) {
+        const host = tmv3_sn_norm_(val.trim().replace(/^https:\/\//i, '').split(/[\/?#]/)[0]);
+        if (hosts.some(function(h) { return host === h || host.slice(-(h.length + 1)) === '.' + h; })) found.push(val.trim());
+      } else if (val && typeof val === 'object') walk(val, depth + 1);
+    });
+  };
+  walk(order, 0);
+  return found.length ? found[0] : '';
+}
+
 function tmv3_sn_orderStatusOk_(order) {
   const raw = order.status !== undefined ? order.status : order.Status;
   const obj = raw && typeof raw === 'object' ? raw : {};
@@ -245,6 +272,7 @@ function tmv3_sn_renderEmail_(input, updated) {
   const body =
     'Hi ' + name + ',\n\n' + intro + '\n\n' +
     'Date: ' + dateText + '\nArrival Window: ' + windowText + '\nService Address: ' + address + '\n\n' +
+    (TMV3_SN.SHOW_WORK_ORDER_LINK && tmv3_sn_clean_(input.workOrderUrl) ? 'View your Work Order: ' + tmv3_sn_clean_(input.workOrderUrl) + '\n\n' : '') +
     'Before Our Visit:\n\n' +
     '* Please ensure the area around the fireplace is accessible and clear of furniture or personal belongings.\n' +
     '* The fireplace should be turned off at least 6 hours before the appointment to allow it to cool.\n\n' +
@@ -254,7 +282,7 @@ function tmv3_sn_renderEmail_(input, updated) {
     'Thank you for choosing Classic Fireplace & BBQ Store!';
   const htmlBody = tmv3_sn_renderHtml_({ name: name, dateText: dateText, windowText: windowText, address: address,
     orderNumber: tmv3_sn_clean_(input.orderNumber), date: input.date, windowStart: input.windowStart,
-    windowEnd: input.windowEnd }, updated);
+    windowEnd: input.windowEnd, workOrderUrl: tmv3_sn_clean_(input.workOrderUrl) }, updated);
   return { subject: updated ? TMV3_SN.UPDATED_SUBJECT : TMV3_SN.SUBJECT, body: body, htmlBody: htmlBody };
 }
 
@@ -281,10 +309,9 @@ function tmv3_sn_renderHtml_(v, updated) {
   const S = TMV3_SN_STYLE, e = tmv3_sn_esc_;
   const badge = updated ? 'APPOINTMENT UPDATED' : 'APPOINTMENT CONFIRMED';
   const lead = updated
-    ? 'Your fireplace service appointment has been updated. Here are your new appointment details.'
-    : 'Your fireplace service appointment has been confirmed. Here are your appointment details.';
+    ? 'Your fireplace service appointment has been updated.&nbsp; Please find the new appointment details below:'
+    : 'Your fireplace service appointment has been confirmed.&nbsp; Please find the appointment details below:';
   const mapUrl = 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(v.address);
-  const calUrl = tmv3_sn_calendarLink_(v);
   const label = function(text) {
     return '<div style="font-family:' + S.font + ';font-size:11px;letter-spacing:1px;text-transform:uppercase;color:' + S.muted + ';font-weight:bold;padding-bottom:4px;">' + text + '</div>';
   };
@@ -296,14 +323,14 @@ function tmv3_sn_renderHtml_(v, updated) {
   const smallLink = function(url, text) {
     return '<a href="' + e(url) + '" style="font-family:' + S.font + ';font-size:13px;color:' + S.accent + ';text-decoration:underline;">' + text + '</a>';
   };
+  const calUrl = TMV3_SN.SHOW_CALENDAR_LINK ? tmv3_sn_calendarLink_(v) : '';
+  const addressLinks = [TMV3_SN.SHOW_MAP_LINK ? 'map' : '', calUrl ? 'cal' : ''].filter(Boolean).map(function(k) {
+    return k === 'map' ? smallLink(mapUrl, 'View on map') : smallLink(calUrl, 'Add to calendar');
+  }).join('&nbsp;&nbsp;&middot;&nbsp;&nbsp;');
   const check = function(text) {
     return '<tr><td valign="top" style="width:28px;padding:6px 0;"><div style="width:20px;height:20px;line-height:20px;border-radius:10px;background:' + S.okBg +
       ';color:' + S.ok + ';font-family:' + S.font + ';font-size:13px;font-weight:bold;text-align:center;">&#10003;</div></td>' +
       '<td style="padding:6px 0;font-family:' + S.font + ';font-size:15px;line-height:22px;color:' + S.ink + ';">' + text + '</td></tr>';
-  };
-  const chip = function(text) {
-    return '<span style="display:inline-block;margin:0 6px 6px 0;padding:5px 10px;border:1px solid ' + S.line +
-      ';border-radius:14px;background:#FFFFFF;font-family:' + S.font + ';font-size:13px;color:' + S.ink + ';white-space:nowrap;">' + text + '</span>';
   };
   const section = function(title, inner) {
     return '<tr><td style="padding:24px 32px 0 32px;">' +
@@ -329,37 +356,43 @@ function tmv3_sn_renderHtml_(v, updated) {
       '<span style="display:inline-block;padding:6px 12px;border-radius:14px;background:' + S.okBg + ';color:' + S.ok +
         ';font-family:' + S.font + ';font-size:12px;font-weight:bold;letter-spacing:1px;">&#10003;&nbsp; ' + badge + '</span>' +
       '<div style="font-family:' + S.font + ';font-size:22px;line-height:30px;font-weight:bold;color:' + S.ink + ';padding-top:16px;">Hi ' + e(v.name) + ',</div>' +
-      '<div style="font-family:' + S.font + ';font-size:15px;line-height:23px;color:' + S.muted + ';padding-top:6px;">' + e(lead) + '</div></td></tr>' +
+      '<div style="font-family:' + S.font + ';font-size:15px;line-height:23px;color:' + S.ink + ';padding-top:6px;">' + lead + '</div></td></tr>' +
 
     // key facts card
     '<tr><td style="padding:20px 32px 0 32px;">' +
       '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:' + S.card + ';border:1px solid ' + S.line + ';border-left:4px solid ' + S.accent + ';border-radius:6px;">' +
       fact('Date', e(v.dateText)) +
-      fact('Arrival Window', e(v.windowText),
-        '<div style="font-family:' + S.font + ';font-size:13px;color:' + S.muted + ';padding-top:4px;">Your technician will arrive within this window.</div>') +
-      fact('Service Address', e(v.address), '<div style="padding-top:6px;">' + smallLink(mapUrl, 'View on map') +
-        (calUrl ? '&nbsp;&nbsp;&middot;&nbsp;&nbsp;' + smallLink(calUrl, 'Add to calendar') : '') + '</div>') +
-      (v.orderNumber ? '<tr><td style="padding:10px 20px;font-family:' + S.font + ';font-size:13px;color:' + S.muted + ';">Reference: Work Order #' + e(v.orderNumber) + '</td></tr>' : '') +
+      fact('Arrival Window', e(v.windowText)) +
+      fact('Service Address', e(v.address), addressLinks ? '<div style="padding-top:6px;">' + addressLinks + '</div>' : '') +
+      (TMV3_SN.SHOW_ORDER_REFERENCE && v.orderNumber ? '<tr><td style="padding:10px 20px;font-family:' + S.font + ';font-size:13px;color:' + S.muted + ';">Reference: Work Order #' + e(v.orderNumber) + '</td></tr>' : '') +
       '</table></td></tr>' +
+
+    // work order document (only when Striven provides a link)
+    (TMV3_SN.SHOW_WORK_ORDER_LINK && v.workOrderUrl ?
+      '<tr><td style="padding:16px 32px 0 32px;">' +
+        '<a href="' + e(v.workOrderUrl) + '" style="display:inline-block;border:2px solid ' + S.accent + ';color:' + S.accent +
+          ';font-family:' + S.font + ';font-size:14px;font-weight:bold;text-decoration:none;padding:10px 18px;border-radius:6px;">View Work Order (PDF)</a>' +
+      '</td></tr>' : '') +
 
     // before our visit
     section('Before Our Visit',
       '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:10px;">' +
       check('Please ensure the area around the fireplace is accessible and clear of furniture or personal belongings.') +
-      check('The fireplace should be turned off <strong>at least 6 hours</strong> before the appointment to allow it to cool.') +
+      check('The fireplace should be turned off at least 6 hours before the appointment to allow it to cool.') +
       '</table>') +
 
     // payment
     section('Payment Options',
-      '<div style="font-family:' + S.font + ';font-size:15px;line-height:22px;color:' + S.ink + ';padding:12px 0 8px 0;">Our technicians carry mobile payment terminals and accept:</div>' +
-      '<div>' + chip('Visa') + chip('Mastercard') + chip('American Express') + chip('Debit') + chip('Cash') + '</div>' +
-      '<div style="font-family:' + S.font + ';font-size:14px;line-height:21px;color:' + S.muted + ';padding-top:4px;">E-transfer payments can also be arranged through our office.</div>') +
+      '<div style="font-family:' + S.font + ';font-size:15px;line-height:22px;color:' + S.ink + ';padding-top:12px;">' +
+        'Our technicians carry mobile payment terminals and can accept all major credit cards (Visa, Mastercard and American Express), debit and cash.&nbsp; ' +
+        'E-transfer payments can also be arranged through our office.</div>') +
 
     // questions + call button
     '<tr><td style="padding:28px 32px 0 32px;">' +
       '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#F8F6F3;border-radius:6px;">' +
       '<tr><td style="padding:20px;">' +
-        '<div style="font-family:' + S.font + ';font-size:15px;line-height:22px;color:' + S.ink + ';padding-bottom:14px;">Questions, or need to make changes to your appointment? Contact our service department.</div>' +
+        '<div style="font-family:' + S.font + ';font-size:15px;line-height:22px;color:' + S.ink + ';padding-bottom:14px;">If you have any questions or need to make changes to your appointment, please contact our service department at ' +
+          '<a href="tel:' + TMV3_SN.PHONE_TEL + '" style="color:' + S.accent + ';font-weight:bold;text-decoration:none;white-space:nowrap;">' + e(TMV3_SN.PHONE_TEXT) + '</a>.</div>' +
         '<a href="tel:' + TMV3_SN.PHONE_TEL + '" style="display:inline-block;background:' + S.accent + ';color:#FFFFFF;font-family:' + S.font +
           ';font-size:15px;font-weight:bold;text-decoration:none;padding:12px 22px;border-radius:6px;">Call ' + e(TMV3_SN.PHONE_TEXT) + '</a>' +
       '</td></tr></table></td></tr>' +
@@ -370,8 +403,7 @@ function tmv3_sn_renderHtml_(v, updated) {
 
     // footer
     '<tr><td style="background:#F8F6F3;border-top:1px solid ' + S.line + ';padding:16px 32px;font-family:' + S.font + ';font-size:12px;line-height:18px;color:' + S.muted + ';">' +
-      'Classic Fireplace &amp; BBQ Store &middot; Service Department &middot; ' + e(TMV3_SN.PHONE_TEXT) + '<br>' +
-      'You are receiving this email because a service appointment was booked for this address.</td></tr>' +
+      'Classic Fireplace &amp; BBQ Store &middot; Service Department &middot; ' + e(TMV3_SN.PHONE_TEXT) + '</td></tr>' +
 
     '</table></td></tr></table>';
 }
@@ -444,7 +476,8 @@ function tmv3_sn_evaluate_(orderId, taskIds, nowWall) {
   const address = tmv3_sn_orderAddress_(order);
   if (!customerName) return Object.assign(base, { status: 'CUSTOMER_NAME_MISSING' });
   if (!address) return Object.assign(base, { status: 'SERVICE_ADDRESS_MISSING' });
-  return Object.assign(base, appt, { status: 'READY', email: contact.email, customerName: customerName, address: address });
+  return Object.assign(base, appt, { status: 'READY', email: contact.email, customerName: customerName, address: address,
+    workOrderUrl: tmv3_sn_orderDocumentLink_(order) });
 }
 
 // ---------- delivery ----------
@@ -621,7 +654,8 @@ function tmv3_sendServiceNotificationSample() {
   const email = tmv3_sn_renderEmail_({ customerName: 'Sample Customer',
     dateText: tmv3_sn_formatDate_(Utilities.formatDate(tomorrow, TMV3_TIMEZONE, 'yyyy-MM-dd')),
     windowText: '9:00 AM – 11:00 AM', address: '123 Sample St, Ajax, ON L1S 1A1', orderNumber: '00000',
-    date: Utilities.formatDate(tomorrow, TMV3_TIMEZONE, 'yyyy-MM-dd'), windowStart: 540, windowEnd: 660 }, false);
+    date: Utilities.formatDate(tomorrow, TMV3_TIMEZONE, 'yyyy-MM-dd'), windowStart: 540, windowEnd: 660,
+    workOrderUrl: 'https://classicfireplace.striven.com/' }, false);
   const to = tmv3_sn_testRecipient_();
   MailApp.sendEmail({ to: to, subject: '[TEST SAMPLE] ' + email.subject,
     body: 'SAMPLE - made-up details, layout check only.\n\n' + email.body,
@@ -660,6 +694,40 @@ function tmv3_sendServiceNotificationTest(workOrderId) {
   }
   tmv3_sn_audit_(orderId, taskIds, 'APPOINTMENT_CONFIRMATION_TEST', ev.status, { to: to, intended: ev.email || '' });
   return { status: ev.status, to: to, intended: ev.email || '', workOrder: label };
+}
+
+/**
+ * Read-only. Logs what Striven returns for one Work Order: top-level fields, custom fields
+ * (name, id, value) and every link-like value. Use it to confirm custom field names and
+ * whether Striven exposes a printable Work Order link. Sends nothing.
+ */
+function tmv3_inspectServiceWorkOrder(workOrderId) {
+  const orderId = tmv3_sn_clean_(workOrderId);
+  if (!/^\d+$/.test(orderId)) throw new Error('Pass the Striven Work Order ID, e.g. tmv3_inspectServiceWorkOrder(30123)');
+  const order = tmv3_sn_getOrder_(orderId);
+  const fields = order.customFields || order.CustomFields || order.infoCustomFields || order.InfoCustomFields || [];
+  const links = [];
+  (function walk(obj, path, depth) {
+    if (!obj || typeof obj !== 'object' || depth > 3) return;
+    Object.keys(obj).forEach(function(k) {
+      const v = obj[k], here = path ? path + '.' + k : k;
+      if (typeof v === 'string' && /^https?:\/\//i.test(v.trim())) links.push(here + ' = ' + v.trim());
+      else if (v && typeof v === 'object') walk(v, here, depth + 1);
+    });
+  })(order, '', 0);
+  const r = {
+    workOrderId: orderId,
+    topLevelFields: Object.keys(order),
+    customFields: (Array.isArray(fields) ? fields : []).map(function(f) {
+      return { id: tmv3_sn_first_(f, ['id', 'Id', 'customFieldId', 'CustomFieldId']),
+        name: tmv3_sn_first_(f, ['name', 'Name', 'label', 'Label', 'fieldName', 'FieldName']),
+        value: f.value !== undefined ? f.value : f.Value };
+    }),
+    linkValues: links,
+    workOrderLinkUsed: tmv3_sn_orderDocumentLink_(order) || '(none found)'
+  };
+  Logger.log(JSON.stringify(r, null, 2));
+  return r;
 }
 
 /** Run once from the editor. Installs one trigger for this file only and reads it back. */
