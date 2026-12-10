@@ -27,20 +27,26 @@ const TMV3_SN = Object.freeze({
   WORK_ORDER: Object.freeze({
     statusId: '25',                 // Striven Order Status: In Progress
     statusName: 'in progress',
-    // Work Order custom fields, matched by name (case-insensitive) or ID.
-    // CONFIRM AGAINST STRIVEN BEFORE ENABLING.
-    dateField: Object.freeze({ names: ['Service Date', 'Appointment Date'], ids: [] }),
-    windowField: Object.freeze({ names: ['Arrival Window'], ids: [] }),
-    dateFormat: 'MDY',              // slash dates: MDY (12/03/2026 = Dec 3) or DMY
-    // Optional extra check on the order's Type.Name (e.g. ['Service Work Order']). Empty = not checked.
-    typeNames: []
+    // Work Order custom fields (confirmed from Striven Work Order 29095), matched by ID or name.
+    dateField: Object.freeze({ names: ['Scheduled Date'], ids: [661] }),         // Date Field
+    timeField: Object.freeze({ names: ['Scheduled Time'], ids: [662] }),         // Time Field: appointment start
+    scheduledFlag: Object.freeze({ names: ['Scheduled?'], ids: [164] }),         // Yes/No Field, must be True
+    dateFormat: 'MDY',              // only used if a date ever arrives as 12/03/2026
+    typeNames: ['Service Work Order'] // order Type.Name must be one of these; [] = not checked
   }),
+
+  // Arrival Window shown to the customer:
+  //   0  = the Service Task's booked start to end time
+  //   N  = Scheduled Time plus N minutes (e.g. 120 for a 2-hour window)
+  ARRIVAL_WINDOW_MINUTES: 0,
 
   REPORT_COLUMNS: Object.freeze({
     orderId: ['WorkOrderId', 'Work Order ID', 'WorkOrder ID', 'SalesOrderId', 'Sales Order ID', 'OrderId', 'Order ID', 'Id'],
     orderStatus: ['Status', 'SOStatus', 'SalesOrderStatus', 'Order Status'],
+    orderNumber: ['OrderNumber', 'Order Number', 'SONumber', 'SO Number', 'SalesOrderNumber', 'Sales Order Number', 'WorkOrderNumber', 'Work Order Number', 'SO #'],
     taskId: ['TaskId', 'Task ID', 'ServiceTaskId', 'Id'],
     taskOrderId: ['SalesOrderId', 'Sales Order ID', 'WorkOrderId', 'Work Order ID', 'OrderId', 'Order ID'],
+    taskOrderNumber: ['SalesOrderNumber', 'Sales Order Number', 'OrderNumber', 'Order Number', 'WorkOrderNumber', 'Work Order Number', 'SO Number', 'SO #'],
     taskStatus: ['TaskStatus', 'Task Status', 'Status'],
     taskType: ['TaskType', 'Task Type', 'TaskTypeName', 'Task Type Name', 'Type']
   }),
@@ -164,6 +170,22 @@ function tmv3_sn_parseWindow_(value) {
   return { start: start, end: end };
 }
 
+/** Striven Time Field → minutes after midnight, or null. Accepts "09:30:00", "9:30 AM",
+ *  "1900-01-01 09:30:00.0000000" and ISO date-times (the date part is ignored). */
+function tmv3_sn_parseTime_(value) {
+  let s = tmv3_sn_clean_(value).toLowerCase().replace(/\./g, '');
+  if (!s) return null;
+  const dt = s.match(/^\d{4}-\d{2}-\d{2}[t ](.+)$/);
+  if (dt) s = dt[1];
+  const m = s.match(/^(\d{1,2}):(\d{2})(?::\d{2}(?:\d+)?)?\s*(am|pm)?(?:z|[+-]\d{2}:?\d{2})?$/);
+  if (!m) return null;
+  let h = +m[1]; const mi = +m[2];
+  if (mi > 59) return null;
+  if (m[3]) { if (h < 1 || h > 12) return null; h = (h % 12) + (m[3] === 'pm' ? 12 : 0); }
+  else if (h > 23) return null;
+  return h * 60 + mi;
+}
+
 function tmv3_sn_formatMinutes_(min) {
   const h = Math.floor(min / 60), m = min % 60;
   return ((h % 12) || 12) + ':' + tmv3_sn_pad_(m) + ' ' + (h < 12 ? 'AM' : 'PM');
@@ -248,24 +270,30 @@ function tmv3_sn_matchAppointment_(order, schedules) {
   const task = parsed[0];
   if (task.start.date !== task.end.date || task.end.minutes <= task.start.minutes) return { status: 'TASK_SCHEDULE_NOT_SAME_DAY' };
 
+  const flag = tmv3_sn_customField_(order, TMV3_SN.WORK_ORDER.scheduledFlag);
+  if (!flag.found || tmv3_sn_norm_(flag.value) !== 'true') return { status: 'NOT_MARKED_SCHEDULED' };
+
   const dateField = tmv3_sn_customField_(order, TMV3_SN.WORK_ORDER.dateField);
-  if (!dateField.found || !dateField.value) return { status: dateField.ambiguous ? 'DATE_FIELD_AMBIGUOUS' : 'DATE_FIELD_EMPTY' };
+  if (!dateField.found || !dateField.value) return { status: dateField.ambiguous ? 'DATE_FIELD_AMBIGUOUS' : 'SCHEDULED_DATE_EMPTY' };
   const woDate = tmv3_sn_parseDate_(dateField.value, TMV3_SN.WORK_ORDER.dateFormat);
-  if (!woDate) return { status: 'DATE_FIELD_UNREADABLE', value: dateField.value };
+  if (!woDate) return { status: 'SCHEDULED_DATE_UNREADABLE', value: dateField.value };
 
-  const winField = tmv3_sn_customField_(order, TMV3_SN.WORK_ORDER.windowField);
-  if (!winField.found || !winField.value) return { status: winField.ambiguous ? 'WINDOW_FIELD_AMBIGUOUS' : 'WINDOW_FIELD_EMPTY' };
-  const win = tmv3_sn_parseWindow_(winField.value);
-  if (!win) return { status: 'WINDOW_FIELD_UNREADABLE', value: winField.value };
+  const timeField = tmv3_sn_customField_(order, TMV3_SN.WORK_ORDER.timeField);
+  if (!timeField.found || !timeField.value) return { status: timeField.ambiguous ? 'TIME_FIELD_AMBIGUOUS' : 'SCHEDULED_TIME_EMPTY' };
+  const woTime = tmv3_sn_parseTime_(timeField.value);
+  if (woTime === null) return { status: 'SCHEDULED_TIME_UNREADABLE', value: timeField.value };
 
+  const ids = parsed.map(function(p) { return p.taskId; });
   const taskText = task.start.date + ' ' + tmv3_sn_formatMinutes_(task.start.minutes) + '–' + tmv3_sn_formatMinutes_(task.end.minutes);
-  const woText = woDate + ' ' + tmv3_sn_formatMinutes_(win.start) + '–' + tmv3_sn_formatMinutes_(win.end);
-  if (woDate !== task.start.date || win.start !== task.start.minutes) {
-    return { status: 'MISMATCH', mismatch: true, task: taskText, workOrder: woText, taskIds: parsed.map(function(p) { return p.taskId; }) };
+  const woText = woDate + ' ' + tmv3_sn_formatMinutes_(woTime);
+  if (woDate !== task.start.date || woTime !== task.start.minutes) {
+    return { status: 'MISMATCH', mismatch: true, task: taskText, workOrder: woText, taskIds: ids };
   }
-  return { status: 'MATCHED', date: woDate, windowStart: win.start, windowEnd: win.end,
-    dateText: tmv3_sn_formatDate_(woDate), windowText: tmv3_sn_formatMinutes_(win.start) + ' – ' + tmv3_sn_formatMinutes_(win.end),
-    taskIds: parsed.map(function(p) { return p.taskId; }) };
+  const extra = Number(TMV3_SN.ARRIVAL_WINDOW_MINUTES || 0);
+  const winEnd = extra > 0 ? Math.min(woTime + extra, 23 * 60 + 59) : task.end.minutes;
+  return { status: 'MATCHED', date: woDate, windowStart: woTime, windowEnd: winEnd,
+    dateText: tmv3_sn_formatDate_(woDate), windowText: tmv3_sn_formatMinutes_(woTime) + ' – ' + tmv3_sn_formatMinutes_(winEnd),
+    taskIds: ids };
 }
 
 // ---------- email ----------
@@ -452,16 +480,22 @@ function tmv3_sn_audit_(orderId, taskIds, action, result, detail) {
 // ---------- gathering ----------
 /** One pass over both reports: candidate Work Orders with their open Service Task IDs and a row fingerprint. */
 function tmv3_sn_candidates_() {
-  const C = TMV3_SN.REPORT_COLUMNS, tasks = {}, taskRows = {}, out = [];
+  const C = TMV3_SN.REPORT_COLUMNS, byId = {}, byNumber = {}, rowsById = {}, rowsByNumber = {}, out = [];
+  const add = function(map, rowMap, key, taskId, row) {
+    (map[key] = map[key] || []);
+    if (map[key].indexOf(taskId) < 0) map[key].push(taskId);
+    (rowMap[key] = rowMap[key] || []).push(JSON.stringify(row));
+  };
   tmv3_sn_reportRows_('TASKS').forEach(function(r) {
-    const orderId = tmv3_sn_clean_(tmv3_sn_first_(r, C.taskOrderId)), taskId = tmv3_sn_clean_(tmv3_sn_first_(r, C.taskId));
-    if (!/^\d+$/.test(orderId) || !/^\d+$/.test(taskId)) return;
+    const taskId = tmv3_sn_clean_(tmv3_sn_first_(r, C.taskId));
+    if (!/^\d+$/.test(taskId)) return;
     const type = tmv3_sn_norm_(tmv3_sn_first_(r, C.taskType));
     if (type && !TMV3_SN.SERVICE_TASK_TYPES.some(function(t) { return type.indexOf(t) >= 0; })) return;
     if (TMV3_SN.CLOSED_TASK_STATUSES.indexOf(tmv3_sn_norm_(tmv3_sn_first_(r, C.taskStatus))) >= 0) return;
-    (tasks[orderId] = tasks[orderId] || []);
-    if (tasks[orderId].indexOf(taskId) < 0) tasks[orderId].push(taskId);
-    (taskRows[orderId] = taskRows[orderId] || []).push(JSON.stringify(r));
+    const orderId = tmv3_sn_clean_(tmv3_sn_first_(r, C.taskOrderId));
+    const orderNumber = tmv3_sn_clean_(tmv3_sn_first_(r, C.taskOrderNumber));
+    if (/^\d+$/.test(orderId)) add(byId, rowsById, orderId, taskId, r);
+    if (orderNumber) add(byNumber, rowsByNumber, orderNumber, taskId, r);
   });
   const seen = {};
   tmv3_sn_reportRows_('WORK_ORDERS').forEach(function(r) {
@@ -469,10 +503,32 @@ function tmv3_sn_candidates_() {
     if (!/^\d+$/.test(id) || seen[id]) return;
     if (status && status !== TMV3_SN.WORK_ORDER.statusName) return;
     seen[id] = true;
-    out.push({ orderId: id, taskIds: (tasks[id] || []).sort(),
-      fingerprint: tmv3_hash_(JSON.stringify(r) + '|' + (taskRows[id] || []).sort().join('|')) });
+    const number = tmv3_sn_clean_(tmv3_sn_first_(r, C.orderNumber));
+    const taskIds = (byId[id] || []).slice();
+    (number ? byNumber[number] || [] : []).forEach(function(t) { if (taskIds.indexOf(t) < 0) taskIds.push(t); });
+    const rows = (rowsById[id] || []).concat(number ? rowsByNumber[number] || [] : []);
+    out.push({ orderId: id, orderNumber: number, taskIds: taskIds.sort(),
+      fingerprint: tmv3_hash_(JSON.stringify(r) + '|' + rows.sort().join('|')) });
   });
   return out;
+}
+
+/** Open Service Task IDs for one order (by ID, or by its order number), straight from the tasks report. */
+function tmv3_sn_taskIdsForOrder_(orderId) {
+  const C = TMV3_SN.REPORT_COLUMNS;
+  const number = tmv3_sn_clean_(tmv3_sn_first_(tmv3_sn_getOrder_(orderId), ['orderNumber', 'OrderNumber']));
+  const ids = [];
+  tmv3_sn_reportRows_('TASKS').forEach(function(r) {
+    const taskId = tmv3_sn_clean_(tmv3_sn_first_(r, C.taskId));
+    if (!/^\d+$/.test(taskId)) return;
+    const type = tmv3_sn_norm_(tmv3_sn_first_(r, C.taskType));
+    if (type && !TMV3_SN.SERVICE_TASK_TYPES.some(function(t) { return type.indexOf(t) >= 0; })) return;
+    if (TMV3_SN.CLOSED_TASK_STATUSES.indexOf(tmv3_sn_norm_(tmv3_sn_first_(r, C.taskStatus))) >= 0) return;
+    const byId = tmv3_sn_clean_(tmv3_sn_first_(r, C.taskOrderId)) === orderId;
+    const byNumber = number && tmv3_sn_clean_(tmv3_sn_first_(r, C.taskOrderNumber)) === number;
+    if ((byId || byNumber) && ids.indexOf(taskId) < 0) ids.push(taskId);
+  });
+  return ids.sort();
 }
 
 /** Fresh Striven evidence for one Work Order. */
@@ -507,6 +563,11 @@ function tmv3_sn_evaluate_(orderId, taskIds, nowWall) {
     const locationId = tmv3_sn_id_(shipTo);
     if (!/^\d+$/.test(locationId) || locationId === '0') return Object.assign(base, { status: 'SHIP_TO_LOCATION_MISSING' });
     address = tmv3_sn_getShipToAddress_(customerId, locationId);
+    if (!address) {
+      // Striven names locations "Last, First - 3531 Garrard Road, Whitby, ON L1R 3L1".
+      const fromName = tmv3_sn_clean_(tmv3_sn_first_(shipTo, ['name', 'Name'])).split(' - ').slice(1).join(' - ');
+      if (/^\d+\s+\S.*,/.test(fromName)) address = fromName;
+    }
     if (!address) return Object.assign(base, { status: 'SHIP_TO_LOCATION_NOT_FOUND', locationId: locationId });
   }
   return Object.assign(base, appt, { status: 'READY', email: contact.email, customerName: customerName, address: address,
@@ -710,7 +771,7 @@ function tmv3_sendServiceNotificationTest(workOrderId) {
   const nowWall = { date: Utilities.formatDate(now, TMV3_TIMEZONE, 'yyyy-MM-dd'),
     minutes: +Utilities.formatDate(now, TMV3_TIMEZONE, 'H') * 60 + +Utilities.formatDate(now, TMV3_TIMEZONE, 'm') };
   const candidate = tmv3_sn_candidates_().filter(function(c) { return c.orderId === orderId; })[0];
-  const taskIds = candidate ? candidate.taskIds : [];
+  const taskIds = candidate ? candidate.taskIds : tmv3_sn_taskIdsForOrder_(orderId);
   const ev = tmv3_sn_evaluate_(orderId, taskIds, nowWall);
   const label = 'Work Order ' + (ev.orderNumber || orderId);
   if (ev.status === 'READY') {
@@ -727,6 +788,22 @@ function tmv3_sendServiceNotificationTest(workOrderId) {
   }
   tmv3_sn_audit_(orderId, taskIds, 'APPOINTMENT_CONFIRMATION_TEST', ev.status, { to: to, intended: ev.email || '' });
   return { status: ev.status, to: to, intended: ev.email || '', workOrder: label };
+}
+
+/** Column names of both reports, and every row that mentions this order's ID or number (max 10 each). */
+function tmv3_sn_reportDiagnostics_(orderId, orderNumber) {
+  const mentions = function(r) {
+    return Object.keys(r).some(function(k) { const v = tmv3_sn_clean_(r[k]); return v === orderId || (orderNumber && v === orderNumber) ||
+      (orderNumber && v.indexOf(orderNumber) >= 0 && v.length < 80); });
+  };
+  const describe = function(which) {
+    try {
+      const rows = tmv3_sn_reportRows_(which);
+      return { totalRows: rows.length, columns: rows.length ? Object.keys(rows[0]) : [],
+        rowsForThisOrder: rows.filter(mentions).slice(0, 10) };
+    } catch (err) { return { error: String(err && err.message || err) }; }
+  };
+  return { serviceWorkOrders: describe('WORK_ORDERS'), serviceTasks: describe('TASKS') };
 }
 
 /**
@@ -762,7 +839,8 @@ function tmv3_inspectServiceWorkOrder(workOrderId) {
         valueText: f.ValueText !== undefined ? f.ValueText : f.valueText };
     }),
     linkValues: links,
-    workOrderLinkUsed: tmv3_sn_orderDocumentLink_(order) || '(none found)'
+    workOrderLinkUsed: tmv3_sn_orderDocumentLink_(order) || '(none found)',
+    reports: tmv3_sn_reportDiagnostics_(orderId, tmv3_sn_clean_(tmv3_sn_first_(order, ['orderNumber', 'OrderNumber'])))
   };
   Logger.log(JSON.stringify(r, null, 2));
   return r;

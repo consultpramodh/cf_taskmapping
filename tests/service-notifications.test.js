@@ -53,19 +53,25 @@ function scenario(over) {
     { TaskId: 903, SalesOrderId: 30123, TaskType: 'Service', TaskStatus: 'Completed' },
     { TaskId: 904, SalesOrderId: 30123, TaskType: 'Delivery', TaskStatus: 'Open' }];
   t.world.tasks = { 901: { start: `${ymd}T09:00:00`, end: `${ymd}T11:00:00` }, 902: { start: `${ymd}T09:00:00`, end: `${ymd}T11:00:00` } };
-  t.world.orders[30123] = { Id: 30123, OrderNumber: '54321', Status: { Id: 25, Name: 'In Progress' },
-    Customer: { Id: 777, Name: 'Doe, Jane' }, Contact: { Id: 888 },
-    Type: { Id: 3, Name: 'Service' },
-    CustomFields: [{ Id: 1, Name: 'Service Date', FieldType: { Id: 4, Name: 'Date' }, SourceId: 0, Value: `${y}-${m}-${d}T00:00:00`, ValueText: `${+m}/${+d}/${y}` },
-      { Id: 2, Name: 'Arrival Window', FieldType: { Id: 6, Name: 'Dropdown' }, SourceId: 0, Value: '9-11 AM', ValueText: '' }],
-    ShipToLocation: { Id: 5, Name: 'Home' } };
+  t.world.orders[30123] = { id: 30123, orderNumber: '54321', status: { id: 25, name: 'In Progress' },
+    type: { id: 44938, name: 'Service Work Order' },
+    customer: { id: 777, name: 'Doe, Jane' }, contact: { id: 888, name: 'Jane Doe' },
+    customFields: [
+      { id: 815, name: 'Needs PO?', fieldType: { id: 1, name: 'Yes/No Field' }, value: null, valueText: null },
+      { id: 164, name: 'Scheduled?', fieldType: { id: 1, name: 'Yes/No Field' }, value: 'True', valueText: null },
+      { id: 661, name: 'Scheduled Date', fieldType: { id: 2, name: 'Date Field' }, value: `${y}-${m}-${d} 00:00:00.0000000`, valueText: null },
+      { id: 662, name: 'Scheduled Time', fieldType: { id: 3, name: 'Time Field' }, value: '09:00:00', valueText: null },
+      { id: 653, name: 'Preferred Time Slots', fieldType: { id: 4, name: 'Alphanumeric Multiline Field' }, value: 'mornings', valueText: null },
+      { id: 794, name: 'Service Tech', fieldType: { id: 5, name: 'Select value from Custom List Items' }, value: '579', valueText: 'Ryan' }],
+    shipToLocation: { id: 5, name: 'Doe, Jane - 29 Hilling Dr, Ajax, ON L1S 4Z7' } };
+  t.field = name => t.world.orders[30123].customFields.find(f => f.name === name);
   t.world.locations = { 777: [{ 'Location ID': '5', 'Customer ID': '777', 'Address 1': '29 Hilling Dr', 'Address 2': '', City: 'Ajax', Province: 'ON', 'Postal Code': 'L1S 4Z7' },
     { 'Location ID': '6', 'Customer ID': '777', 'Address 1': '1 Other Rd', City: 'Whitby', Province: 'ON', 'Postal Code': 'L1N 1A1' }] };
   t.world.contacts[888] = { Name: 'Jane Doe', Email: 'Jane@Example.com', CustomerId: 777 };
   t.ymd = ymd;
-  t.move = (start, end, window) => {
+  t.move = (start, end, time) => {
     for (const id of [901, 902]) Object.assign(t.world.tasks[id], { start: `${t.ymd}T${start}:00`, end: `${t.ymd}T${end}:00` });
-    t.world.orders[30123].CustomFields[1].Value = window;
+    t.field('Scheduled Time').value = time;
     t.world.taskRows[0].Touched = Date.now(); // report rows change when Striven changes
   };
   return t;
@@ -115,7 +121,7 @@ function scenario(over) {
   r = t.ctx.tmv3_sn_run_(true);
   assert.strictEqual(r.items[0].status, 'CONFIRMED_NO_CHANGE');
   assert.deepStrictEqual(t.calls, before, 'no Striven reads when the report rows are unchanged');
-  t.move('13:00', '15:00', '1-3 PM');
+  t.move('13:00', '15:00', '13:00:00');
   r = t.ctx.tmv3_sn_run_(true);
   assert.strictEqual(r.items[0].status, 'RESCHEDULED_OFFICE_ALERT');
   assert.strictEqual(t.sent.length, 2); assert.strictEqual(t.sent[1].to, 'office@example.com');
@@ -125,7 +131,7 @@ function scenario(over) {
 { // SEND_UPDATED policy
   const t = scenario({ TEST_MODE: 'false', SEND_ENABLED: 'true', RESCHEDULE_POLICY: "'SEND_UPDATED'" });
   t.ctx.tmv3_sn_run_(true);
-  t.move('13:00', '15:00', '1:00 PM - 3:00 PM');
+  t.move('13:00', '15:00', '1:00 PM');
   const r = t.ctx.tmv3_sn_run_(true);
   assert.strictEqual(r.items[0].status, 'SENT_UPDATE');
   assert.strictEqual(t.sent[1].subject, 'Updated Appointment Confirmation - Classic Fireplace & BBQ Store');
@@ -133,17 +139,20 @@ function scenario(over) {
 }
 { // holds
   const cases = [
-    [t => { t.world.orders[30123].CustomFields[1].Value = '10-12 AM'; }, 'MISMATCH'],
-    [t => { Object.assign(t.world.orders[30123].CustomFields[0], { Value: '2030-01-01T00:00:00', ValueText: '1/1/2030' }); }, 'MISMATCH'],
-    [t => { t.world.orders[30123].CustomFields.pop(); }, 'WINDOW_FIELD_EMPTY'],
-    [t => { t.world.orders[30123].CustomFields[1].Value = '9-11'; }, 'WINDOW_FIELD_UNREADABLE'],
+    [t => { t.field('Scheduled Time').value = '10:00:00'; }, 'MISMATCH'],
+    [t => { t.field('Scheduled Date').value = '2030-01-01 00:00:00.0000000'; }, 'MISMATCH'],
+    [t => { t.field('Scheduled Time').value = null; }, 'SCHEDULED_TIME_EMPTY'],
+    [t => { t.field('Scheduled Date').value = null; }, 'SCHEDULED_DATE_EMPTY'],
+    [t => { t.field('Scheduled Time').value = 'mornings'; }, 'SCHEDULED_TIME_UNREADABLE'],
+    [t => { t.field('Scheduled?').value = 'False'; }, 'NOT_MARKED_SCHEDULED'],
+    [t => { t.world.orders[30123].type = { id: 1, name: 'Sales Order' }; }, 'ORDER_TYPE_NOT_SERVICE'],
     [t => { t.world.tasks[902].start = `${t.ymd}T10:00:00`; }, 'TASKS_SCHEDULED_DIFFERENTLY'],
     [t => { t.world.taskRows = []; }, 'NO_OPEN_SERVICE_TASK'],
-    [t => { t.world.orders[30123].Status = { Id: 22, Name: 'Approved' }; }, 'NOT_IN_PROGRESS'],
+    [t => { t.world.orders[30123].status = { id: 22, name: 'Approved' }; }, 'NOT_IN_PROGRESS'],
     [t => { t.world.contacts[888].CustomerId = 1; }, 'CONTACT_NOT_OWNED_BY_CUSTOMER'],
     [t => { delete t.world.contacts[888].Email; }, 'CONTACT_EMAIL_MISSING'],
-    [t => { delete t.world.orders[30123].ShipToLocation; }, 'SHIP_TO_LOCATION_MISSING'],
-    [t => { t.world.orders[30123].ShipToLocation = { Id: 99, Name: 'Gone' }; }, 'SHIP_TO_LOCATION_NOT_FOUND'],
+    [t => { delete t.world.orders[30123].shipToLocation; }, 'SHIP_TO_LOCATION_MISSING'],
+    [t => { t.world.orders[30123].shipToLocation = { id: 99, name: 'Gone' }; }, 'SHIP_TO_LOCATION_NOT_FOUND'],
   ];
   for (const [mutate, expected] of cases) {
     const t = scenario({ TEST_MODE: 'false', SEND_ENABLED: 'true', OFFICE_ALERT_EMAIL: "'office@example.com'" });
@@ -162,15 +171,15 @@ function scenario(over) {
 }
 { // held order becomes sendable once Striven is fixed (report rows change)
   const t = scenario({ TEST_MODE: 'false', SEND_ENABLED: 'true' });
-  t.world.orders[30123].CustomFields[1].Value = '10-12 AM';
+  t.field('Scheduled Time').value = '10:00:00';
   t.ctx.tmv3_sn_run_(true);
-  t.move('09:00', '11:00', '9-11 AM');
+  t.move('09:00', '11:00', '09:00:00');
   assert.strictEqual(t.ctx.tmv3_sn_run_(true).sent, 1);
 }
 { // per-run cap on fresh reads
   const t = scenario({ TEST_MODE: 'false', SEND_ENABLED: 'true', MAX_FRESH_ORDERS_PER_RUN: '1' });
   t.world.woRows.push({ WorkOrderId: 30124, Status: 'In Progress' });
-  t.world.orders[30124] = { Id: 30124, Status: { Id: 22 } };
+  t.world.orders[30124] = { id: 30124, status: { id: 22 } };
   const r = t.ctx.tmv3_sn_run_(true);
   assert.strictEqual(r.evaluated, 1); assert.strictEqual(r.deferred, 1);
 }
@@ -195,7 +204,7 @@ function scenario(over) {
   assert.ok(Object.keys(t.props).every(k => k.startsWith('TMV3_SN_TEST_')), 'test state is separate');
   t.ctx.tmv3_sn_run_(true, { forceAll: true }); assert.strictEqual(t.sent.length, 1, 'once per order in test mode too');
   // office alerts are redirected as well
-  t.move('13:00', '15:00', '10-12 AM');
+  t.move('13:00', '15:00', '10:00:00');
   t.ctx.tmv3_sn_run_(true);
   assert.strictEqual(t.sent[1].to, testTo); assert.ok(t.sent[1].subject.startsWith('[TEST] Service appointment mismatch'));
   assert.ok(t.sent[1].body.includes('office@example.com'));
@@ -227,7 +236,7 @@ function scenario(over) {
   assert.strictEqual(r.status, 'READY'); assert.strictEqual(r.intended, 'jane@example.com');
   assert.notStrictEqual(t.sent[0].to, 'jane@example.com');
   assert.ok(t.sent[0].body.includes('Arrival Window: 9:00 AM – 11:00 AM'));
-  t.world.orders[30123].CustomFields[1].Value = '10-12 AM';
+  t.field('Scheduled Time').value = '10:00:00';
   r = t.ctx.tmv3_sendServiceNotificationTest('30123');
   assert.strictEqual(r.status, 'MISMATCH'); assert.ok(t.sent[1].subject.startsWith('[TEST] Held - Work Order 54321 - MISMATCH'));
   assert.strictEqual(Object.keys(t.props).length, 0);
@@ -266,23 +275,41 @@ function scenario(over) {
   const t = scenario();
   t.world.orders[30123].PublicPrintLink = 'https://classicfireplace.striven.com/p/abc';
   const r = t.ctx.tmv3_inspectServiceWorkOrder(30123);
-  assert.ok(r.topLevelFields.includes('CustomFields'));
-  assert.deepStrictEqual(r.customFields.map(f => f.name), ['Service Date', 'Arrival Window']);
+  assert.ok(r.topLevelFields.includes('customFields'));
+  assert.ok(r.customFields.some(f => f.name === 'Scheduled Time'));
+  assert.ok(r.reports.serviceWorkOrders.columns.includes('WorkOrderId'));
+  assert.strictEqual(r.reports.serviceTasks.rowsForThisOrder.length, 4);
   assert.ok(r.linkValues.some(l => l.startsWith('PublicPrintLink = ')));
   assert.strictEqual(r.workOrderLinkUsed, 'https://classicfireplace.striven.com/p/abc');
   assert.strictEqual(t.sent.length, 0); assert.strictEqual(Object.keys(t.props).length, 0);
 }
-{ // Striven dropdown: Value is the option ID, ValueText the label
-  const t = scenario({ TEST_MODE: 'false', SEND_ENABLED: 'true' });
-  t.world.orders[30123].CustomFields[1].Value = '1187';
-  t.world.orders[30123].CustomFields[1].ValueText = '9:00 AM - 11:00 AM';
+{ // Striven Time Field formats, and arrival window options
+  const { ctx } = load();
+  for (const [v, m] of [['09:30:00', 570], ['9:30 AM', 570], ['1900-01-01 13:15:00.0000000', 795], ['2026-12-10T08:00:00', 480], ['9:30', 570]])
+    assert.strictEqual(ctx.tmv3_sn_parseTime_(v), m, v);
+  assert.strictEqual(ctx.tmv3_sn_parseTime_('morning'), null);
+  const t = scenario({ TEST_MODE: 'false', SEND_ENABLED: 'true', ARRIVAL_WINDOW_MINUTES: '120' });
+  t.world.tasks[901].end = t.world.tasks[902].end = `${t.ymd}T10:00:00`;
   assert.strictEqual(t.ctx.tmv3_sn_run_(true).sent, 1);
-  assert.ok(t.sent[0].body.includes('Service Address: 29 Hilling Dr, Ajax, ON L1S 4Z7'), 'address from ShipToLocation Id 5');
+  assert.ok(t.sent[0].body.includes('Arrival Window: 9:00 AM – 11:00 AM'), 'Scheduled Time + 120 min');
 }
-{ // optional Type check
-  const t = scenario({ TEST_MODE: 'false', SEND_ENABLED: 'true', __raw: src => src.replace('typeNames: []', "typeNames: ['Service Work Order']") });
-  assert.strictEqual(t.ctx.tmv3_sn_run_(true).items[0].status, 'ORDER_TYPE_NOT_SERVICE');
-  const ok = scenario({ TEST_MODE: 'false', SEND_ENABLED: 'true', __raw: src => src.replace('typeNames: []', "typeNames: ['Service']") });
-  assert.strictEqual(ok.ctx.tmv3_sn_run_(true).sent, 1);
+{ // reports joined by order number (no order ID on task rows)
+  const t = scenario({ TEST_MODE: 'false', SEND_ENABLED: 'true' });
+  t.world.woRows = [{ WorkOrderId: 30123, Status: 'In Progress', OrderNumber: '54321' }];
+  t.world.taskRows = t.world.taskRows.map(r => { const c = { ...r, SalesOrderNumber: '54321' }; delete c.SalesOrderId; return c; });
+  const r = t.ctx.tmv3_sn_run_(true);
+  assert.strictEqual(r.sent, 1, JSON.stringify(r.items[0]));
+}
+{ // order missing from the Work Orders report: single test still finds its tasks
+  const t = scenario({ TEST_MODE: 'false' });
+  t.world.woRows = [];
+  const r = t.ctx.tmv3_sendServiceNotificationTest(30123);
+  assert.strictEqual(r.status, 'READY', JSON.stringify(r));
+}
+{ // address from the ShipToLocation name when the location lookup has nothing
+  const t = scenario({ TEST_MODE: 'false', SEND_ENABLED: 'true' });
+  t.world.locations = {};
+  t.ctx.tmv3_sn_run_(true);
+  assert.ok(t.sent[0].body.includes('Service Address: 29 Hilling Dr, Ajax, ON L1S 4Z7'));
 }
 console.log('ALL PASS');
