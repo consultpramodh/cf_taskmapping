@@ -180,7 +180,7 @@
       }
       if (d.answered) {
         el('answered').textContent = d.answered === 'CONFIRMED'
-          ? '✓ You confirmed this appointment. Thank you! You can still ask for a different time below.'
+          ? '\u2713 You confirmed this appointment. Thank you! You can still ask for a different time below.'
           : 'You asked for a different time. Our service team will contact you. You can send another note below.';
         show('answered', true);
       }
