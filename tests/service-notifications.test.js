@@ -550,6 +550,10 @@ const tokenOf = url => decodeURIComponent(url.match(/sn=([^&]+)/)[1]);
   const e = scenario({ WEB_APP_URL: WEB, GO_LIVE_DATE: "'2099-01-01'" });
   const er = e.ctx.tmv3_sendServiceNotificationTest(30123);
   assert.strictEqual(er.savedTestState, true);
+  assert.ok(e.sent[0].body.includes('Buttons open the response page and record your answer'));
+  const nb = scenario({});
+  nb.ctx.tmv3_sendServiceNotificationTest(30123);
+  assert.ok(nb.sent[0].body.includes('NO BUTTONS: response page URL not found'), 'missing buttons are called out');
   assert.ok(e.sent[0].body.includes('before GO_LIVE_DATE'));
   const tok = tokenOf(linkOf(e.sent[0].htmlBody, 'c'));
   assert.ok(e.ctx.tmv3_serviceResponseSubmit(tok, { type: 'CONFIRMED', home: true, clear: true, off: true }).ok);
@@ -639,6 +643,16 @@ const tokenOf = url => decodeURIComponent(url.match(/sn=([^&]+)/)[1]);
   assert.deepStrictEqual([...Object.keys(t.sheets)].sort(), ['Service Customer Responses', 'Service Notification Log']);
   assert.ok(/NOT SET/.test(r.responsePage) && /NOT SET/.test(r.officeEmail));
   assert.ok(t.props.TMV3_SN_LINK_SECRET.length >= 64);
+  // the page URL survives pasting a new copy of the file (WEB_APP_URL blank again)
+  const w = load({ WEB_APP_URL: WEB });
+  assert.ok(/WEB_APP_URL setting/.test(w.ctx.tmv3_setupServiceNotifications().responsePageFrom));
+  const pasted = load();
+  Object.assign(pasted.props, w.props);
+  const pr = pasted.ctx.tmv3_setupServiceNotifications();
+  assert.ok(/saved by setup/.test(pr.responsePageFrom) && /AKfyTEST\/exec$/.test(pr.responsePage), JSON.stringify(pr));
+  const dev = load({ __raw: s => s.replace("getService: () => ({ getUrl: () => '' })", "x") });
+  dev.ctx.ScriptApp = { getService: () => ({ getUrl: () => 'https://script.google.com/macros/s/AKfyTEST/dev' }), getProjectTriggers: () => [] };
+  assert.strictEqual(dev.ctx.tmv3_sn_webAppUrl_(), '', 'a /dev URL is never used in customer emails');
 }
 { // Sheets timeouts: retried; a tab created without its header gets one; setup reports instead of failing
   const t = load();

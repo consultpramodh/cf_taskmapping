@@ -46,7 +46,7 @@ const TMV3_SN = Object.freeze({
   // The Apps Script web app's /exec URL (Deploy > New deployment > Web app, Execute as: Me, Who has access: Anyone).
   // Blank = Script Property TMV3_SN_WEB_APP_URL, then the current deployment's URL. With no web app the
   // buttons fall back to a pre-filled email to REPLY_TO, and with neither they are left out.
-  WEB_APP_URL: '',
+  WEB_APP_URL: 'https://script.google.com/macros/s/AKfycbyjf4IoNxKm32bG6M83GQqsJZ252-3265p_C3UfHSW8Xizr826gVr873GGpKK08OFxY/exec',
   CONFIRM_CHECKLIST_REQUIRED: true, // the customer must tick all three readiness items to confirm
 
   // ===== What gets sent =====
@@ -1070,11 +1070,20 @@ function tmv3_sn_readToken_(token) {
   if (diff) return null;
   return { tag: m[1] === 'T' ? 'TEST_' : '', orderId: m[2], apptHash: m[3] };
 }
-function tmv3_sn_webAppUrl_() {
-  let u = tmv3_sn_clean_(TMV3_SN.WEB_APP_URL);
-  if (!u) { try { u = tmv3_sn_clean_(PropertiesService.getScriptProperties().getProperty(TMV3_SN.WEB_APP_URL_PROPERTY)); } catch (e) { u = ''; } }
-  if (!u) { try { u = tmv3_sn_clean_(ScriptApp.getService().getUrl()); } catch (e) { u = ''; } }
-  return /^https:\/\/script\.google\.com\/(a\/macros\/[^\/]+|macros)\/s\/[^\/?#]+\/exec$/.test(u) ? u : '';
+const TMV3_SN_EXEC_URL = /^https:\/\/script\.google\.com\/(a\/macros\/[^\/]+|macros)\/s\/[^\/?#]+\/exec$/;
+/** The response page's /exec URL: WEB_APP_URL, else the copy setup saved in Script Properties
+ *  (so pasting a new version of this file does not lose it), else the deployment's own URL. */
+function tmv3_sn_webAppUrl_() { return tmv3_sn_webAppUrlSource_().url; }
+function tmv3_sn_webAppUrlSource_() {
+  const cfg = tmv3_sn_clean_(TMV3_SN.WEB_APP_URL);
+  if (TMV3_SN_EXEC_URL.test(cfg)) return { url: cfg, source: 'WEB_APP_URL setting' };
+  let saved = '';
+  try { saved = tmv3_sn_clean_(PropertiesService.getScriptProperties().getProperty(TMV3_SN.WEB_APP_URL_PROPERTY)); } catch (e) { saved = ''; }
+  if (TMV3_SN_EXEC_URL.test(saved)) return { url: saved, source: 'saved by setup (Script Property ' + TMV3_SN.WEB_APP_URL_PROPERTY + ')' };
+  let live = '';
+  try { live = tmv3_sn_clean_(ScriptApp.getService().getUrl()); } catch (e) { live = ''; }
+  if (TMV3_SN_EXEC_URL.test(live)) return { url: live, source: 'current deployment' };
+  return { url: '', source: cfg ? 'WEB_APP_URL is not a /exec web app URL: ' + cfg : 'not found' };
 }
 /** {confirm, reschedule, via:'page'|'email'} for one appointment, or null when there is no way to answer. */
 function tmv3_sn_responseLinks_(orderId, appt) {
@@ -1664,12 +1673,18 @@ function tmv3_setupServiceNotifications() {
     }
   });
   tmv3_sn_secret_();
+  // Keep the response page URL across pastes of this file.
+  if (TMV3_SN_EXEC_URL.test(tmv3_sn_clean_(TMV3_SN.WEB_APP_URL))) {
+    PropertiesService.getScriptProperties().setProperty(TMV3_SN.WEB_APP_URL_PROPERTY, tmv3_sn_clean_(TMV3_SN.WEB_APP_URL));
+  }
+  const pageSource = tmv3_sn_webAppUrlSource_();
   const trigger = ScriptApp.getProjectTriggers().some(function(t) { return t.getHandlerFunction() === TMV3_SN.HANDLER; });
   const webApp = tmv3_sn_webAppUrl_();
   const r = {
     mode: tmv3_sn_testing_() ? 'TEST (all emails to ' + tmv3_sn_testRecipient_() + ')' : 'LIVE',
     sendEnabled: TMV3_SN.SEND_ENABLED === true, projectMode: TMV3.MODE, trigger: trigger,
     spreadsheet: TMV3_SN.LOG_SPREADSHEET_ID || 'Task Mapping spreadsheet', sheets: sheets,
+    responsePageFrom: pageSource.source,
     responsePage: webApp || 'NOT SET - deploy the web app and set WEB_APP_URL; until then buttons ' + (TMV3_SN.REPLY_TO ? 'open an email to ' + TMV3_SN.REPLY_TO : 'are left out'),
     replyTo: TMV3_SN.REPLY_TO || 'NOT SET (replies go to the account that installed the trigger)',
     officeEmail: TMV3_SN.OFFICE_EMAIL || 'NOT SET' + (tmv3_sn_testing_() ? ' (test recipient used while testing)' : ' - digest, call list and alerts are not sent'),
@@ -1776,7 +1791,9 @@ function tmv3_sendServiceNotificationTest(workOrderId) {
       (ev.inPast ? ' | NOTE: appointment time has passed; a scheduled run would not send this' : '') +
       (TMV3_SN.GO_LIVE_DATE && ev.date < TMV3_SN.GO_LIVE_DATE ? ' | NOTE: before GO_LIVE_DATE; a scheduled run would not send this' : '') +
       (ev.workOrderNotes && ev.workOrderNotes.length ? ' | Work Order: ' + ev.workOrderNotes.join('; ') : '') +
-      (saved ? ' | Saved as test confirmation: the buttons work, and reminders/digest include it' : '');
+      (saved ? ' | Saved as test confirmation: reminders and the digest include it' : '') +
+      (links ? (links.via === 'page' ? ' | Buttons open the response page' + (saved ? ' and record your answer' : ' (sample, nothing saved)') : ' | Buttons open an email to ' + TMV3_SN.REPLY_TO)
+        : ' | NO BUTTONS: response page URL not found. Set WEB_APP_URL and run tmv3_setupServiceNotifications');
     MailApp.sendEmail({ to: to, subject: '[TEST] ' + email.subject, body: note + '\n\n' + email.body,
       htmlBody: '<div style="background:#FFF4CE;border:1px solid #E0B000;padding:8px 12px;margin-bottom:16px;font-family:Arial,sans-serif;font-size:13px;">' + tmv3_sn_esc_(note) + '</div>' + email.htmlBody,
       name: TMV3_SN.SENDER_NAME });
