@@ -258,7 +258,13 @@ function tmv3_sendInstallMissingSoReminders_(scope) {
 // follow-ups use the same timing rules as PreInspection (tmv3_preInspectionNotificationDecision_).
 // While ON, it replaces the older plain "Sales Order # missing" reminder.
 var TMV3_INSTALL_NOTICE_ENABLED = true;    // ON since 2026-11-18 (TEST email approved)
-const TMV3_INSTALL_SO_NOT_APPROVED = Object.freeze({'18':'incomplete','19':'quoted','20':'pending approval'});
+// Striven official Order Status IDs (same table as tmv3_taskFirstFreshOrderOwnershipById_).
+const TMV3_INSTALL_SO_STATUS_BY_ID = Object.freeze({'18':'incomplete','19':'quoted','20':'pending approval',
+  '21':'declined','22':'approved','23':'canceled','24':'lost','25':'in progress','27':'completed'});
+// Only these pass with no notice (operator 2026-12-10). In Progress / Completed stay accepted because
+// go-back and return visits are booked against an SO that has already moved past Approved
+// (same operator rule as the Install RECREATE_TASK path, 2026-11-18). Every other status is flagged.
+const TMV3_INSTALL_SO_ACCEPTED_STATUSES = Object.freeze(['approved','in progress','completed']);
 // Install notices only for events from today through the next 14 days (operator 2026-11-18).
 const TMV3_INSTALL_NOTICE_LOOKAHEAD_DAYS = 14;
 // Install notices: CC Jay + Thang (tmv3_preInspectionNotificationCc_), BCC Pramodh (operator 2026-11-18).
@@ -318,30 +324,35 @@ function tmv3_installNoticeAssessment_(record) {
   const special = TMV3_INSTALL_SPECIAL_PROJECTS.some(function(rx) { return rx.test(String(record.title || '')); });
   if (!so && special) {
     // Special project: no Sales Order by design.
-  } else if (!so) {
-    // A number IS labelled as the SO but is not 6 digits (e.g. "SO#57174"): say so, instead of
-    // calling it missing while the title plainly shows an SO # (operator 2026-12-10).
-    const invalid = tmv3_installInvalidSoNumber_(record, typedSo);
+  } else {
+    // A number IS labelled as the SO but is not 6 digits (e.g. "SO#57174"). Ask Striven before
+    // rejecting it (operator 2026-12-10): a real SO with that number gets the normal status check.
+    const invalid = so ? '' : tmv3_installInvalidSoNumber_(record, typedSo);
     if (invalid) {
+      const probe = tmv3_installFreshOrderStatus_(Object.assign({}, record, {orderNumber:invalid}));
+      if (probe.status === 'FOUND') { so = invalid; order = probe; record = Object.assign({}, record, {orderNumber:so}); }
+    }
+    if (!so && invalid) {
       const hint = invalid.length < 6 ? 'Sales Orders have 6 digits; this looks like a customer #' : 'Sales Orders have 6 digits';
       missing.push({code:'SO_INVALID',field:'Sales Order',message:'SO #' + invalid + ' is not a valid Sales Order # (' + hint + ')',
         now:'SO #' + invalid + ' — not a valid Sales Order # (' + hint + ')',should:'Sales Order # of the Approved order'});
-    } else {
+    } else if (!so) {
       missing.push({code:'SALES_ORDER',field:'Sales Order',message:'Sales Order # missing',now:'Sales Order # missing',should:'Sales Order # of the Approved order'});
-    }
-  } else {
-    order = tmv3_installFreshOrderStatus_(record);
-    if (order.status === 'FOUND') {
-      const label = TMV3_INSTALL_SO_NOT_APPROVED[order.statusId];
-      // ID and name must agree, so a renamed status never sends an email.
-      if (label && label === order.statusName) {
-        const shown = label.replace(/\b\w/g, function(c) { return c.toUpperCase(); });
-        missing.push({code:'SO_NOT_APPROVED',field:'Sales Order',message:'Sales Order #' + order.number + ' is ' + shown + ', not Approved',
-          now:'SO #' + order.number + ' — ' + shown,should:'SO #' + order.number + ' — Approved'});
+    } else {
+      order = order || tmv3_installFreshOrderStatus_(record);
+      if (order.status === 'FOUND') {
+        const label = TMV3_INSTALL_SO_STATUS_BY_ID[order.statusId];
+        const name = order.statusName === 'cancelled' ? 'canceled' : order.statusName;
+        // ID and name must agree, so a renamed or unknown status never sends an email on a guess.
+        if (label && label === name && TMV3_INSTALL_SO_ACCEPTED_STATUSES.indexOf(label) < 0) {
+          const shown = label.replace(/\b\w/g, function(c) { return c.toUpperCase(); });
+          missing.push({code:'SO_NOT_APPROVED',field:'Sales Order',message:'Sales Order #' + order.number + ' is ' + shown + ', not Approved',
+            now:'SO #' + order.number + ' — ' + shown,should:'SO #' + order.number + ' — Approved'});
+        }
+      } else if (order.status === 'SO_NOT_FOUND_OR_NOT_UNIQUE' || order.status === 'NO_VALID_SO_NUMBER') {
+        missing.push({code:'SO_NOT_FOUND',field:'Sales Order',message:'Sales Order #' + (order.number || '') + ' not found in Striven',
+          now:'SO #' + (order.number || '?') + ' — not found',should:'The correct Sales Order #'});
       }
-    } else if (order.status === 'SO_NOT_FOUND_OR_NOT_UNIQUE' || order.status === 'NO_VALID_SO_NUMBER') {
-      missing.push({code:'SO_NOT_FOUND',field:'Sales Order',message:'Sales Order #' + (order.number || '') + ' not found in Striven',
-        now:'SO #' + (order.number || '?') + ' — not found',should:'The correct Sales Order #'});
     }
   }
   const streetInNotes = /\b\d{1,6}\s+[A-Za-z][\w'.-]*(?:\s+[A-Za-z][\w'.-]*){0,3}\s+(?:St|Street|Ave|Avenue|Rd|Road|Dr|Drive|Cres|Crescent|Blvd|Boulevard|Ct|Court|Ln|Lane|Way|Pl|Place|Trail|Terrace|Circle|Cir|Pkwy|Parkway|Gate|Hwy|Highway|Line|Sideroad)\b/i

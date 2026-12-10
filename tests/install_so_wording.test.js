@@ -19,19 +19,34 @@ function extract(name) {
   return src.slice(start, i + 1);
 }
 
+function extractConst(name) {
+  const start = src.indexOf('const ' + name + ' =');
+  assert(start >= 0, 'missing ' + name);
+  return src.slice(start, src.indexOf(');', start) + 2).replace(/^const /, 'var ');
+}
+
+// Fake Striven: SO number -> [statusId, statusName]. Anything else is "not found".
+let striven = {};
+const lookups = [];
 const ctx = {
-  TMV3_INSTALL_SPECIAL_PROJECTS: [/^\s*Times\s*-\s*Chatsworth\b/i],
-  TMV3_INSTALL_SO_NOT_APPROVED: {},
-  TMV3_INSTALL_NOTICE_SKIP_TITLES: [/^\s*Hold\b/i],
   tmv3_clean_: function(v) { return v === null || v === undefined ? '' : String(v).trim(); },
   tmv3_preInspectionCreatorEmail_: function() { return 'creator@example.com'; },
-  tmv3_installFreshOrderStatus_: function(r) { return {status:'FOUND',orderId:1,number:r.orderNumber,statusId:'1',statusName:'approved'}; }
+  tmv3_installFreshOrderStatus_: function(r) {
+    const n = String(r.orderNumber);
+    lookups.push(n);
+    if (!striven[n]) return {status:'SO_NOT_FOUND_OR_NOT_UNIQUE',number:n};
+    return {status:'FOUND',orderId:1,number:n,statusId:striven[n][0],statusName:striven[n][1]};
+  }
 };
 vm.createContext(ctx);
+['TMV3_INSTALL_SO_STATUS_BY_ID', 'TMV3_INSTALL_SO_ACCEPTED_STATUSES', 'TMV3_INSTALL_SPECIAL_PROJECTS', 'TMV3_INSTALL_NOTICE_SKIP_TITLES']
+  .forEach(function(n) { vm.runInContext(extractConst(n), ctx); });
 ['tmv3_installBareSoNumber_', 'tmv3_installInvalidSoNumber_', 'tmv3_installNoticeAssessment_']
   .forEach(function(n) { vm.runInContext(extract(n), ctx); });
 const assess = function(rec) { return ctx.tmv3_installNoticeAssessment_(Object.assign({location:'40 Main St, Ajax, ON'}, rec)); };
 const codes = function(a) { return a.missing.map(function(m) { return m.code; }).join(','); };
+
+striven = {'585380':['22','approved']};
 
 // 1. The reported case: 5-digit number labelled SO#.
 let a = assess({title:'SO#57174 - Kanika & Scot Wortley - (416) 992-4467'});
@@ -73,7 +88,40 @@ assert.strictEqual(a.shouldNotify, false);
 a = assess({title:'Holden Smith install'});
 assert.strictEqual(codes(a), 'SALES_ORDER');
 
-// 10. Hold constant in the source matches the one used here.
-assert(/TMV3_INSTALL_NOTICE_SKIP_TITLES = Object\.freeze\(\[\/\^\\s\*Hold\\b\/i\]\)/.test(src));
+// 10. A 5-digit SO# is looked up in Striven before it is called invalid.
+lookups.length = 0;
+assess({title:'SO#57174 - Kanika & Scot Wortley'});
+assert(lookups.indexOf('57174') >= 0, '57174 was not looked up in Striven');
 
-console.log('install_so_wording: 10 cases passed');
+// 11. ...and if Striven has it as Approved, there is no Sales Order issue.
+striven['57174'] = ['22','approved'];
+assert.strictEqual(codes(assess({title:'SO#57174 - Kanika & Scot Wortley'})), '');
+
+// 12. ...and if Striven has it as Quoted, it is "not Approved", not "invalid".
+striven['57174'] = ['19','quoted'];
+a = assess({title:'SO#57174 - Kanika & Scot Wortley'});
+assert.strictEqual(codes(a), 'SO_NOT_APPROVED');
+assert.strictEqual(a.missing[0].now, 'SO #57174 — Quoted');
+delete striven['57174'];
+
+// 13-18. Only Approved / In Progress / Completed pass; every other known status is flagged.
+[['22','approved',''], ['25','in progress',''], ['27','completed',''],
+ ['23','canceled','SO_NOT_APPROVED'], ['23','cancelled','SO_NOT_APPROVED'], ['21','declined','SO_NOT_APPROVED'],
+ ['24','lost','SO_NOT_APPROVED'], ['20','pending approval','SO_NOT_APPROVED'], ['18','incomplete','SO_NOT_APPROVED']]
+  .forEach(function(c) {
+    striven['600001'] = [c[0], c[1]];
+    assert.strictEqual(codes(assess({title:'SO#600001 - Test'})), c[2], c[1]);
+  });
+striven['600001'] = ['23','canceled'];
+assert.strictEqual(assess({title:'SO#600001 - Test'}).missing[0].now, 'SO #600001 — Canceled');
+
+// 19. Unknown or mismatched status: no email on a guess.
+striven['600001'] = ['99','archived'];
+assert.strictEqual(codes(assess({title:'SO#600001 - Test'})), '');
+striven['600001'] = ['22','quoted'];
+assert.strictEqual(codes(assess({title:'SO#600001 - Test'})), '');
+
+// 20. A 6-digit SO that Striven doesn't have: "not found".
+assert.strictEqual(codes(assess({title:'SO#699999 - Test'})), 'SO_NOT_FOUND');
+
+console.log('install_so_wording: 20 cases passed');
