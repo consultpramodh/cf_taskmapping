@@ -274,7 +274,8 @@ function scenario(over) {
   for (const phrase of ['has been confirmed.&nbsp; Please find the appointment details below:',
     'Please ensure the area around the fireplace is accessible and clear of furniture or personal belongings.',
     'The fireplace should be turned off at least 6 hours before the appointment to allow it to cool.',
-    'can accept all major credit cards (Visa, Mastercard and American Express), debit and cash.&nbsp; E-transfer payments can also be arranged through our office.',
+    'Our technicians carry mobile payment terminals and accept:', '>American Express</span>', '>Cash</span>',
+    'E-transfer payments can also be arranged through our office.',
     'If you have any questions or need to make changes to your appointment, please contact our service department at',
     'Thank you for choosing Classic Fireplace &amp; BBQ Store!']) assert.ok(h.includes(phrase), phrase);
   for (const extra of ['View on map', 'Add to calendar', 'Reference: Work Order', 'will arrive within']) assert.ok(!h.includes(extra), extra);

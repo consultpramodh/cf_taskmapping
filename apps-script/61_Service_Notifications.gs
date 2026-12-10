@@ -398,6 +398,10 @@ function tmv3_sn_renderHtml_(v, updated) {
       ';color:' + S.ok + ';font-family:' + S.font + ';font-size:13px;font-weight:bold;text-align:center;">&#10003;</div></td>' +
       '<td style="padding:6px 0;font-family:' + S.font + ';font-size:15px;line-height:22px;color:' + S.ink + ';">' + text + '</td></tr>';
   };
+  const chip = function(text) {
+    return '<span style="display:inline-block;margin:0 6px 6px 0;padding:5px 10px;border:1px solid ' + S.line +
+      ';border-radius:14px;background:#FFFFFF;font-family:' + S.font + ';font-size:13px;color:' + S.ink + ';white-space:nowrap;">' + text + '</span>';
+  };
   const section = function(title, inner) {
     return '<tr><td style="padding:24px 32px 0 32px;">' +
       '<div style="font-family:' + S.font + ';font-size:16px;font-weight:bold;color:' + S.ink + ';padding-bottom:8px;border-bottom:2px solid ' + S.accent + ';display:inline-block;">' + title + '</div>' +
@@ -449,9 +453,9 @@ function tmv3_sn_renderHtml_(v, updated) {
 
     // payment
     section('Payment Options',
-      '<div style="font-family:' + S.font + ';font-size:15px;line-height:22px;color:' + S.ink + ';padding-top:12px;">' +
-        'Our technicians carry mobile payment terminals and can accept all major credit cards (Visa, Mastercard and American Express), debit and cash.&nbsp; ' +
-        'E-transfer payments can also be arranged through our office.</div>') +
+      '<div style="font-family:' + S.font + ';font-size:15px;line-height:22px;color:' + S.ink + ';padding:12px 0 8px 0;">Our technicians carry mobile payment terminals and accept:</div>' +
+      '<div>' + chip('Visa') + chip('Mastercard') + chip('American Express') + chip('Debit') + chip('Cash') + '</div>' +
+      '<div style="font-family:' + S.font + ';font-size:14px;line-height:21px;color:' + S.muted + ';padding-top:4px;">E-transfer payments can also be arranged through our office.</div>') +
 
     // questions + call button
     '<tr><td style="padding:28px 32px 0 32px;">' +
