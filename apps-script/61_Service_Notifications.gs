@@ -252,19 +252,128 @@ function tmv3_sn_renderEmail_(input, updated) {
     'Our technicians carry mobile payment terminals and can accept all major credit cards (Visa, Mastercard and American Express), debit and cash.  E-transfer payments can also be arranged through our office.\n\n' +
     'If you have any questions or need to make changes to your appointment, please contact our service department at ' + TMV3_SN.PHONE_TEXT + '.\n\n' +
     'Thank you for choosing Classic Fireplace & BBQ Store!';
-  const htmlBody =
-    '<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5;color:#222;">' +
-    '<p>Hi ' + tmv3_sn_esc_(name) + ',</p><p>' + tmv3_sn_esc_(intro).replace('.  ', '.&nbsp; ') + '</p>' +
-    '<p><strong>Date:</strong> ' + tmv3_sn_esc_(dateText) + '<br><strong>Arrival Window:</strong> ' + tmv3_sn_esc_(windowText) +
-    '<br><strong>Service Address:</strong> ' + tmv3_sn_esc_(address) + '</p>' +
-    '<p><strong>Before Our Visit:</strong></p><ul>' +
-    '<li>Please ensure the area around the fireplace is accessible and clear of furniture or personal belongings.</li>' +
-    '<li>The fireplace should be turned off at least 6 hours before the appointment to allow it to cool.</li></ul>' +
-    '<p><strong>Payment Options:</strong><br>Our technicians carry mobile payment terminals and can accept all major credit cards (Visa, Mastercard and American Express), debit and cash.&nbsp; E-transfer payments can also be arranged through our office.</p>' +
-    '<p>If you have any questions or need to make changes to your appointment, please contact our service department at ' +
-    '<a href="tel:' + TMV3_SN.PHONE_TEL + '">' + tmv3_sn_esc_(TMV3_SN.PHONE_TEXT) + '</a>.</p>' +
-    '<p>Thank you for choosing Classic Fireplace &amp; BBQ Store!</p></div>';
+  const htmlBody = tmv3_sn_renderHtml_({ name: name, dateText: dateText, windowText: windowText, address: address,
+    orderNumber: tmv3_sn_clean_(input.orderNumber), date: input.date, windowStart: input.windowStart,
+    windowEnd: input.windowEnd }, updated);
   return { subject: updated ? TMV3_SN.UPDATED_SUBJECT : TMV3_SN.SUBJECT, body: body, htmlBody: htmlBody };
+}
+
+// ---------- HTML email (table layout + inline styles: Gmail, Outlook and phone mail apps) ----------
+const TMV3_SN_STYLE = Object.freeze({
+  font: "Arial,'Helvetica Neue',Helvetica,sans-serif",
+  ink: '#1F2933', muted: '#5F6B76', line: '#E6E1DA', page: '#F4F1EC',
+  brand: '#231F1C', accent: '#B4531A', card: '#FFF8F1', ok: '#1E7B4F', okBg: '#E7F4EC'
+});
+
+function tmv3_sn_calendarLink_(v) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(v.date || '')) || !(v.windowEnd > v.windowStart)) return '';
+  const d = String(v.date).replace(/-/g, '');
+  const t = function(min) { return tmv3_sn_pad_(Math.floor(min / 60)) + tmv3_sn_pad_(min % 60) + '00'; };
+  return 'https://calendar.google.com/calendar/render?action=TEMPLATE' +
+    '&text=' + encodeURIComponent('Fireplace service - Classic Fireplace & BBQ Store') +
+    '&dates=' + d + 'T' + t(v.windowStart) + '/' + d + 'T' + t(v.windowEnd) +
+    '&ctz=' + encodeURIComponent(TMV3_TIMEZONE) +
+    '&details=' + encodeURIComponent('Technician arrival window. Questions or changes: ' + TMV3_SN.PHONE_TEXT) +
+    '&location=' + encodeURIComponent(v.address);
+}
+
+function tmv3_sn_renderHtml_(v, updated) {
+  const S = TMV3_SN_STYLE, e = tmv3_sn_esc_;
+  const badge = updated ? 'APPOINTMENT UPDATED' : 'APPOINTMENT CONFIRMED';
+  const lead = updated
+    ? 'Your fireplace service appointment has been updated. Here are your new appointment details.'
+    : 'Your fireplace service appointment has been confirmed. Here are your appointment details.';
+  const mapUrl = 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(v.address);
+  const calUrl = tmv3_sn_calendarLink_(v);
+  const label = function(text) {
+    return '<div style="font-family:' + S.font + ';font-size:11px;letter-spacing:1px;text-transform:uppercase;color:' + S.muted + ';font-weight:bold;padding-bottom:4px;">' + text + '</div>';
+  };
+  const fact = function(lbl, value, extra) {
+    return '<tr><td style="padding:14px 20px;border-bottom:1px solid ' + S.line + ';">' + label(lbl) +
+      '<div style="font-family:' + S.font + ';font-size:18px;line-height:24px;color:' + S.ink + ';font-weight:bold;">' + value + '</div>' +
+      (extra || '') + '</td></tr>';
+  };
+  const smallLink = function(url, text) {
+    return '<a href="' + e(url) + '" style="font-family:' + S.font + ';font-size:13px;color:' + S.accent + ';text-decoration:underline;">' + text + '</a>';
+  };
+  const check = function(text) {
+    return '<tr><td valign="top" style="width:28px;padding:6px 0;"><div style="width:20px;height:20px;line-height:20px;border-radius:10px;background:' + S.okBg +
+      ';color:' + S.ok + ';font-family:' + S.font + ';font-size:13px;font-weight:bold;text-align:center;">&#10003;</div></td>' +
+      '<td style="padding:6px 0;font-family:' + S.font + ';font-size:15px;line-height:22px;color:' + S.ink + ';">' + text + '</td></tr>';
+  };
+  const chip = function(text) {
+    return '<span style="display:inline-block;margin:0 6px 6px 0;padding:5px 10px;border:1px solid ' + S.line +
+      ';border-radius:14px;background:#FFFFFF;font-family:' + S.font + ';font-size:13px;color:' + S.ink + ';white-space:nowrap;">' + text + '</span>';
+  };
+  const section = function(title, inner) {
+    return '<tr><td style="padding:24px 32px 0 32px;">' +
+      '<div style="font-family:' + S.font + ';font-size:16px;font-weight:bold;color:' + S.ink + ';padding-bottom:8px;border-bottom:2px solid ' + S.accent + ';display:inline-block;">' + title + '</div>' +
+      inner + '</td></tr>';
+  };
+
+  return '' +
+    // inbox preview text (hidden)
+    '<div style="display:none;max-height:0;overflow:hidden;mso-hide:all;font-size:1px;line-height:1px;color:' + S.page + ';">' +
+      e((updated ? 'Updated: ' : 'Confirmed: ') + v.dateText + ', ' + v.windowText + '.') + '</div>' +
+    '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:' + S.page + ';">' +
+    '<tr><td align="center" style="padding:24px 12px;">' +
+    '<table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px;background:#FFFFFF;border:1px solid ' + S.line + ';border-radius:8px;overflow:hidden;">' +
+
+    // header
+    '<tr><td style="background:' + S.brand + ';padding:22px 32px;border-top:4px solid ' + S.accent + ';">' +
+      '<div style="font-family:' + S.font + ';font-size:20px;font-weight:bold;color:#FFFFFF;">Classic Fireplace &amp; BBQ Store</div>' +
+      '<div style="font-family:' + S.font + ';font-size:13px;color:#D9CFC4;padding-top:2px;">Service Department</div></td></tr>' +
+
+    // badge + greeting
+    '<tr><td style="padding:28px 32px 0 32px;">' +
+      '<span style="display:inline-block;padding:6px 12px;border-radius:14px;background:' + S.okBg + ';color:' + S.ok +
+        ';font-family:' + S.font + ';font-size:12px;font-weight:bold;letter-spacing:1px;">&#10003;&nbsp; ' + badge + '</span>' +
+      '<div style="font-family:' + S.font + ';font-size:22px;line-height:30px;font-weight:bold;color:' + S.ink + ';padding-top:16px;">Hi ' + e(v.name) + ',</div>' +
+      '<div style="font-family:' + S.font + ';font-size:15px;line-height:23px;color:' + S.muted + ';padding-top:6px;">' + e(lead) + '</div></td></tr>' +
+
+    // key facts card
+    '<tr><td style="padding:20px 32px 0 32px;">' +
+      '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:' + S.card + ';border:1px solid ' + S.line + ';border-left:4px solid ' + S.accent + ';border-radius:6px;">' +
+      fact('Date', e(v.dateText)) +
+      fact('Arrival Window', e(v.windowText),
+        '<div style="font-family:' + S.font + ';font-size:13px;color:' + S.muted + ';padding-top:4px;">Your technician will arrive within this window.</div>') +
+      fact('Service Address', e(v.address), '<div style="padding-top:6px;">' + smallLink(mapUrl, 'View on map') +
+        (calUrl ? '&nbsp;&nbsp;&middot;&nbsp;&nbsp;' + smallLink(calUrl, 'Add to calendar') : '') + '</div>') +
+      (v.orderNumber ? '<tr><td style="padding:10px 20px;font-family:' + S.font + ';font-size:13px;color:' + S.muted + ';">Reference: Work Order #' + e(v.orderNumber) + '</td></tr>' : '') +
+      '</table></td></tr>' +
+
+    // before our visit
+    section('Before Our Visit',
+      '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:10px;">' +
+      check('Please ensure the area around the fireplace is accessible and clear of furniture or personal belongings.') +
+      check('The fireplace should be turned off <strong>at least 6 hours</strong> before the appointment to allow it to cool.') +
+      '</table>') +
+
+    // payment
+    section('Payment Options',
+      '<div style="font-family:' + S.font + ';font-size:15px;line-height:22px;color:' + S.ink + ';padding:12px 0 8px 0;">Our technicians carry mobile payment terminals and accept:</div>' +
+      '<div>' + chip('Visa') + chip('Mastercard') + chip('American Express') + chip('Debit') + chip('Cash') + '</div>' +
+      '<div style="font-family:' + S.font + ';font-size:14px;line-height:21px;color:' + S.muted + ';padding-top:4px;">E-transfer payments can also be arranged through our office.</div>') +
+
+    // questions + call button
+    '<tr><td style="padding:28px 32px 0 32px;">' +
+      '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#F8F6F3;border-radius:6px;">' +
+      '<tr><td style="padding:20px;">' +
+        '<div style="font-family:' + S.font + ';font-size:15px;line-height:22px;color:' + S.ink + ';padding-bottom:14px;">Questions, or need to make changes to your appointment? Contact our service department.</div>' +
+        '<a href="tel:' + TMV3_SN.PHONE_TEL + '" style="display:inline-block;background:' + S.accent + ';color:#FFFFFF;font-family:' + S.font +
+          ';font-size:15px;font-weight:bold;text-decoration:none;padding:12px 22px;border-radius:6px;">Call ' + e(TMV3_SN.PHONE_TEXT) + '</a>' +
+      '</td></tr></table></td></tr>' +
+
+    // sign-off
+    '<tr><td style="padding:28px 32px 28px 32px;font-family:' + S.font + ';font-size:15px;line-height:22px;color:' + S.ink + ';">' +
+      'Thank you for choosing Classic Fireplace &amp; BBQ Store!</td></tr>' +
+
+    // footer
+    '<tr><td style="background:#F8F6F3;border-top:1px solid ' + S.line + ';padding:16px 32px;font-family:' + S.font + ';font-size:12px;line-height:18px;color:' + S.muted + ';">' +
+      'Classic Fireplace &amp; BBQ Store &middot; Service Department &middot; ' + e(TMV3_SN.PHONE_TEXT) + '<br>' +
+      'You are receiving this email because a service appointment was booked for this address.</td></tr>' +
+
+    '</table></td></tr></table>';
 }
 
 // ---------- Striven reads (Task Mapping shared core) ----------
@@ -511,7 +620,8 @@ function tmv3_sendServiceNotificationSample() {
   const tomorrow = new Date(Date.now() + 86400000);
   const email = tmv3_sn_renderEmail_({ customerName: 'Sample Customer',
     dateText: tmv3_sn_formatDate_(Utilities.formatDate(tomorrow, TMV3_TIMEZONE, 'yyyy-MM-dd')),
-    windowText: '9:00 AM – 11:00 AM', address: '123 Sample St, Ajax, ON L1S 1A1' }, false);
+    windowText: '9:00 AM – 11:00 AM', address: '123 Sample St, Ajax, ON L1S 1A1', orderNumber: '00000',
+    date: Utilities.formatDate(tomorrow, TMV3_TIMEZONE, 'yyyy-MM-dd'), windowStart: 540, windowEnd: 660 }, false);
   const to = tmv3_sn_testRecipient_();
   MailApp.sendEmail({ to: to, subject: '[TEST SAMPLE] ' + email.subject,
     body: 'SAMPLE - made-up details, layout check only.\n\n' + email.body,
