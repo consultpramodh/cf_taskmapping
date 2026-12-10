@@ -23,6 +23,9 @@ const TMV3_SN = Object.freeze({
   // so switching to live later still confirms every customer. Set false only to go live.
   TEST_MODE: true,
   TEST_RECIPIENT: '',               // blank = TMV3.OPERATIONS.verticalFailureAlertEmail
+  // Work Order used when tmv3_sendServiceNotificationTest / tmv3_inspectServiceWorkOrder are run
+  // from the editor's Run button (which cannot pass a value). Striven ID = number in the order's URL.
+  TEST_WORK_ORDER_ID: '29095',
 
   WORK_ORDER: Object.freeze({
     statusId: '25',                 // Striven Order Status: In Progress
@@ -771,8 +774,7 @@ function tmv3_sendServiceNotificationSample() {
  * result to the test recipient only, whether it would send or be held. Saves no state.
  */
 function tmv3_sendServiceNotificationTest(workOrderId) {
-  const orderId = tmv3_sn_clean_(workOrderId);
-  if (!/^\d+$/.test(orderId)) throw new Error('Pass the Striven Work Order ID, e.g. tmv3_sendServiceNotificationTest(30123)');
+  const orderId = tmv3_sn_testOrderId_(workOrderId);
   const to = tmv3_sn_testRecipient_();
   const now = new Date();
   const nowWall = { date: Utilities.formatDate(now, TMV3_TIMEZONE, 'yyyy-MM-dd'),
@@ -809,6 +811,17 @@ function tmv3_sendServiceNotificationTest(workOrderId) {
   }
   tmv3_sn_audit_(orderId, taskIds, 'APPOINTMENT_CONFIRMATION_TEST', ev.status, { to: to, intended: ev.email || '' });
   return { status: ev.status, to: to, intended: ev.email || '', workOrder: label };
+}
+
+/** The Work Order ID passed in, or TEST_WORK_ORDER_ID when run from the Run button (which passes an event object). */
+function tmv3_sn_testOrderId_(workOrderId) {
+  const given = (workOrderId === undefined || workOrderId === null || typeof workOrderId === 'object') ? '' : tmv3_sn_clean_(workOrderId);
+  const orderId = given || tmv3_sn_clean_(TMV3_SN.TEST_WORK_ORDER_ID);
+  if (!/^\d+$/.test(orderId)) {
+    throw new Error('Set TEST_WORK_ORDER_ID at the top of 61_Service_Notifications.gs to a Striven Work Order ID ' +
+      '(the number in the order\'s URL), then run again.');
+  }
+  return orderId;
 }
 
 /** Plain-English reason for a held confirmation. */
@@ -860,8 +873,7 @@ function tmv3_sn_reportDiagnostics_(orderId, orderNumber) {
  * whether Striven exposes a printable Work Order link. Sends nothing.
  */
 function tmv3_inspectServiceWorkOrder(workOrderId) {
-  const orderId = tmv3_sn_clean_(workOrderId);
-  if (!/^\d+$/.test(orderId)) throw new Error('Pass the Striven Work Order ID, e.g. tmv3_inspectServiceWorkOrder(30123)');
+  const orderId = tmv3_sn_testOrderId_(workOrderId);
   const order = tmv3_sn_getOrder_(orderId);
   const fields = order.customFields || order.CustomFields || order.infoCustomFields || order.InfoCustomFields || [];
   const links = [];

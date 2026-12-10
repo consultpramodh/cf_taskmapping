@@ -241,6 +241,13 @@ function scenario(over) {
   assert.strictEqual(r.status, 'MISMATCH'); assert.ok(t.sent[1].subject.startsWith('[TEST] Held - Work Order #54321 (Striven ID 30123) - MISMATCH'));
   assert.strictEqual(Object.keys(t.props).length, 0);
   assert.throws(() => t.ctx.tmv3_sendServiceNotificationTest('SO#54321'));
+  // Run button: no argument (or an event object) uses TEST_WORK_ORDER_ID
+  const rb = scenario({ TEST_MODE: 'false', TEST_WORK_ORDER_ID: "'30123'" });
+  assert.strictEqual(rb.ctx.tmv3_sendServiceNotificationTest().status, 'READY');
+  assert.strictEqual(rb.ctx.tmv3_sendServiceNotificationTest({ authMode: 'FULL' }).status, 'READY');
+  assert.strictEqual(rb.ctx.tmv3_inspectServiceWorkOrder().workOrderId, '30123');
+  const none = scenario({ TEST_WORK_ORDER_ID: "''" });
+  assert.throws(() => none.ctx.tmv3_sendServiceNotificationTest(), /TEST_WORK_ORDER_ID/);
 }
 { // Work Order link: only https links on allowed Striven hosts, only when present
   const t = scenario({ TEST_MODE: 'false', SEND_ENABLED: 'true' });
