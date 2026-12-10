@@ -288,6 +288,15 @@ function tmv3_installFreshOrderStatus_(record) {
     statusId:String(tmv3_first_(st, ['Id','id']) || ''),statusName:tmv3_norm_(tmv3_first_(st, ['Name','name']) || '')};
 }
 
+/** A number written as the SO # that is not a valid (6-digit) Sales Order #, e.g. "SO#57174"; '' if none. */
+function tmv3_installInvalidSoNumber_(record, typedSo) {
+  const typed = String(typedSo || '').replace(/^\s*(?:SO)?\s*#?\s*/i, '');
+  if (/^\d{4,8}$/.test(typed) && typed.length !== 6) return typed;
+  const m = /\bSO\s*#?\s*(\d{4,8})(?!\d)/.exec(String(record && record.title || '') + ' ' +
+    String(record && (record.descriptionClean || record.rawDescription) || ''));
+  return m && m[1].length !== 6 ? m[1] : '';
+}
+
 /** What is wrong with one install event right now (dynamic list, like the PreInspection assessment). */
 function tmv3_installNoticeAssessment_(record) {
   const missing = [];
@@ -295,6 +304,7 @@ function tmv3_installNoticeAssessment_(record) {
   // Sales Orders are 6 digits. A 5-digit number (e.g. "#59298") is a customer #, not an SO.
   // Also read "SO585380-…" / "SO 585380" written straight after other text in the title or notes.
   let so = String(tmv3_clean_(record.orderNumber));
+  const typedSo = so;
   if (!/^\d{6}$/.test(so)) {
     const m = /SO\s*#?\s*(\d{6})(?!\d)/.exec(String(record.title || '') + ' ' + String(record.descriptionClean || record.rawDescription || ''));
     so = m ? m[1] : tmv3_installBareSoNumber_(record.title);
@@ -304,7 +314,16 @@ function tmv3_installNoticeAssessment_(record) {
   if (!so && special) {
     // Special project: no Sales Order by design.
   } else if (!so) {
-    missing.push({code:'SALES_ORDER',field:'Sales Order',message:'Sales Order # missing',now:'Sales Order # missing',should:'Sales Order # of the Approved order'});
+    // A number IS labelled as the SO but is not 6 digits (e.g. "SO#57174"): say so, instead of
+    // calling it missing while the title plainly shows an SO # (operator 2026-12-10).
+    const invalid = tmv3_installInvalidSoNumber_(record, typedSo);
+    if (invalid) {
+      const hint = invalid.length < 6 ? 'Sales Orders have 6 digits; this looks like a customer #' : 'Sales Orders have 6 digits';
+      missing.push({code:'SO_INVALID',field:'Sales Order',message:'SO #' + invalid + ' is not a valid Sales Order # (' + hint + ')',
+        now:'SO #' + invalid + ' — not a valid Sales Order # (' + hint + ')',should:'Sales Order # of the Approved order'});
+    } else {
+      missing.push({code:'SALES_ORDER',field:'Sales Order',message:'Sales Order # missing',now:'Sales Order # missing',should:'Sales Order # of the Approved order'});
+    }
   } else {
     order = tmv3_installFreshOrderStatus_(record);
     if (order.status === 'FOUND') {
@@ -337,7 +356,7 @@ function tmv3_installNoticeEmail_(record, assessment, followupNumber) {
     Utilities.formatDate(new Date(record.start), TMV3_TIMEZONE, 'h:mm a') + ' – ' + Utilities.formatDate(new Date(record.end), TMV3_TIMEZONE, 'h:mm a');
   const followupLabel = followupNumber ? 'FOLLOW-UP #' + followupNumber : '';
   // Header badges: what is wrong, in the same badge style as the INSTALL label (operator 2026-11-18).
-  const issueLabels = {SO_NOT_APPROVED:'SO NOT APPROVED', SO_NOT_FOUND:'SO NOT FOUND', SALES_ORDER:'SO # MISSING', LOCATION:'ADDRESS MISSING'};
+  const issueLabels = {SO_NOT_APPROVED:'SO NOT APPROVED', SO_NOT_FOUND:'SO NOT FOUND', SALES_ORDER:'SO # MISSING', SO_INVALID:'SO # INVALID', LOCATION:'ADDRESS MISSING'};
   const issueBadges = assessment.missing.map(function(m) { return issueLabels[m.code] || String(m.field || '').toUpperCase(); })
     .filter(function(x, i, a) { return x && a.indexOf(x) === i; })
     .map(function(label) {
@@ -388,7 +407,7 @@ function tmv3_installNoticeEmail_(record, assessment, followupNumber) {
     recipient:assessment.creatorEmail,
     cc:tmv3_preInspectionNotificationCc_(),
     subject:(followupLabel ? followupLabel + ' | ' : '') + 'INSTALL DETAILS REQUIRED: ' + (record.calendarCustomerName || record.title || 'Install') +
-      ' | ' + when + ' | ' + assessment.missing.map(function(m) { return m.code === 'SO_NOT_APPROVED' ? 'SO not Approved' : m.code === 'SO_NOT_FOUND' ? 'SO not found' : m.field; })
+      ' | ' + when + ' | ' + assessment.missing.map(function(m) { return m.code === 'SO_NOT_APPROVED' ? 'SO not Approved' : m.code === 'SO_NOT_FOUND' ? 'SO not found' : m.code === 'SO_INVALID' ? 'SO # invalid' : m.field; })
         .filter(function(x, i, a) { return a.indexOf(x) === i; }).join(', '),
     body:'Install update required: ' + assessment.missing.map(function(m) { return m.message; }).join('; '),
     htmlBody:html
