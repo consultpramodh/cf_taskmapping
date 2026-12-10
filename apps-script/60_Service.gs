@@ -340,3 +340,245 @@ function tmv3_serviceCheck1700() { return tmv3_standardVerticalSlot_('Service','
 
 // Original: 60_Automation; Function: tmv3_serviceSweepContinue
 function tmv3_serviceSweepContinue(){return {status:'RETIRED_OUTSIDE_STANDARD_SLOTS',writes:0};}
+// ---------------------------------------------------------------------------
+// Service appointment confirmation (customer email)
+// ---------------------------------------------------------------------------
+// Striven's Sales Order notification is one generic option for every order
+// type, so Service confirmations are sent from here instead. A confirmation is
+// sent once per Work Order + technician Calendar event when ALL of these hold:
+//   1. the event is on a technician calendar, in the future and not all-day;
+//   2. the event carries a Striven Work Order link (written by the link block);
+//   3. the cached order is classified WORK_ORDER (In Progress alone is not proof);
+//   4. a fresh GET of the order returns status In Progress (id 25);
+//   5. the order Contact belongs to the order Customer and has an email.
+// Anything missing is held and audited; nothing is guessed. A send that may
+// have failed part-way is never retried automatically.
+
+const TMV3_SERVICE_CONFIRMATION_SUBJECT =
+  'Appointment Confirmation - Classic Fireplace & BBQ Store';
+const TMV3_SERVICE_CONFIRMATION_PHONE_TEXT = '289-624-2929 Ext 1';
+const TMV3_SERVICE_CONFIRMATION_PHONE_TEL = '+12896242929,1';
+
+function tmv3_serviceHtmlEscape_(value) {
+  return String(value === null || value === undefined ? '' : value)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+/** Pure renderer: no Striven, Calendar or Mail calls. */
+function tmv3_serviceConfirmationEmail_(input) {
+  const esc = tmv3_serviceHtmlEscape_;
+  const name = tmv3_clean_(input.customerName);
+  const dateText = tmv3_clean_(input.dateText);
+  const windowText = tmv3_clean_(input.windowText);
+  const address = tmv3_clean_(input.address);
+  if (!name || !dateText || !windowText || !address) {
+    throw new Error('SERVICE_CONFIRMATION_INCOMPLETE_DATA');
+  }
+  const body =
+    'Hi ' + name + ',\n\n' +
+    'Your fireplace service appointment has been confirmed.  Please find the appointment details below:\n\n' +
+    'Date: ' + dateText + '\n' +
+    'Arrival Window: ' + windowText + '\n' +
+    'Service Address: ' + address + '\n\n' +
+    'Before Our Visit:\n\n' +
+    '* Please ensure the area around the fireplace is accessible and clear of furniture or personal belongings.\n' +
+    '* The fireplace should be turned off at least 6 hours before the appointment to allow it to cool.\n\n' +
+    'Payment Options:\n' +
+    'Our technicians carry mobile payment terminals and can accept all major credit cards (Visa, Mastercard and American Express), debit and cash.  E-transfer payments can also be arranged through our office.\n\n' +
+    'If you have any questions or need to make changes to your appointment, please contact our service department at ' +
+    TMV3_SERVICE_CONFIRMATION_PHONE_TEXT + '.\n\n' +
+    'Thank you for choosing Classic Fireplace & BBQ Store!';
+  const htmlBody =
+    '<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5;color:#222;">' +
+    '<p>Hi ' + esc(name) + ',</p>' +
+    '<p>Your fireplace service appointment has been confirmed.&nbsp; Please find the appointment details below:</p>' +
+    '<p><strong>Date:</strong> ' + esc(dateText) + '<br>' +
+    '<strong>Arrival Window:</strong> ' + esc(windowText) + '<br>' +
+    '<strong>Service Address:</strong> ' + esc(address) + '</p>' +
+    '<p><strong>Before Our Visit:</strong></p><ul>' +
+    '<li>Please ensure the area around the fireplace is accessible and clear of furniture or personal belongings.</li>' +
+    '<li>The fireplace should be turned off at least 6 hours before the appointment to allow it to cool.</li></ul>' +
+    '<p><strong>Payment Options:</strong><br>' +
+    'Our technicians carry mobile payment terminals and can accept all major credit cards (Visa, Mastercard and American Express), debit and cash.&nbsp; E-transfer payments can also be arranged through our office.</p>' +
+    '<p>If you have any questions or need to make changes to your appointment, please contact our service department at ' +
+    '<a href="tel:' + TMV3_SERVICE_CONFIRMATION_PHONE_TEL + '">' + esc(TMV3_SERVICE_CONFIRMATION_PHONE_TEXT) + '</a>.</p>' +
+    '<p>Thank you for choosing Classic Fireplace &amp; BBQ Store!</p></div>';
+  return {subject: TMV3_SERVICE_CONFIRMATION_SUBJECT, body: body, htmlBody: htmlBody};
+}
+
+/** "Thursday, December 10, 2026" and "9:00 AM – 11:00 AM" in Toronto time. */
+function tmv3_serviceConfirmationWhen_(start, end) {
+  const tz = TMV3_TIMEZONE;
+  const s = new Date(start), e = new Date(end);
+  if (!isFinite(s.getTime()) || !isFinite(e.getTime()) || e <= s) {
+    throw new Error('SERVICE_CONFIRMATION_INVALID_TIMES');
+  }
+  if (Utilities.formatDate(s, tz, 'yyyy-MM-dd') !== Utilities.formatDate(e, tz, 'yyyy-MM-dd')) {
+    throw new Error('SERVICE_CONFIRMATION_MULTI_DAY_EVENT');
+  }
+  return {
+    dateText: Utilities.formatDate(s, tz, 'EEEE, MMMM d, yyyy'),
+    windowText: Utilities.formatDate(s, tz, 'h:mm a') + ' – ' + Utilities.formatDate(e, tz, 'h:mm a')
+  };
+}
+
+/** Striven ShipToLocation → one-line address. Tolerates flat or nested shapes. */
+function tmv3_serviceConfirmationOrderAddress_(order) {
+  const loc = order.ShipToLocation || order.shipToLocation || {};
+  const addr = loc.Address || loc.address || loc;
+  const pick = function(obj, keys) { return tmv3_clean_(tmv3_first_(obj || {}, keys)); };
+  const stateRaw = addr.State !== undefined ? addr.State : addr.state;
+  const state = stateRaw && typeof stateRaw === 'object'
+    ? pick(stateRaw, ['abbreviation','Abbreviation','code','Code','name','Name'])
+    : tmv3_clean_(stateRaw || pick(addr, ['Province','province']));
+  const street = [pick(addr, ['Address1','address1','AddressLine1','addressLine1']),
+    pick(addr, ['Address2','address2','AddressLine2','addressLine2'])].filter(Boolean).join(' ');
+  const city = pick(addr, ['City','city']);
+  const postal = pick(addr, ['PostalCode','postalCode','Zip','zip','ZipCode','zipCode']);
+  if (!street || !city) return '';
+  return [street, city, [state, postal].filter(Boolean).join(' ')].filter(Boolean).join(', ');
+}
+
+function tmv3_serviceConfirmationKey_(orderId, eventId) {
+  return 'TMV3_SVC_CONFIRM_' + tmv3_hash_(String(orderId) + '|' + String(eventId));
+}
+
+function tmv3_serviceConfirmationCachedOrderType_(orderId) {
+  const values = tmv3_sheet_(TMV3.SHEETS.ORDERS).getDataRange().getValues();
+  if (!values.length || values[0][0] !== 'Order ID' || values[0][7] !== 'Order Type') {
+    throw new Error('ORDER_CACHE_SCHEMA_DRIFT');
+  }
+  const rows = values.slice(1).filter(function(r) { return String(r[0]) === String(orderId); });
+  return rows.length === 1 ? String(rows[0][7]) : (rows.length ? 'AMBIGUOUS' : '');
+}
+
+/** Fresh Striven evidence for one candidate. Returns {status, ...}; never throws for business holds. */
+function tmv3_serviceConfirmationEvidence_(record) {
+  const orderId = tmv3_clean_(record.existingOrderId);
+  if (!/^[1-9]\d*$/.test(orderId)) return {status:'NO_WORK_ORDER_LINK'};
+  const type = tmv3_serviceConfirmationCachedOrderType_(orderId);
+  if (type.split('|').indexOf('WORK_ORDER') < 0) return {status:'NOT_A_WORK_ORDER', orderType:type};
+
+  const order = tmv3_fetchJson_(TMV3.API_BASE + '/v1/sales-orders/' + encodeURIComponent(orderId), {method:'get'}) || {};
+  if (tmv3_clean_(tmv3_first_(order, ['id','Id'])) !== orderId) return {status:'ORDER_READ_MISMATCH'};
+  const rawStatus = order.status !== undefined ? order.status : order.Status;
+  const statusObj = rawStatus && typeof rawStatus === 'object' ? rawStatus : {};
+  const statusId = tmv3_clean_(tmv3_first_(statusObj, ['id','Id']) || tmv3_first_(order, ['statusId','StatusId']) ||
+    (/^\d+$/.test(String(rawStatus)) ? rawStatus : ''));
+  const statusName = tmv3_norm_(tmv3_first_(statusObj, ['name','Name']) ||
+    (typeof rawStatus === 'string' && !/^\d+$/.test(rawStatus) ? rawStatus : ''));
+  const inProgress = statusId ? (statusId === '25' && (!statusName || statusName === 'in progress'))
+    : statusName === 'in progress';
+  if (!inProgress) return {status:'NOT_IN_PROGRESS', orderStatus:statusName || statusId};
+
+  const customer = order.customer || order.Customer || {};
+  const customerId = tmv3_clean_(tmv3_first_(customer, ['id','Id']));
+  const contactObj = order.contact || order.Contact || {};
+  const contactId = tmv3_clean_(tmv3_first_(contactObj, ['id','Id']));
+  if (!/^[1-9]\d*$/.test(customerId)) return {status:'ORDER_CUSTOMER_MISSING'};
+  if (!/^[1-9]\d*$/.test(contactId)) return {status:'ORDER_CONTACT_MISSING', customerId:customerId};
+  const contact = tmv3_getContactById_(contactId, customerId);
+  if (!contact || contact.__ownershipVerified !== true) return {status:'CONTACT_OWNERSHIP_UNPROVEN', customerId:customerId};
+  const email = tmv3_normEmail_(contact.Email);
+  if (!/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(email)) return {status:'CONTACT_EMAIL_MISSING', customerId:customerId, contactId:contactId};
+
+  const customerName = tmv3_clean_(contact.Name) || tmv3_clean_(tmv3_first_(customer, ['name','Name']));
+  const address = tmv3_serviceConfirmationOrderAddress_(order) || tmv3_clean_(record.location);
+  if (!customerName) return {status:'CUSTOMER_NAME_MISSING'};
+  if (!address) return {status:'SERVICE_ADDRESS_MISSING'};
+  return {status:'READY', orderId:orderId,
+    orderNumber:tmv3_clean_(tmv3_first_(order, ['orderNumber','OrderNumber','number','Number'])),
+    customerId:customerId, contactId:contactId, email:email, customerName:customerName, address:address};
+}
+
+/** mode: 'PREVIEW' (no email, no state) or 'SEND'. */
+function tmv3_serviceAppointmentConfirmations_(mode) {
+  const send = mode === 'SEND';
+  const ops = TMV3.OPERATIONS;
+  if (send && (TMV3.MODE !== 'PRODUCTION_WRITE' || ops.serviceAppointmentEmailsEnabled !== true)) {
+    return {status:'CONFIRMATIONS_GATED', sent:0};
+  }
+  const cfg = TMV3.VERTICALS.Service;
+  const props = PropertiesService.getScriptProperties();
+  const now = new Date();
+  const until = new Date(now.getTime() + Number(ops.serviceAppointmentEmailLookaheadDays || 60) * 86400000);
+  const maxSends = Number(ops.serviceAppointmentEmailMaxPerRun || 25);
+  const out = {status:'COMPLETE', mode:send ? 'SEND' : 'PREVIEW', checked:0, sent:0, held:0, already:0, errors:0, items:[]};
+
+  cfg.calendars.forEach(function(calCfg) {
+    const cal = CalendarApp.getCalendarById(calCfg.calendarId);
+    if (!cal) { out.errors++; out.items.push({technician:calCfg.technician, status:'CALENDAR_UNAVAILABLE'}); return; }
+    cal.getEvents(now, until).forEach(function(event) {
+      if (send && out.sent >= maxSends) return;
+      let record;
+      try { record = tmv3_calendarEvent_('Service', cfg, calCfg, event); } catch (err) { record = null; }
+      if (!record || record.isAllDay || !record.existingOrderId) return;
+      if (new Date(record.start) <= now) return;
+      out.checked++;
+
+      const key = tmv3_serviceConfirmationKey_(record.existingOrderId, record.eventId);
+      const prior = props.getProperty(key);
+      if (prior) {
+        out.already++;
+        let state = null; try { state = JSON.parse(prior); } catch (e) {}
+        if (state && state.status === 'SENT' && state.start !== tmv3_iso_(record.start) && !state.rescheduleAudited) {
+          // Appointment moved after the confirmation went out: flag, do not resend.
+          tmv3_audit_('Service', record.eventId, '', 'APPOINTMENT_CONFIRMATION_RESCHEDULED', 'ATTENTION',
+            JSON.stringify({orderId:record.existingOrderId, sentFor:state.start, nowAt:tmv3_iso_(record.start)}));
+          if (send) { state.rescheduleAudited = true; props.setProperty(key, JSON.stringify(state)); }
+        }
+        return;
+      }
+
+      let item = {technician:calCfg.technician, eventId:record.eventId, title:record.title, start:tmv3_iso_(record.start)};
+      try {
+        const ev = tmv3_serviceConfirmationEvidence_(record);
+        item.status = ev.status; item.orderId = record.existingOrderId;
+        if (ev.status !== 'READY') {
+          out.held++; out.items.push(Object.assign(item, ev));
+          if (send) tmv3_audit_('Service', record.eventId, '', 'APPOINTMENT_CONFIRMATION_HELD', 'INFO', JSON.stringify(Object.assign({orderId:record.existingOrderId}, ev)));
+          return;
+        }
+        const when = tmv3_serviceConfirmationWhen_(record.start, record.end);
+        const email = tmv3_serviceConfirmationEmail_({customerName:ev.customerName, dateText:when.dateText,
+          windowText:when.windowText, address:ev.address});
+        Object.assign(item, {to:ev.email, customerName:ev.customerName, date:when.dateText,
+          window:when.windowText, address:ev.address, orderNumber:ev.orderNumber});
+        if (!send) { item.status = 'WOULD_SEND'; out.items.push(item); return; }
+
+        if (MailApp.getRemainingDailyQuota() < 2) { out.status = 'EMAIL_QUOTA_DEFERRED'; out.items.push(Object.assign(item, {status:'QUOTA_DEFERRED'})); return; }
+        // Durable intent before sending: an interrupted send is never replayed.
+        const state = {status:'SENDING', orderId:ev.orderId, eventId:record.eventId, to:ev.email,
+          start:tmv3_iso_(record.start), end:tmv3_iso_(record.end), at:new Date().toISOString()};
+        props.setProperty(key, JSON.stringify(state));
+        const message = {to:ev.email, subject:email.subject, body:email.body, htmlBody:email.htmlBody,
+          name:'Classic Fireplace & BBQ Store'};
+        if (tmv3_clean_(ops.serviceAppointmentEmailReplyTo)) message.replyTo = ops.serviceAppointmentEmailReplyTo;
+        if (tmv3_clean_(ops.serviceAppointmentEmailBcc)) message.bcc = ops.serviceAppointmentEmailBcc;
+        MailApp.sendEmail(message);
+        state.status = 'SENT'; props.setProperty(key, JSON.stringify(state));
+        out.sent++; item.status = 'SENT'; out.items.push(item);
+        tmv3_audit_('Service', record.eventId, '', 'APPOINTMENT_CONFIRMATION_EMAIL', 'SENT',
+          JSON.stringify({orderId:ev.orderId, orderNumber:ev.orderNumber, to:ev.email, start:state.start, end:state.end}));
+      } catch (err) {
+        out.errors++; item.status = 'ERROR'; item.error = String(err && err.message || err); out.items.push(item);
+        if (send) tmv3_audit_('Service', record.eventId, '', 'APPOINTMENT_CONFIRMATION_EMAIL', 'ATTENTION', item.error);
+      }
+    });
+  });
+  if (out.errors && out.status === 'COMPLETE') out.status = 'COMPLETE_WITH_ERRORS';
+  return out;
+}
+
+/** Run manually from the editor: shows who would be emailed. Sends nothing, stores nothing. */
+function tmv3_previewServiceAppointmentConfirmations() {
+  const r = tmv3_serviceAppointmentConfirmations_('PREVIEW');
+  Logger.log(JSON.stringify(r, null, 2));
+  return r;
+}
+
+/** Called from the Service 08:00 / 13:00 / 17:00 slots. Gated by serviceAppointmentEmailsEnabled. */
+function tmv3_serviceAppointmentConfirmationCheck() {
+  return tmv3_serviceAppointmentConfirmations_('SEND');
+}
