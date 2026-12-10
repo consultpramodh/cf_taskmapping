@@ -31,7 +31,9 @@ const TMV3_SN = Object.freeze({
     // CONFIRM AGAINST STRIVEN BEFORE ENABLING.
     dateField: Object.freeze({ names: ['Service Date', 'Appointment Date'], ids: [] }),
     windowField: Object.freeze({ names: ['Arrival Window'], ids: [] }),
-    dateFormat: 'MDY'               // slash dates: MDY (12/03/2026 = Dec 3) or DMY
+    dateFormat: 'MDY',              // slash dates: MDY (12/03/2026 = Dec 3) or DMY
+    // Optional extra check on the order's Type.Name (e.g. ['Service Work Order']). Empty = not checked.
+    typeNames: []
   }),
 
   REPORT_COLUMNS: Object.freeze({
@@ -63,7 +65,9 @@ const TMV3_SN = Object.freeze({
   OFFICE_ALERT_EMAIL: '',           // mismatch / reschedule alerts; blank = audit only
 
   // Optional extras in the HTML email. The wording itself is the service department's approved text.
-  SHOW_WORK_ORDER_LINK: true,       // "View Work Order" button, only when Striven returns a printable link
+  // Striven's Sales Order API has no print/PDF/portal link field, so this stays off.
+  // The button only ever appears if an allowed https print/PDF link is found on the order.
+  SHOW_WORK_ORDER_LINK: false,
   SHOW_MAP_LINK: false,             // "View on map" under the address
   SHOW_CALENDAR_LINK: false,        // "Add to calendar" for the arrival window
   SHOW_ORDER_REFERENCE: false,      // "Reference: Work Order #"
@@ -180,7 +184,10 @@ function tmv3_sn_customField_(order, spec) {
   });
   if (hits.length !== 1) return { found: false, ambiguous: hits.length > 1 };
   const f = hits[0];
-  let v = f.value !== undefined ? f.value : f.Value !== undefined ? f.Value : f.valueText !== undefined ? f.valueText : f.ValueText;
+  // Striven CustomFields carry Value and ValueText; for dropdowns Value can be the option ID,
+  // so the display text wins when present.
+  const text = f.ValueText !== undefined ? f.ValueText : f.valueText;
+  let v = tmv3_sn_clean_(text) !== '' ? text : (f.Value !== undefined ? f.Value : f.value);
   if (v && typeof v === 'object') v = tmv3_sn_first_(v, ['name', 'Name', 'text', 'Text', 'value', 'Value']);
   return { found: true, value: tmv3_sn_clean_(v) };
 }
@@ -419,6 +426,20 @@ function tmv3_sn_getTaskSchedule_(taskId) {
   const s = tmv3_getCanonicalV1TaskSchedule_(taskId);
   return { taskId: String(taskId), start: s.startDateTime, end: s.dueDateTime };
 }
+/** Service address = the order's ShipToLocation, read fresh from the Customer's own locations. */
+function tmv3_sn_getShipToAddress_(customerId, locationId) {
+  const match = tmv3_preInspectionCustomerLocationsFresh_(customerId).filter(function(l) {
+    return String(l['Location ID']) === String(locationId);
+  });
+  if (match.length !== 1) return '';
+  const l = match[0];
+  const province = /\[object/i.test(l['Province']) ? '' : tmv3_sn_clean_(l['Province']);
+  const street = [l['Address 1'], l['Address 2']].map(tmv3_sn_clean_).filter(Boolean).join(' ');
+  const city = tmv3_sn_clean_(l['City']);
+  if (!street || !city) return '';
+  return [street, city, [province, tmv3_sn_clean_(l['Postal Code'])].filter(Boolean).join(' ')].filter(Boolean).join(', ');
+}
+
 function tmv3_sn_getContact_(contactId, customerId) {
   const c = tmv3_getContactById_(contactId, customerId) || {};
   return { verified: c.__ownershipVerified === true, email: tmv3_sn_norm_(c.Email), name: tmv3_sn_clean_(c.Name) };
@@ -459,6 +480,11 @@ function tmv3_sn_evaluate_(orderId, taskIds, nowWall) {
   const order = tmv3_sn_getOrder_(orderId);
   if (tmv3_sn_id_(order) !== String(orderId)) return { status: 'ORDER_READ_MISMATCH' };
   if (!tmv3_sn_orderStatusOk_(order)) return { status: 'NOT_IN_PROGRESS' };
+  const allowedTypes = TMV3_SN.WORK_ORDER.typeNames.map(tmv3_sn_norm_);
+  if (allowedTypes.length) {
+    const typeName = tmv3_sn_norm_(tmv3_sn_first_(order.Type || order.type || {}, ['Name', 'name']));
+    if (allowedTypes.indexOf(typeName) < 0) return { status: 'ORDER_TYPE_NOT_SERVICE', orderType: typeName };
+  }
   const base = { orderNumber: tmv3_sn_clean_(tmv3_sn_first_(order, ['orderNumber', 'OrderNumber', 'number', 'Number'])) };
   const appt = tmv3_sn_matchAppointment_(order, (taskIds || []).map(tmv3_sn_getTaskSchedule_));
   if (appt.status !== 'MATCHED') return Object.assign(base, appt);
@@ -473,9 +499,16 @@ function tmv3_sn_evaluate_(orderId, taskIds, nowWall) {
   if (!contact.verified) return Object.assign(base, { status: 'CONTACT_NOT_OWNED_BY_CUSTOMER' });
   if (!/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/.test(contact.email)) return Object.assign(base, { status: 'CONTACT_EMAIL_MISSING' });
   const customerName = contact.name || tmv3_sn_clean_(tmv3_sn_first_(customer, ['name', 'Name']));
-  const address = tmv3_sn_orderAddress_(order);
   if (!customerName) return Object.assign(base, { status: 'CUSTOMER_NAME_MISSING' });
-  if (!address) return Object.assign(base, { status: 'SERVICE_ADDRESS_MISSING' });
+  // The order only carries ShipToLocation {Id, Name}; the address comes from the location itself.
+  let address = tmv3_sn_orderAddress_(order);
+  if (!address) {
+    const shipTo = order.ShipToLocation || order.shipToLocation || {};
+    const locationId = tmv3_sn_id_(shipTo);
+    if (!/^\d+$/.test(locationId) || locationId === '0') return Object.assign(base, { status: 'SHIP_TO_LOCATION_MISSING' });
+    address = tmv3_sn_getShipToAddress_(customerId, locationId);
+    if (!address) return Object.assign(base, { status: 'SHIP_TO_LOCATION_NOT_FOUND', locationId: locationId });
+  }
   return Object.assign(base, appt, { status: 'READY', email: contact.email, customerName: customerName, address: address,
     workOrderUrl: tmv3_sn_orderDocumentLink_(order) });
 }
@@ -718,10 +751,15 @@ function tmv3_inspectServiceWorkOrder(workOrderId) {
   const r = {
     workOrderId: orderId,
     topLevelFields: Object.keys(order),
+    type: order.Type || order.type || null,
+    status: order.Status || order.status || null,
+    shipToLocation: order.ShipToLocation || order.shipToLocation || null,
     customFields: (Array.isArray(fields) ? fields : []).map(function(f) {
       return { id: tmv3_sn_first_(f, ['id', 'Id', 'customFieldId', 'CustomFieldId']),
         name: tmv3_sn_first_(f, ['name', 'Name', 'label', 'Label', 'fieldName', 'FieldName']),
-        value: f.value !== undefined ? f.value : f.Value };
+        fieldType: tmv3_sn_first_(f.FieldType || f.fieldType || {}, ['Name', 'name']),
+        value: f.Value !== undefined ? f.Value : f.value,
+        valueText: f.ValueText !== undefined ? f.ValueText : f.valueText };
     }),
     linkValues: links,
     workOrderLinkUsed: tmv3_sn_orderDocumentLink_(order) || '(none found)'
