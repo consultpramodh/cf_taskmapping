@@ -143,6 +143,9 @@ const TMV3_SN = Object.freeze({
   JOB_PREFIX: 'TMV3_SN_J_',         // last day each daily job ran
   SECRET_PROPERTY: 'TMV3_SN_LINK_SECRET',
   WEB_APP_URL_PROPERTY: 'TMV3_SN_WEB_APP_URL',
+  // Spreadsheet for the two tabs below. Blank = the Task Mapping spreadsheet. If that large spreadsheet keeps
+  // timing out, create a small spreadsheet, share nothing, and put its ID here.
+  LOG_SPREADSHEET_ID: '',
   LOG_SHEET: 'Service Notification Log',
   RESPONSE_SHEET: 'Service Customer Responses'
 });
@@ -944,15 +947,34 @@ const TMV3_SN_LOG_HEADERS = ['Logged At', 'Mode', 'Work Order #', 'Striven ID', 
 const TMV3_SN_RESPONSE_HEADERS = ['Received At', 'Mode', 'Work Order #', 'Striven ID', 'Customer', 'Appointment', 'Service Address',
   'Response', 'Someone 18+ Home', 'Area Clear', 'Fireplace Off 6h', 'Preferred Times', 'Phone', 'Note', 'Office Follow-up', 'Handled By'];
 
-function tmv3_sn_sheet_(name, headers) {
-  const ss = tmv3_ss_();
-  let sh = ss.getSheetByName(name);
-  if (!sh) {
-    sh = ss.insertSheet(name);
-    sh.appendRow(headers);
-    sh.setFrozenRows(1);
+/** Retries Google service timeouts ("Service Spreadsheets timed out ...") with a short back-off. */
+function tmv3_sn_retry_(fn, attempts) {
+  attempts = attempts || 3;
+  let last;
+  for (let i = 0; i < attempts; i++) {
+    try { return fn(); } catch (err) {
+      last = err;
+      if (!/timed out|timeout|temporar|try again|too many|Service error/i.test(String(err && err.message || err))) throw err;
+      if (i < attempts - 1) Utilities.sleep(1500 * Math.pow(2, i));
+    }
   }
-  return sh;
+  throw last;
+}
+function tmv3_sn_ss_() {
+  const id = tmv3_sn_clean_(TMV3_SN.LOG_SPREADSHEET_ID);
+  return id ? SpreadsheetApp.openById(id) : tmv3_ss_();
+}
+/** The tab, created if missing. Writes the header row if it is empty (e.g. after an interrupted create). */
+function tmv3_sn_sheet_(name, headers) {
+  return tmv3_sn_retry_(function() {
+    const ss = tmv3_sn_ss_();
+    const sh = ss.getSheetByName(name) || ss.insertSheet(name);
+    if (sh.getLastRow() === 0) {
+      sh.getRange(1, 1, 1, headers.length).setValues([headers]);   // idempotent, safe to retry
+      sh.setFrozenRows(1);
+    }
+    return sh;
+  });
 }
 /** Spreadsheet-safe text: customer-typed values never become formulas. */
 function tmv3_sn_cell_(v) {
@@ -1626,15 +1648,20 @@ function tmv3_runServiceNotifications() {
 
 /** Run once from the editor: creates the two sheet tabs and the link key, and lists what is still missing. */
 function tmv3_setupServiceNotifications() {
-  tmv3_sn_sheet_(TMV3_SN.LOG_SHEET, TMV3_SN_LOG_HEADERS);
-  tmv3_sn_sheet_(TMV3_SN.RESPONSE_SHEET, TMV3_SN_RESPONSE_HEADERS);
+  const sheets = {};
+  [[TMV3_SN.LOG_SHEET, TMV3_SN_LOG_HEADERS], [TMV3_SN.RESPONSE_SHEET, TMV3_SN_RESPONSE_HEADERS]].forEach(function(x) {
+    try { tmv3_sn_sheet_(x[0], x[1]); sheets[x[0]] = 'OK'; }
+    catch (err) {
+      sheets[x[0]] = 'FAILED: ' + String(err && err.message || err) + ' - run setup again; if it keeps timing out, set LOG_SPREADSHEET_ID to a small spreadsheet';
+    }
+  });
   tmv3_sn_secret_();
   const trigger = ScriptApp.getProjectTriggers().some(function(t) { return t.getHandlerFunction() === TMV3_SN.HANDLER; });
   const webApp = tmv3_sn_webAppUrl_();
   const r = {
     mode: tmv3_sn_testing_() ? 'TEST (all emails to ' + tmv3_sn_testRecipient_() + ')' : 'LIVE',
     sendEnabled: TMV3_SN.SEND_ENABLED === true, projectMode: TMV3.MODE, trigger: trigger,
-    sheets: [TMV3_SN.LOG_SHEET, TMV3_SN.RESPONSE_SHEET],
+    spreadsheet: TMV3_SN.LOG_SPREADSHEET_ID || 'Task Mapping spreadsheet', sheets: sheets,
     responsePage: webApp || 'NOT SET - deploy the web app and set WEB_APP_URL; until then buttons ' + (TMV3_SN.REPLY_TO ? 'open an email to ' + TMV3_SN.REPLY_TO : 'are left out'),
     replyTo: TMV3_SN.REPLY_TO || 'NOT SET (replies go to the account that installed the trigger)',
     officeEmail: TMV3_SN.OFFICE_EMAIL || 'NOT SET' + (tmv3_sn_testing_() ? ' (test recipient used while testing)' : ' - digest, call list and alerts are not sent'),

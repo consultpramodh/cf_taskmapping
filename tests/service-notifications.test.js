@@ -22,7 +22,7 @@ function load(over) {
   const world = { orders: {}, contacts: {}, tasks: {}, woRows: [], taskRows: [] };
   const ctx = {
     console, Logger: { log() {} },
-    Utilities: { formatDate: fmt, getUuid: () => crypto.randomUUID(),
+    Utilities: { formatDate: fmt, sleep() {}, getUuid: () => crypto.randomUUID(),
       computeHmacSha256Signature: (v, k) => [...crypto.createHmac('sha256', k).update(v).digest()].map(b => (b > 127 ? b - 256 : b)),
       base64EncodeWebSafe: bytes => Buffer.from(bytes.map(b => b & 255)).toString('base64').replace(/\+/g, '-').replace(/\//g, '_') },
     PropertiesService: { getScriptProperties: () => ({ getProperty: k => props[k] ?? null, setProperty: (k, v) => { props[k] = String(v); },
@@ -50,7 +50,8 @@ function load(over) {
     tmv3_preInspectionCustomerLocationsFresh_: id => { calls.location = (calls.location || 0) + 1; return world.locations[id] || []; },
     tmv3_ss_: () => ({
       getSheetByName: n => sheets[n] || null,
-      insertSheet: n => (sheets[n] = { rows: [], appendRow(r) { this.rows.push(r); }, setFrozenRows() {} }),
+      insertSheet: n => (sheets[n] = { rows: [], appendRow(r) { this.rows.push(r); }, setFrozenRows() {}, getLastRow() { return this.rows.length; },
+        getRange() { const self = this; return { setValues(v) { self.rows[0] = v[0]; } }; } }),
     }),
   });
   const clock = when => { ctx.tmv3_sn_nowWall_ = () => when; };
@@ -634,5 +635,24 @@ const tokenOf = url => decodeURIComponent(url.match(/sn=([^&]+)/)[1]);
   assert.deepStrictEqual([...Object.keys(t.sheets)].sort(), ['Service Customer Responses', 'Service Notification Log']);
   assert.ok(/NOT SET/.test(r.responsePage) && /NOT SET/.test(r.officeEmail));
   assert.ok(t.props.TMV3_SN_LINK_SECRET.length >= 64);
+}
+{ // Sheets timeouts: retried; a tab created without its header gets one; setup reports instead of failing
+  const t = load();
+  let fails = 1;
+  const real = t.ctx.tmv3_ss_;
+  t.ctx.tmv3_ss_ = () => { if (fails-- > 0) throw new Error('Service Spreadsheets timed out while accessing document with id X.'); return real(); };
+  real().insertSheet('Service Notification Log');   // left behind by the interrupted run: no header
+  let r = t.ctx.tmv3_setupServiceNotifications();
+  assert.strictEqual(r.sheets['Service Notification Log'], 'OK');
+  assert.strictEqual(t.sheets['Service Notification Log'].rows[0][0], 'Logged At');
+  t.ctx.tmv3_ss_ = () => { throw new Error('Service Spreadsheets timed out while accessing document with id X.'); };
+  r = t.ctx.tmv3_setupServiceNotifications();
+  assert.ok(/^FAILED: .*LOG_SPREADSHEET_ID/.test(r.sheets['Service Notification Log']));
+  t.ctx.tmv3_ss_ = () => { throw new Error('Permission denied'); };
+  assert.ok(/Permission denied/.test(t.ctx.tmv3_setupServiceNotifications().sheets['Service Customer Responses']), 'other errors not retried, still reported');
+  // a send is never blocked by the log
+  const s2 = scenario({ TEST_MODE: 'false', SEND_ENABLED: 'true' });
+  s2.ctx.tmv3_ss_ = () => { throw new Error('Service Spreadsheets timed out'); };
+  assert.strictEqual(s2.ctx.tmv3_sn_run_(true).sent, 1);
 }
 console.log('ALL PASS');
