@@ -329,5 +329,9 @@ function scenario(over) {
   t.world.taskRows = [];   // like SO 587359 today: no Service Task in the report
   const held = t.ctx.tmv3_sendServiceNotificationTest(30123);
   assert.strictEqual(held.status, 'NO_OPEN_SERVICE_TASK');
+  const mail = t.sent[t.sent.length - 1];
+  assert.ok(mail.subject.includes('Work Order #54321 (Striven ID 30123)'), mail.subject);
+  assert.ok(mail.body.includes('Why: No open Service Task is linked'));
+  assert.ok(mail.body.includes('- Scheduled Time: 09:00:00') && mail.body.includes('- Open Service Tasks found: none'));
 }
 console.log('ALL PASS');

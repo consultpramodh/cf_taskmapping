@@ -576,6 +576,11 @@ function tmv3_sn_evaluate_(orderId, taskIds, nowWall) {
     workOrderUrl: tmv3_sn_orderDocumentLink_(order) });
 }
 
+/** "Work Order #587359 (Striven ID 29095)": the order number staff see, plus the ID used to read it. */
+function tmv3_sn_label_(orderNumber, orderId) {
+  return 'Work Order ' + (orderNumber ? '#' + orderNumber + ' (Striven ID ' + orderId + ')' : 'Striven ID ' + orderId);
+}
+
 // ---------- delivery ----------
 function tmv3_sn_testRecipient_() {
   const to = tmv3_sn_norm_(TMV3_SN.TEST_RECIPIENT || (TMV3.OPERATIONS && TMV3.OPERATIONS.verticalFailureAlertEmail));
@@ -711,7 +716,7 @@ function tmv3_sn_run_(send, options) {
       const msg = { to: ev.email, subject: email.subject, body: email.body, htmlBody: email.htmlBody, name: TMV3_SN.SENDER_NAME };
       if (TMV3_SN.REPLY_TO) msg.replyTo = TMV3_SN.REPLY_TO;
       if (TMV3_SN.BCC) msg.bcc = TMV3_SN.BCC;
-      const deliveredTo = tmv3_sn_deliver_(msg, 'Work Order ' + (ev.orderNumber || orderId));
+      const deliveredTo = tmv3_sn_deliver_(msg, tmv3_sn_label_(ev.orderNumber, orderId));
       next.status = 'SENT'; next.lastResult = 'SENT';
       tmv3_sn_writeState_(props, orderId, next);
       out.sent++; item.status = updated ? 'SENT_UPDATE' : 'SENT'; out.items.push(item);
@@ -775,7 +780,7 @@ function tmv3_sendServiceNotificationTest(workOrderId) {
   const candidate = tmv3_sn_candidates_().filter(function(c) { return c.orderId === orderId; })[0];
   const taskIds = candidate ? candidate.taskIds : tmv3_sn_taskIdsForOrder_(orderId);
   const ev = tmv3_sn_evaluate_(orderId, taskIds, nowWall);
-  const label = 'Work Order ' + (ev.orderNumber || orderId);
+  const label = tmv3_sn_label_(ev.orderNumber, orderId);
   if (ev.status === 'READY') {
     const email = tmv3_sn_renderEmail_(ev, false);
     const note = 'TEST - single Work Order check. Live mode would send this to: ' + ev.email + ' | ' + label + ' | Tasks ' + taskIds.join(', ');
@@ -783,13 +788,54 @@ function tmv3_sendServiceNotificationTest(workOrderId) {
       htmlBody: '<div style="background:#FFF4CE;border:1px solid #E0B000;padding:8px 12px;margin-bottom:16px;font-family:Arial,sans-serif;font-size:13px;">' + tmv3_sn_esc_(note) + '</div>' + email.htmlBody,
       name: TMV3_SN.SENDER_NAME });
   } else {
+    const order = tmv3_sn_getOrder_(orderId);
+    const cf = function(spec) { const f = tmv3_sn_customField_(order, spec); return f.found && f.value ? f.value : '(empty)'; };
+    const facts = [
+      'Work Order: ' + label,
+      'Customer: ' + (tmv3_sn_clean_(tmv3_sn_first_(order.customer || order.Customer || {}, ['name', 'Name'])) || '(none)'),
+      'Type: ' + (tmv3_sn_clean_(tmv3_sn_first_(order.type || order.Type || {}, ['name', 'Name'])) || '(none)'),
+      'Status: ' + (tmv3_sn_clean_(tmv3_sn_first_(order.status || order.Status || {}, ['name', 'Name'])) || '(none)'),
+      'Scheduled?: ' + cf(TMV3_SN.WORK_ORDER.scheduledFlag),
+      'Scheduled Date: ' + cf(TMV3_SN.WORK_ORDER.dateField),
+      'Scheduled Time: ' + cf(TMV3_SN.WORK_ORDER.timeField),
+      'In Service Work Orders report: ' + (candidate ? 'yes' : 'no'),
+      'Open Service Tasks found: ' + (taskIds.length ? taskIds.join(', ') : 'none')
+    ];
     MailApp.sendEmail({ to: to, subject: '[TEST] Held - ' + label + ' - ' + ev.status,
-      body: 'This Work Order would NOT be confirmed yet.\n\nReason: ' + ev.status +
-        (candidate ? '' : '\n(Not found as In Progress in the Service Work Orders report.)') +
-        '\n\nDetails: ' + JSON.stringify(ev, null, 2), name: TMV3_SN.SENDER_NAME });
+      body: 'This Work Order would NOT be confirmed yet.\n\n' +
+        'Why: ' + tmv3_sn_reasonText_(ev) + '\n\n' +
+        'What was read from Striven:\n- ' + facts.join('\n- ') + '\n\n' +
+        'Technical details: ' + JSON.stringify(ev), name: TMV3_SN.SENDER_NAME });
   }
   tmv3_sn_audit_(orderId, taskIds, 'APPOINTMENT_CONFIRMATION_TEST', ev.status, { to: to, intended: ev.email || '' });
   return { status: ev.status, to: to, intended: ev.email || '', workOrder: label };
+}
+
+/** Plain-English reason for a held confirmation. */
+function tmv3_sn_reasonText_(ev) {
+  const t = {
+    NO_OPEN_SERVICE_TASK: 'No open Service Task is linked to this Work Order in the Service Tasks report. The confirmation needs the Task to check the appointment date and time.',
+    TASK_SCHEDULE_MISSING: 'The Service Task has no start/end date and time.',
+    TASKS_SCHEDULED_DIFFERENTLY: 'This Work Order has more than one open Service Task, and they are scheduled at different times.',
+    TASK_SCHEDULE_NOT_SAME_DAY: 'The Service Task starts and ends on different days.',
+    NOT_MARKED_SCHEDULED: 'The Work Order field "Scheduled?" is not set to Yes.',
+    SCHEDULED_DATE_EMPTY: 'The Work Order field "Scheduled Date" is empty.',
+    SCHEDULED_DATE_UNREADABLE: 'The Work Order field "Scheduled Date" could not be read as a date.',
+    SCHEDULED_TIME_EMPTY: 'The Work Order field "Scheduled Time" is empty.',
+    SCHEDULED_TIME_UNREADABLE: 'The Work Order field "Scheduled Time" could not be read as a time.',
+    MISMATCH: 'The Work Order date/time and the Service Task date/time do not agree' + (ev.task ? ' (Task: ' + ev.task + '; Work Order: ' + ev.workOrder + ')' : '') + '.',
+    NOT_IN_PROGRESS: 'The Work Order status is not In Progress.',
+    ORDER_TYPE_NOT_SERVICE: 'The order type is not Service Work Order.',
+    APPOINTMENT_IN_PAST: 'The appointment time has already passed.',
+    ORDER_CUSTOMER_MISSING: 'The Work Order has no customer.',
+    ORDER_CONTACT_MISSING: 'The Work Order has no contact.',
+    CONTACT_NOT_OWNED_BY_CUSTOMER: 'The Work Order contact does not belong to this customer.',
+    CONTACT_EMAIL_MISSING: 'The Work Order contact has no email address.',
+    CUSTOMER_NAME_MISSING: 'No customer or contact name was found.',
+    SHIP_TO_LOCATION_MISSING: 'The Work Order has no ship-to location.',
+    SHIP_TO_LOCATION_NOT_FOUND: 'The ship-to location address could not be found.'
+  };
+  return t[ev.status] || ev.status;
 }
 
 /** Column names of both reports, and every row that mentions this order's ID or number (max 10 each). */
