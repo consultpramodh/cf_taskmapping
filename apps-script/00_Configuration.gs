@@ -54,7 +54,7 @@ const TMV3_HARD_RULES = Object.freeze({
       // Optional second section: the customer's Pre-Inspection Task (Type 105).
       // A missing or failed lookup never blocks the Install Task link.
       preInspectionLinkHeading:'------- Preinspection Striven Task Link -------',
-      preInspectionLinkPolicy:'LATEST_NON_CANCELLED_CUSTOMER_TYPE105_ON_OR_BEFORE_INSTALL_PREFER_SAME_LOCATION',
+      preInspectionLinkPolicy:'LATEST_COMPLETED_WITH_NOTES_CUSTOMER_TYPE105_ON_OR_BEFORE_INSTALL_PREFER_SAME_LOCATION',
       linkTemplate:'CLICKABLE_TASK_ID_AND_NAME',
       retainCorrectLinkBlock:true
     }),

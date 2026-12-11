@@ -4348,31 +4348,49 @@ function tmv3_installPreInspectionLinkRegression() {
     }, extra || {});
   }
   const install = { customerId:'63382', locationId:'900', start:'2026-12-09T13:00:00-05:00' };
+  const withNotes = { description:'<p>Measured opening 36&quot; x 24&quot;; custom trim required.</p>' };
+  const noNotes = { description:'<p>&nbsp;</p>', infoCustomFields:[{ id:854, value:'No' }] };
+  const done = { Status:'Done' };
 
   const latest = tmv3_installSelectPreInspectionTask_([
-    task(20100, '2026-11-01T10:00:00-05:00'),
-    task(20239, '2026-12-02T17:00:00-05:00'),
-    task(20300, '2027-01-15T10:00:00-05:00'),
+    task(20100, '2026-11-01T10:00:00-05:00', done),
+    task(20239, '2026-12-02T17:00:00-05:00', done),
+    task(20240, '2026-12-03T10:00:00-05:00'),
+    task(20300, '2027-01-15T10:00:00-05:00', done),
     task(20301, '2026-12-05T10:00:00-05:00', { Status:'Cancelled' }),
-    task(20302, '2026-12-06T10:00:00-05:00', { 'Task Type ID':'7' }),
-    task(20303, '2026-12-07T10:00:00-05:00', { 'Customer ID':'1' })
-  ], install);
-  check('PICKS_LATEST_ELIGIBLE_BEFORE_INSTALL',
-    latest.task && latest.task['Task ID'] === '20239' && latest.status === 'LATEST_OF_MULTIPLE',
+    task(20302, '2026-12-06T10:00:00-05:00', { 'Task Type ID':'7', Status:'Done' }),
+    task(20303, '2026-12-07T10:00:00-05:00', { 'Customer ID':'1', Status:'Done' })
+  ], install, { '20100':withNotes, '20239':withNotes, '20240':withNotes, '20300':withNotes });
+  check('PICKS_LATEST_COMPLETED_BEFORE_INSTALL_SKIPS_OPEN',
+    latest.task && latest.task['Task ID'] === '20239' && latest.status === 'VERIFIED_COMPLETED_WITH_NOTES' &&
+      latest.candidates === 2,
     JSON.stringify(latest));
 
+  const skipNoNotes = tmv3_installSelectPreInspectionTask_([
+    task(20100, '2026-11-01T10:00:00-05:00', done),
+    task(20239, '2026-12-02T17:00:00-05:00', done)
+  ], install, { '20100':{ infoCustomFields:[{ id:852, value:'Chimney liner needed, gas line 3/8' }] }, '20239':noNotes });
+  check('SKIPS_COMPLETED_WITHOUT_NOTES',
+    skipNoNotes.task && skipNoNotes.task['Task ID'] === '20100' && skipNoNotes.notes.join() === 'FIELD_852',
+    JSON.stringify(skipNoNotes));
+
+  const allNoNotes = tmv3_installSelectPreInspectionTask_([task(20239, '2026-12-02T17:00:00-05:00', done)],
+    install, { '20239':noNotes });
+  check('NO_LINK_WHEN_NO_NOTES', allNoNotes.task === null && allNoNotes.status === 'NO_NOTES_ON_COMPLETED_PREINSPECTION',
+    JSON.stringify(allNoNotes));
+
+  const openOnly = tmv3_installSelectPreInspectionTask_([task(20239, '2026-12-02T17:00:00-05:00')],
+    install, { '20239':withNotes });
+  check('NO_LINK_WHEN_NOT_COMPLETED', openOnly.task === null && openOnly.status === 'NO_COMPLETED_PREINSPECTION',
+    JSON.stringify(openOnly));
+
   const location = tmv3_installSelectPreInspectionTask_([
-    task(20239, '2026-12-02T17:00:00-05:00', { 'Location ID':'111' }),
-    task(20100, '2026-11-01T10:00:00-05:00')
-  ], install);
-  check('PREFERS_INSTALL_LOCATION',
-    location.task && location.task['Task ID'] === '20100' && location.status === 'SINGLE_MATCH',
-    JSON.stringify(location));
+    task(20239, '2026-12-02T17:00:00-05:00', { 'Location ID':'111', Status:'Done' }),
+    task(20100, '2026-11-01T10:00:00-05:00', done)
+  ], install, { '20239':withNotes, '20100':withNotes });
+  check('PREFERS_INSTALL_LOCATION', location.task && location.task['Task ID'] === '20100', JSON.stringify(location));
 
-  const none = tmv3_installSelectPreInspectionTask_([task(20301, '2026-12-01T10:00:00-05:00', { Status:'Canceled' })], install);
-  check('NONE_WHEN_ONLY_CANCELLED', none.task === null && none.status === 'NONE_FOUND', JSON.stringify(none));
-
-  const noCustomer = tmv3_installSelectPreInspectionTask_([task(20239, '2026-12-02T17:00:00-05:00')], {});
+  const noCustomer = tmv3_installSelectPreInspectionTask_([task(20239, '2026-12-02T17:00:00-05:00', done)], {}, {});
   check('NO_CUSTOMER_NO_LINK', noCustomer.task === null && noCustomer.status === 'NO_CUSTOMER', JSON.stringify(noCustomer));
 
   const eventRecord = {

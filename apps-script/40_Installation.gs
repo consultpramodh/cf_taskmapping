@@ -401,13 +401,13 @@ function tmv3_installReadiness() {
 // Original: 60_Automation; Function: tmv3_installCreatorAllowed_
 function tmv3_installCreatorAllowed_(record){return /@classicfireplace\.ca$/i.test(tmv3_normEmail_(record && record.creator || ''));}
 // Install Calendar: link the customer's Pre-Inspection Task (Type 105).
-// Pure selection, no API calls. Rules (TMV3_HARD_RULES.Install.presentation.preInspectionLinkPolicy):
-// same Customer, Type 105, not cancelled, scheduled on or before the install
-// (undated tasks rank last); prefer the install's Location when any candidate
-// shares it; pick the latest by schedule, then by Task ID.
-function tmv3_installSelectPreInspectionTask_(tasks, install) {
+// Pure ranking, no API calls. Eligible: same Customer, Type 105, COMPLETED
+// (Done/Complete/Completed/Closed), scheduled on or before the install
+// (undated tasks rank last). Same-Location tasks rank ahead when any exist;
+// then latest schedule, then highest Task ID. Notes are verified separately.
+function tmv3_installRankPreInspectionTasks_(tasks, install) {
   const customerId = tmv3_clean_(install && install.customerId);
-  if (!/^[1-9]\d*$/.test(customerId)) return { status:'NO_CUSTOMER', task:null, candidates:0 };
+  if (!/^[1-9]\d*$/.test(customerId)) return [];
 
   const locationId = tmv3_clean_(install && install.locationId);
   const installStart = tmv3_parseDate_(install && install.start);
@@ -420,31 +420,63 @@ function tmv3_installSelectPreInspectionTask_(tasks, install) {
     if (Number(task['Task Type ID'] || 0) !== 105) return false;
     if (tmv3_clean_(task['Customer ID']) !== customerId) return false;
     if (!/^[1-9]\d*$/.test(tmv3_clean_(task['Task ID']))) return false;
-    if (tmv3_step6IsCancelledStatus_(task['Status'])) return false;
+    if (!tmv3_step6IsFulfilledStatus_(task['Status'])) return false;
     const when = scheduled(task);
     return !installStart || !when || when.getTime() <= installStart.getTime();
   });
-
-  if (!pool.length) return { status:'NONE_FOUND', task:null, candidates:0 };
 
   const sameLocation = locationId
     ? pool.filter(function(task) { return tmv3_clean_(task['Location ID']) === locationId; })
     : [];
   if (sameLocation.length) pool = sameLocation;
 
-  pool.sort(function(a, b) {
+  return pool.slice().sort(function(a, b) {
     const da = scheduled(a), db = scheduled(b);
     if (da && db && da.getTime() !== db.getTime()) return db.getTime() - da.getTime();
     if (da && !db) return -1;
     if (!da && db) return 1;
     return Number(tmv3_clean_(b['Task ID'])) - Number(tmv3_clean_(a['Task ID']));
   });
+}
 
-  return {
-    status: pool.length === 1 ? 'SINGLE_MATCH' : 'LATEST_OF_MULTIPLE',
-    task: pool[0],
-    candidates: pool.length
+// Read-only notes evidence on a raw v2 Task: the Task description, or any
+// inspector-owned field (852/853/854/860) holding real text. Yes/No-style
+// values are not notes. These fields are only read, never written.
+function tmv3_installPreInspectionNotes_(raw) {
+  const sources = [];
+  const text = function(value) {
+    return tmv3_decodeCalendarHtmlEntities_(
+      String(value === null || value === undefined ? '' : value).replace(/<[^>]*>/g, ' ')
+    ).replace(/\s+/g, ' ').trim();
   };
+  if (/[a-z0-9]/i.test(text(raw && (raw.description || raw.Description)))) sources.push('DESCRIPTION');
+  const owned = TMV3_HARD_RULES.PreInspection.inspectorOwnedFields;
+  tmv3_infoCustomFieldsRaw_(raw).forEach(function(field) {
+    const id = tmv3_fieldId_(field);
+    if (owned.indexOf(id) < 0) return;
+    const value = text(tmv3_fieldValue_(field));
+    if (!/[a-z]/i.test(value)) return;
+    if (/^(?:yes|no|y|n|true|false|n\/?a|none|-)$/i.test(value)) return;
+    sources.push('FIELD_' + id);
+  });
+  return { hasNotes: sources.length > 0, sources: sources };
+}
+
+// Pure selection over ranked candidates with their raw Tasks (by Task ID).
+function tmv3_installSelectPreInspectionTask_(tasks, install, rawById) {
+  const customerId = tmv3_clean_(install && install.customerId);
+  if (!/^[1-9]\d*$/.test(customerId)) return { status:'NO_CUSTOMER', task:null, candidates:0 };
+  const ranked = tmv3_installRankPreInspectionTasks_(tasks, install);
+  if (!ranked.length) return { status:'NO_COMPLETED_PREINSPECTION', task:null, candidates:0 };
+  for (let i = 0; i < ranked.length; i++) {
+    const raw = rawById && rawById[tmv3_clean_(ranked[i]['Task ID'])];
+    if (!raw) continue;
+    const notes = tmv3_installPreInspectionNotes_(raw);
+    if (notes.hasNotes) {
+      return { status:'VERIFIED_COMPLETED_WITH_NOTES', task:ranked[i], candidates:ranked.length, notes:notes.sources };
+    }
+  }
+  return { status:'NO_NOTES_ON_COMPLETED_PREINSPECTION', task:null, candidates:ranked.length };
 }
 
 // Link shape for the Install Calendar block. Label mirrors the Install Task line.
@@ -461,18 +493,25 @@ function tmv3_installPreInspectionLink_(task) {
   };
 }
 
-// Fresh Striven read (Customer + Type 105). Never throws: a failed lookup
+// Fresh Striven read (Customer + Type 105), then a fresh raw read of up to 5
+// ranked completed candidates to verify notes. Never throws: a failed lookup
 // leaves the Install Task link write unaffected and is recorded for review.
 function tmv3_installPreInspectionTaskForEvent_(eventRecord, resolved) {
   const customerId = tmv3_clean_(resolved && resolved.customerId);
   if (!/^[1-9]\d*$/.test(customerId)) return { status:'NO_CUSTOMER', task:null, candidates:0 };
+  const install = { customerId: customerId, locationId: resolved.locationId, start: eventRecord && eventRecord.start };
   try {
     const tasks = tmv3_searchPreInspectionTasks_({ 'Customer ID': customerId });
-    return tmv3_installSelectPreInspectionTask_(tasks, {
-      customerId: customerId,
-      locationId: resolved.locationId,
-      start: eventRecord && eventRecord.start
+    const rawById = {};
+    tmv3_installRankPreInspectionTasks_(tasks, install).slice(0, 5).forEach(function(task) {
+      const id = tmv3_clean_(task['Task ID']);
+      rawById[id] = tmv3_rawTaskById_(id);
     });
+    const result = tmv3_installSelectPreInspectionTask_(tasks, install, rawById);
+    if (!result.task && result.status !== 'NO_CUSTOMER') {
+      tmv3_audit_('Install', eventRecord && eventRecord.eventId || '', '', 'PREINSPECTION_LINK_LOOKUP', 'SKIP', result.status);
+    }
+    return result;
   } catch (err) {
     const message = String(err && err.message || err);
     tmv3_audit_('Install', eventRecord && eventRecord.eventId || '', '', 'PREINSPECTION_LINK_LOOKUP', 'ATTENTION', message);
