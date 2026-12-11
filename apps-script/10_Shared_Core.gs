@@ -546,6 +546,7 @@ function tmv3_assertHardRules_() {
   requireRule(TMV3_HARD_RULES.PreInspection.presentation.taskTitleParts.join('|')==='customerName|address|phone', 'PreInspection Task title parts drift.');
   requireRule(TMV3_HARD_RULES.PreInspection.presentation.linkHeading==='-----Striven Links-----', 'PreInspection link format drift.');
   requireRule(TMV3_HARD_RULES.Install.presentation.linkHeading==='------- Install Striven Task Link -------', 'Install link format drift.');
+  requireRule(TMV3_HARD_RULES.Install.presentation.preInspectionLinkHeading==='------- Preinspection Striven Task Link -------', 'Install Pre-Inspection link format drift.');
   requireRule(TMV3_HARD_RULES.Delivery.presentation.linkHeading==='------- Delivery Striven Links -------', 'Delivery link format drift.');
   requireRule(TMV3_HARD_RULES.Service.presentation.linkHeading==='------- Striven Links -------', 'Service link format drift.');
   requireRule(globalRules.taskLifecyclePolicy === 'SHARED_STAGE6_HISTORY_GATE', 'All verticals must use the shared Stage 6 Task history gate.');
@@ -4644,6 +4645,13 @@ function tmv3_buildCalendarLinkPlan_(eventRecord, resolved) {
     });
   }
 
+  if (eventRecord.vertical === 'Install' && eventRecord.preInspectionTask) {
+    const preLink = tmv3_installPreInspectionLink_(eventRecord.preInspectionTask);
+    if (preLink && !taskSeen[preLink.taskId]) {
+      links.push({ key: preLink.key, label: preLink.label, url: preLink.url });
+    }
+  }
+
   const preIdentity =
     eventRecord.__tmv3PreInspectionLinkIdentity || null;
   try { delete eventRecord.__tmv3PreInspectionLinkIdentity; } catch (ignored) {}
@@ -4790,6 +4798,7 @@ function tmv3_managedCalendarBlockStart_(value) {
     /-{5,}\s*Pre-Inspection Task Link\s*-{5,}/i,
     /-{5,}\s*Pre Inspection Task Link\s*-{5,}/i,
     /-{5,}\s*Install Striven Task Link\s*-{5,}/i,
+    /-{5,}\s*Pre-?\s*inspection Striven Task Link\s*-{5,}/i,
     /-{5,}\s*Delivery Striven\s+Links\s*-{5,}/i,
     /-{5,}\s*Service Striven\s+Links\s*-{5,}/i,
     /-{5,}\s*Delivery Task Link\s*-{5,}/i
@@ -4994,13 +5003,18 @@ function tmv3_verticalClickableDescription_(description,plan) {
     return !/^TASK/.test(link.key)||label.indexOf(link.label.replace(/^.*?Task #\d+\s*[–-]\s*/,''))>=0;
   });
   if(correct)return raw;
-  const authored=tmv3_stripManagedLinkBlocks_(raw),esc=tmv3_calendarHtmlEscape_;
+  let authored=tmv3_stripManagedLinkBlocks_(raw);const esc=tmv3_calendarHtmlEscape_;
+  // Install: drop trailing breaks so the block is always separated by exactly one blank line.
+  if(plan.vertical==='Install')authored=authored.replace(/(?:\s*<br\s*\/?>)+\s*$/i,'');
   const anchor=function(link,label){return '<a href="'+esc(link.url)+'">'+esc(label||link.label)+'</a>';};
   const tasks=links.filter(function(l){return /^TASK/.test(l.key);});
   const order=links.filter(function(l){return l.key==='ORDER';})[0];
   const taskLines=tasks.map(function(l){return anchor(l,l.label.replace(/^(.*?Task #\d+)\s*–\s*/,'$1 - '));});
   let block;
-  if(plan.vertical==='Install')block=heading+'<br><br>'+taskLines.join('<br>')+'<br><br>------------------------------------';
+  const preTask=links.filter(function(l){return l.key==='PREINSPECTION_TASK';})[0];
+  if(plan.vertical==='Install')block=heading+'<br><br>'+taskLines.join('<br>')+
+    (preTask?'<br><br>'+rules.presentation.preInspectionLinkHeading+'<br><br>'+anchor(preTask,preTask.label.replace(/^(.*?Task #\d+)\s*–\s*/,'$1 - ')):'')+
+    '<br><br>------------------------------------';
   else if(plan.vertical==='Delivery')block=heading+'<br><br>'+rules.presentation.orderSection+'<br>'+(order?anchor(order,order.label.replace(/^Sales Order\s*[–-]\s*/,'SO #')):'')+'<br><br>'+rules.presentation.taskSection+'<br>'+taskLines.join('<br>')+'<br><br>------------------------------------';
   else block=heading+'<br>'+(order?anchor(order,order.label.replace(/\s*[–-]\s*/,' #'))+'<br>':'')+taskLines.join('<br>')+'<br>------------------------------------';
   return (authored?authored+'<br><br>':'')+block;
@@ -15475,6 +15489,17 @@ function tmv3_operationWriteCalendarLinks_(bundle, scope) {
     });
   }
 
+  let preInspectionLink = null;
+  if (eventRecord.vertical === 'Install') {
+    preInspectionLink = tmv3_installPreInspectionTaskForEvent_(
+      eventRecord,
+      bundle.resolved || records[0]
+    );
+    linkEventRecord = Object.assign({}, eventRecord, {
+      preInspectionTask: preInspectionLink.task
+    });
+  }
+
   const plan = tmv3_buildCalendarLinkPlan_(linkEventRecord, records);
   const copies = [];
 
@@ -15613,7 +15638,14 @@ function tmv3_operationWriteCalendarLinks_(bundle, scope) {
       ? 'Some actual Calendar copies were not present; existing copies were updated and verified.'
       : '',
     mirror: mirror,
-    parity: parity
+    parity: parity,
+    preInspectionLink: preInspectionLink
+      ? {
+          status: preInspectionLink.status,
+          taskId: preInspectionLink.task ? tmv3_clean_(preInspectionLink.task['Task ID']) : '',
+          candidates: preInspectionLink.candidates || 0
+        }
+      : null
   };
 }
 

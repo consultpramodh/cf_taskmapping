@@ -51,6 +51,10 @@ const TMV3_HARD_RULES = Object.freeze({
       taskTitleMode:'VERIFIED_SO_PREFIX_PRESERVE_SOURCE_NAME',
       linkHeading:'------- Install Striven Task Link -------',
       linkOrder:'TASK_ONLY',
+      // Optional second section: the customer's Pre-Inspection Task (Type 105).
+      // A missing or failed lookup never blocks the Install Task link.
+      preInspectionLinkHeading:'------- Preinspection Striven Task Link -------',
+      preInspectionLinkPolicy:'LATEST_NON_CANCELLED_CUSTOMER_TYPE105_ON_OR_BEFORE_INSTALL_PREFER_SAME_LOCATION',
       linkTemplate:'CLICKABLE_TASK_ID_AND_NAME',
       retainCorrectLinkBlock:true
     }),
