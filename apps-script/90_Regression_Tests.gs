@@ -4424,6 +4424,47 @@ function tmv3_installPreInspectionLinkRegression() {
   check('BLOCK_PRESERVED_WITHOUT_PREINSPECTION',
     tmv3_managedCalendarDescription_(legacy, planWithout) === legacy, 'Install-only block was rewritten');
 
+  // Exact Inspector Notes (custom field found by name) + Task Details, verbatim.
+  const inspected = {
+    description:'<p>Hey Steve &amp; Colleen, quote for</p><ul><li>G3.5</li><li>Roxul $350</li></ul>',
+    infoCustomFields:[
+      { id:854, name:'Install Notes', value:'No' },
+      { id:860, name:'Inspector Notes', value:'Arch is large<br>RetroFire suggested &amp; brick <b>cutting</b> for G3' }
+    ]
+  };
+  const exact = tmv3_installSelectPreInspectionTask_([task(20072, '2026-11-20T10:00:00-05:00', done)],
+    install, { '20072':inspected });
+  check('INSPECTOR_NOTES_EXACT_TEXT',
+    exact.notesText && exact.notesText.inspectorNotes === 'Arch is large\nRetroFire suggested & brick cutting for G3' &&
+      exact.notesText.taskDetails === 'Hey Steve & Colleen, quote for\n\n- G3.5\n- Roxul $350' &&
+      exact.notes.indexOf('INSPECTOR_NOTES') >= 0,
+    JSON.stringify(exact));
+
+  const onlyInspector = tmv3_installSelectPreInspectionTask_([task(20072, '2026-11-20T10:00:00-05:00', done)],
+    install, { '20072':{ description:'', infoCustomFields:[{ Id:999, Name:'Inspector Notes', Value:'Needs power vent' }] } });
+  check('INSPECTOR_NOTES_ALONE_QUALIFIES',
+    onlyInspector.task && onlyInspector.notes.join() === 'INSPECTOR_NOTES', JSON.stringify(onlyInspector));
+
+  const notedPlan = tmv3_buildCalendarLinkPlan_(
+    Object.assign({}, eventRecord, { preInspectionTask:exact.task, preInspectionNotes:exact.notesText }), [resolved]);
+  const noted = tmv3_managedCalendarDescription_(legacy, notedPlan);
+  const notedExpected = authored + '<br><br>------- Install Striven Task Link -------<br><br>' +
+    '<a href="' + TMV3.TASK_URL_BASE + '20237">Task #20237 - SO#587236 - Jackie Joachim - (416) 500-5708</a>' +
+    '<br><br>------- Preinspection Striven Task Link -------<br><br>' +
+    '<a href="' + TMV3.TASK_URL_BASE + '20072">Task #20072 - Jackie Joachim - 30 Holmcrest Trail, Toronto - (416) 500-5708</a>' +
+    '<br><br>Inspector Notes:<br>Arch is large<br>RetroFire suggested &amp; brick cutting for G3' +
+    '<br><br>Task Details:<br>Hey Steve &amp; Colleen, quote for<br><br>- G3.5<br>- Roxul $350' +
+    '<br><br>------------------------------------';
+  check('BLOCK_RENDERS_EXACT_NOTES', noted === notedExpected, noted);
+  check('NOTES_BLOCK_IDEMPOTENT', tmv3_managedCalendarDescription_(noted, notedPlan) === noted, 'rewrite changed a correct notes block');
+  check('LINK_WITHOUT_NOTES_IS_UPGRADED', tmv3_managedCalendarDescription_(desired.replace('20239', '20072'), notedPlan) === notedExpected,
+    'existing link-only block was not upgraded with the notes');
+  const edited = Object.assign({}, exact.notesText, { inspectorNotes:'Arch is large\nUPDATED by Stephen' });
+  const editedPlan = tmv3_buildCalendarLinkPlan_(
+    Object.assign({}, eventRecord, { preInspectionTask:exact.task, preInspectionNotes:edited }), [resolved]);
+  check('CHANGED_NOTES_REWRITTEN', tmv3_managedCalendarDescription_(noted, editedPlan).indexOf('UPDATED by Stephen') >= 0,
+    'stale notes were kept');
+
   const failed = results.filter(function(r) { return r.status !== 'PASS'; });
   return { status:failed.length ? 'FAIL' : 'PASS', total:results.length, failed:failed, results:results };
 }

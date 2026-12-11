@@ -4646,9 +4646,12 @@ function tmv3_buildCalendarLinkPlan_(eventRecord, resolved) {
   }
 
   if (eventRecord.vertical === 'Install' && eventRecord.preInspectionTask) {
-    const preLink = tmv3_installPreInspectionLink_(eventRecord.preInspectionTask);
+    const preLink = tmv3_installPreInspectionLink_(eventRecord.preInspectionTask, eventRecord.preInspectionNotes);
     if (preLink && !taskSeen[preLink.taskId]) {
-      links.push({ key: preLink.key, label: preLink.label, url: preLink.url });
+      links.push({
+        key: preLink.key, label: preLink.label, url: preLink.url,
+        inspectorNotes: preLink.inspectorNotes, taskDetails: preLink.taskDetails
+      });
     }
   }
 
@@ -5000,6 +5003,12 @@ function tmv3_verticalClickableDescription_(description,plan) {
     if(!m)return false;
     const label=tmv3_decodeCalendarHtmlEntities_(m[1].replace(/<[^>]*>/g,''));
     if(/^\s*(?:Task\s*#?\s*)?\d+\s*(?:[-–]\s*\d+)?\s*$/i.test(label))return false;
+    if(link.key==='PREINSPECTION_TASK'){
+      // The inspector's exact notes must be present (and current) in the block.
+      const flat=function(v){return tmv3_decodeCalendarHtmlEntities_(String(v||'').replace(/<br\s*\/?>/gi,'\n').replace(/<[^>]*>/g,'')).replace(/\u00a0/g,' ').replace(/\s+/g,' ').trim();};
+      const shown=flat(raw);
+      if([link.inspectorNotes,link.taskDetails].some(function(t){return t&&shown.indexOf(flat(t))<0;}))return false;
+    }
     return !/^TASK/.test(link.key)||label.indexOf(link.label.replace(/^.*?Task #\d+\s*[–-]\s*/,''))>=0;
   });
   if(correct)return raw;
@@ -5013,7 +5022,7 @@ function tmv3_verticalClickableDescription_(description,plan) {
   let block;
   const preTask=links.filter(function(l){return l.key==='PREINSPECTION_TASK';})[0];
   if(plan.vertical==='Install')block=heading+'<br><br>'+taskLines.join('<br>')+
-    (preTask?'<br><br>'+rules.presentation.preInspectionLinkHeading+'<br><br>'+anchor(preTask,preTask.label.replace(/^(.*?Task #\d+)\s*–\s*/,'$1 - ')):'')+
+    (preTask?'<br><br>'+rules.presentation.preInspectionLinkHeading+'<br><br>'+anchor(preTask,preTask.label.replace(/^(.*?Task #\d+)\s*–\s*/,'$1 - '))+tmv3_installPreInspectionNotesHtml_(preTask):'')+
     '<br><br>------------------------------------';
   else if(plan.vertical==='Delivery')block=heading+'<br><br>'+rules.presentation.orderSection+'<br>'+(order?anchor(order,order.label.replace(/^Sales Order\s*[–-]\s*/,'SO #')):'')+'<br><br>'+rules.presentation.taskSection+'<br>'+taskLines.join('<br>')+'<br><br>------------------------------------';
   else block=heading+'<br>'+(order?anchor(order,order.label.replace(/\s*[–-]\s*/,' #'))+'<br>':'')+taskLines.join('<br>')+'<br>------------------------------------';
@@ -15496,7 +15505,8 @@ function tmv3_operationWriteCalendarLinks_(bundle, scope) {
       bundle.resolved || records[0]
     );
     linkEventRecord = Object.assign({}, eventRecord, {
-      preInspectionTask: preInspectionLink.task
+      preInspectionTask: preInspectionLink.task,
+      preInspectionNotes: preInspectionLink.notesText || null
     });
   }
 
