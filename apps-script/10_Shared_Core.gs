@@ -3137,13 +3137,17 @@ function tmv3_calendarEvent_(vertical, cfg, calCfg, event, options) {
     title + ' ' + identityDescriptionClean
   );
 
+  const serviceNonCustomer =
+    vertical === 'Service' && tmv3_nonCustomerBooking_(title);
+
   const serviceLegacyAllowed =
     vertical === 'Service'
-      ? tmv3_serviceStep1LegacyAllowed_(title, isAllDay, creator)
+      ? !serviceNonCustomer && tmv3_serviceStep1LegacyAllowed_(title, isAllDay, creator)
       : true;
 
   const serviceExternalRecovery =
     vertical === 'Service' &&
+    !serviceNonCustomer &&
     !serviceLegacyAllowed &&
     tmv3_serviceExternalCreatorRecoveryAllowed_({
       title: title,
@@ -3503,6 +3507,17 @@ function tmv3_extractCalendarCustomerName_(vertical, title, customerNumber, phon
 
 
 
+// Calendar bookings that are not a confirmed customer job: tentative "(TBC)"
+// slots, cancelled bookings, holds and special projects. TMV3 leaves them alone
+// (no Task search, no review row) until the title is changed to a real job.
+function tmv3_nonCustomerBooking_(title) {
+  const raw = String(title || '').toLowerCase();
+  return /(^|[^a-z0-9])tbc([^a-z0-9]|$)/.test(raw) ||
+    /\bcancel(?:led|ed)?\b/.test(raw) ||
+    /^\s*hold\b|\bhold by\b|\bon hold\b/.test(raw) ||
+    /\bspecial project\b/.test(raw);
+}
+
 function tmv3_shouldIgnoreEvent_(vertical, title, description, isAllDay, organizer) {
   const t = tmv3_norm_(title);
 
@@ -3519,6 +3534,8 @@ function tmv3_shouldIgnoreEvent_(vertical, title, description, isAllDay, organiz
   }
 
   if (vertical === 'Install' && /\bcrane job\b/i.test(t)) return true;
+
+  if (vertical !== 'PreInspection' && tmv3_nonCustomerBooking_(title)) return true;
 
   if (
     vertical === 'Service' &&
@@ -13162,6 +13179,23 @@ function tmv3_verifiedTitleContext_(record) {
   };
 }
 
+// An Install Task named after someone other than the job-site customer, with no
+// phone (e.g. "SO#587196 - Igne Ferro Inc -"), is renamed to the verified
+// customer and phone. A name that shares the customer's name, or carries a
+// phone, is kept as staff wrote it. Any prefix before SO# (e.g. GO BACK) stays.
+function tmv3_installTaskNameCustomer_(standard, context) {
+  const match = String(standard || '').match(/^(.*?\bSO#\d{4,9})\s*-?\s*(.*)$/i);
+  if (!match || !context || !context.customerName || !context.phone) return standard;
+  const rest = match[2];
+  if (/\d{3}\D{0,3}\d{3}\D{0,3}\d{4}/.test(rest)) return standard;
+  const restTokens = tmv3_norm_(rest).split(' ');
+  const shared = tmv3_norm_(context.customerName).split(' ').some(function(token) {
+    return token.length > 2 && restTokens.indexOf(token) !== -1;
+  });
+  if (shared) return standard;
+  return match[1] + ' - ' + context.customerName + ' - ' + context.phone;
+}
+
 function tmv3_desiredTaskName_(record, options) {
   options = options || {};
   const context = tmv3_verifiedTitleContext_(record);
@@ -13196,6 +13230,7 @@ function tmv3_desiredTaskName_(record, options) {
     if(numbers.length>1)return {status:'BLOCKED',value:'',reason:'Existing Task title carries multiple SO numbers; review before renaming.'};
     let standard;
     if(source && numbers.length===1)standard=source.replace(/\bSO\s*#?\s*\d{4,9}\b/gi,'SO#'+context.orderNumber);
+    if(record.vertical==='Install' && source && numbers.length===1)standard=tmv3_installTaskNameCustomer_(standard,context);
     else if(source){
       const level=source.match(/^(Level\s+\d+)\s*-\s*(.*)$/i);
       standard=level ? level[1]+' - SO#'+context.orderNumber+' - '+level[2] : 'SO#'+context.orderNumber+' - '+source;
