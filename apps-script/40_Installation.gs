@@ -464,7 +464,7 @@ function tmv3_installInspectorNotesField_(raw) {
   for (let i = 0; i < fields.length; i++) {
     const field = fields[i] || {};
     const name = tmv3_clean_(tmv3_first_(field, ['name','Name','fieldName','FieldName','label','Label']));
-    if (!/^inspector'?s?\s*notes?$/i.test(name)) continue;
+    if (!/^inspector'?s?\s*notes?\b/i.test(name)) continue;
     return { id: tmv3_fieldId_(field), name: name, text: tmv3_installPreInspectionNoteText_(tmv3_fieldValue_(field)) };
   }
   return null;
