@@ -1176,7 +1176,13 @@ function tmv3_normalizeAddress_(value) {
 function tmv3_addressParts_(value) {
   const normalized = tmv3_normalizeAddress_(value);
   const postal = (tmv3_clean_(value).toUpperCase().match(/\b[A-Z]\d[A-Z]\s?\d[A-Z]\d\b/) || [])[0] || '';
-  const streetNo = (normalized.match(/^\s*(\d+[a-z]?)/i) || [])[1] || '';
+  // "1A Wayland Ave" and "1 A Wayland Ave" are the same house. Join a spaced
+  // single-letter suffix to the number, except N/S/E/W, which are directions.
+  const streetNoMatch =
+    normalized.match(/^\s*(\d+)\s?([a-df-mo-rt-vx-z])(?=\s)/i) ||
+    normalized.match(/^\s*(\d+[a-z]?)/i) ||
+    [];
+  const streetNo = ((streetNoMatch[1] || '') + (streetNoMatch[2] || '')).toLowerCase();
   const tokens = normalized.split(' ').filter(Boolean);
 
   return {
@@ -16287,6 +16293,133 @@ function tmv3_parseCanadianCustomerLocation_(address, customerId) {
   };
 }
 
+// The Calendar job-site address is added to the verified Customer as written.
+// When it is only a street line (e.g. "41 kingsmount park rd"), the city,
+// province and postal code are completed by the Google Maps geocoder, and only
+// when every Ontario match agrees on one house: same street number, same
+// street name, one city and one full postal code. Anything less stays in review.
+function tmv3_customerLocationPayloadForCalendarAddress_(address, customerId) {
+  try {
+    return tmv3_parseCanadianCustomerLocation_(address, customerId);
+  } catch (incomplete) {
+    const completed = tmv3_completeJobSiteAddress_(address);
+
+    if (completed.status !== 'COMPLETED') {
+      throw new Error(
+        incomplete.message +
+        ' Address completion: ' + completed.status +
+        (completed.reason ? ' (' + completed.reason + ')' : '') + '.'
+      );
+    }
+
+    console.log(JSON.stringify({
+      tmv3:'JOB_SITE_ADDRESS_COMPLETED',
+      customerId:String(customerId || ''),
+      calendarAddress:tmv3_clean_(address),
+      completedAddress:completed.address
+    }));
+
+    return tmv3_parseCanadianCustomerLocation_(completed.address, customerId);
+  }
+}
+
+function tmv3_completeJobSiteAddress_(address) {
+  const raw = tmv3_clean_(address);
+
+  if (!raw) return {status:'NO_ADDRESS', reason:'Calendar location is blank'};
+
+  let response;
+
+  try {
+    response = Maps.newGeocoder()
+      .setRegion('ca')
+      .setBounds(43.35, -80.20, 44.40, -78.30)
+      .geocode(raw + ', Ontario, Canada');
+  } catch (e) {
+    return {status:'GEOCODER_ERROR', reason:String(e && e.message || e)};
+  }
+
+  return tmv3_completeJobSiteAddressFromGeocode_(raw, response);
+}
+
+function tmv3_completeJobSiteAddressFromGeocode_(raw, response) {
+  const target = tmv3_addressParts_(raw);
+
+  if (!response || response.status !== 'OK' || !(response.results || []).length) {
+    return {status:'NOT_FOUND', reason:'geocoder status ' + (response && response.status)};
+  }
+
+  if (!target.streetNo) {
+    return {status:'NO_STREET_NUMBER', reason:'Calendar location has no street number'};
+  }
+
+  const targetTokens = {};
+  target.tokens.forEach(function(t) { targetTokens[t] = true; });
+
+  const candidates = [];
+
+  response.results.forEach(function(result) {
+    const part = {};
+
+    (result.address_components || []).forEach(function(c) {
+      (c.types || []).forEach(function(type) {
+        if (!part[type]) part[type] = c;
+      });
+    });
+
+    const number = tmv3_clean_(part.street_number && part.street_number.long_name);
+    const route = tmv3_clean_(part.route && part.route.short_name);
+    const city = tmv3_clean_(
+      (part.locality && part.locality.long_name) ||
+      (part.postal_town && part.postal_town.long_name) ||
+      (part.sublocality && part.sublocality.long_name)
+    );
+    const province = tmv3_clean_(
+      part.administrative_area_level_1 && part.administrative_area_level_1.short_name
+    ).toUpperCase();
+    const postal = tmv3_clean_(part.postal_code && part.postal_code.long_name).toUpperCase();
+
+    if (!number || !route || !city || province !== 'ON') return;
+    if (!/^[A-Z]\d[A-Z]\s?\d[A-Z]\d$/.test(postal)) return;
+    if (tmv3_addressParts_(number + ' x').streetNo !== target.streetNo) return;
+
+    const routeTokens = tmv3_normalizeAddress_(route).split(' ').filter(Boolean);
+    if (!routeTokens.length) return;
+    if (!routeTokens.every(function(t) { return targetTokens[t]; })) return;
+
+    candidates.push(
+      number + ' ' + route + ', ' + city + ', ON ' +
+      postal.replace(/\s+/g, '').replace(/^(...)(...)$/, '$1 $2')
+    );
+  });
+
+  const unique = candidates.filter(function(value, index) {
+    return candidates.indexOf(value) === index;
+  });
+
+  if (!unique.length) {
+    return {status:'NO_CONFIDENT_MATCH', reason:'no Ontario result matched the street number and street name'};
+  }
+
+  if (unique.length > 1) {
+    return {status:'AMBIGUOUS', reason:unique.join(' | ')};
+  }
+
+  return {status:'COMPLETED', address:unique[0]};
+}
+
+// Read-only: shows what TMV3 would add to the Customer for a street-only
+// Calendar address. Writes nothing.
+function tmv3_probeCompleteJobSiteAddress() {
+  ['41 kingsmount park rd', '1A Wayland Ave'].forEach(function(address) {
+    console.log(address + ' -> ' + JSON.stringify(tmv3_completeJobSiteAddress_(address)));
+  });
+  console.log('Kinney 1A vs 1 A match: ' + tmv3_addressStrongMatch_(
+    tmv3_addressParts_('1A Wayland Ave'),
+    tmv3_addressParts_('1 A Wayland Ave, Old Toronto, Toronto, ON M4E 3C6')
+  ));
+}
+
 function tmv3_normalizedLocationObject_(normalized) {
   const row = normalized || [];
 
@@ -16492,7 +16625,7 @@ function tmv3_ensureStep7LocationUnlocked_(
     );
   }
 
-  const payload = tmv3_parseCanadianCustomerLocation_(
+  const payload = tmv3_customerLocationPayloadForCalendarAddress_(
     contract.expectedLocationAddress,
     contract.expectedCustomerId
   );
