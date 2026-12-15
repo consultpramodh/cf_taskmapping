@@ -6963,6 +6963,23 @@ function tmv3_step4ResolveLocation_(record, refs, customer, preferredLocationId)
     };
   }
 
+  // Duplicate Locations of one house (operator 2026-12-15): Striven holds copies of the same address
+  // on one Customer (Chapdelaine has ten "404 Palmerston Blvd"). When every tied Location is the same
+  // house, pick one; any difference at all keeps the review. Not used for PreInspection.
+  if (record.vertical !== 'PreInspection' &&
+      /^AMBIGUOUS_(EXACT|STRONG)_LOCATION$/.test(owned.errorCode || '')) {
+    const duplicate = tmv3_step4SameHouseDuplicateLocation_(
+      record, refs, customerId, preferredLocationId);
+    if (duplicate.status === 'MATCHED') {
+      return {
+        status: 'MATCHED',
+        location: duplicate.location,
+        evidence: fallbackEvidence.concat(duplicate.evidence)
+      };
+    }
+    fallbackEvidence.push.apply(fallbackEvidence, duplicate.evidence || []);
+  }
+
   // Historical rule: once Customer identity is proven, a genuinely different
   // Calendar job-site address may be added to that Customer later.
   // A new Striven Location needs a real street address (number + street). Intersections, landmarks or
@@ -7002,6 +7019,110 @@ function tmv3_step4ResolveLocation_(record, refs, customer, preferredLocationId)
       : owned.reason,
     evidence: fallbackEvidence.concat(owned.evidence || [])
   };
+}
+
+/** The house a Location row describes: street number and name, unit and postal code, or '' when
+ * any of street number, street name or a valid postal code is missing (then it is never treated as
+ * a duplicate). City and district wording are ignored: "8 Gifford St, Old Toronto" and
+ * "8 Gifford St., Toronto" with the same postal code are the same house. */
+function tmv3_step4LocationHouseKey_(location) {
+  const line1 = tmv3_clean_(location && location['Address 1']);
+  const line2 = tmv3_clean_(location && location['Address 2']);
+  const directions = {east:'e', west:'w', north:'n', south:'s'};
+  // A unit written inside the street part ("109 Front St E Apt Ph45") belongs to the unit, not the street.
+  const firstPart = line1.split(',')[0];
+  const unitAt = firstPart.search(/\s(?:unit|apt|apartment|suite|ste|ph\s?\d|#)/i);
+  const street = tmv3_normalizeAddress_(unitAt > 0 ? firstPart.slice(0, unitAt) : firstPart)
+    .replace(/\b(east|west|north|south)\b/g, function(word) { return directions[word]; });
+  const rest = ((unitAt > 0 ? firstPart.slice(unitAt) : '') + ' ' +
+    line1.split(',').slice(1).join(' ') + ' ' + line2).toLowerCase();
+  const unitMatch =
+    rest.match(/\b(?:unit|apt|apartment|suite|ste)\b\.?\s*#?\s*([a-z]{0,2}\s?\d+[a-z]?)/) ||
+    rest.match(/\b(ph\s?\d+[a-z]?)\b/) ||
+    rest.match(/#\s*(\d+[a-z]?)\b/) ||
+    [];
+  const unit = String(unitMatch[1] || '').replace(/\s+/g, '');
+  const postal = tmv3_clean_(location && location['Postal Code']).toUpperCase().replace(/\s+/g, '');
+  if (!/^\d+[a-z]?\s+\S/.test(street) || !/^[A-Z]\d[A-Z]\d[A-Z]\d$/.test(postal)) return '';
+  return [street, unit, postal].join('|');
+}
+
+/** Break a Location tie only when every tied Location is the same house (same street line, unit and
+ * postal code). Choice: the copy this Order's Task already uses, else the Order's Location, else the
+ * copy the Customer's other Tasks use, else the oldest record (lowest Location ID). */
+function tmv3_step4SameHouseDuplicateLocation_(record, refs, customerId, preferredLocationId) {
+  const owned = (refs.locationsByCustomer[customerId] || []).filter(function(location) {
+    return tmv3_clean_(location['Customer ID']) === customerId;
+  });
+  const target = tmv3_normalizeAddress_(record.location);
+  let tied = owned.filter(function(location) {
+    return tmv3_normalizeAddress_(tmv3_locationFullAddress_(location)) === target;
+  });
+  if (tied.length < 2) {
+    const targetParts = tmv3_addressParts_(record.location);
+    tied = owned.filter(function(location) {
+      return tmv3_addressStrongMatch_(targetParts,
+        tmv3_addressParts_(tmv3_locationFullAddress_(location)));
+    });
+  }
+  if (tied.length < 2) return {status: 'NO_MATCH', evidence: []};
+
+  const house = tmv3_step4LocationHouseKey_(tied[0]);
+  if (!house || !tied.every(function(location) {
+    return tmv3_step4LocationHouseKey_(location) === house;
+  })) {
+    return {status: 'NO_MATCH', evidence: ['DUPLICATE_LOCATIONS_DIFFER_REVIEW']};
+  }
+
+  // Every copy of that house is a candidate, including one written slightly differently ("M6G2N8").
+  const byId = {};
+  owned.forEach(function(location) {
+    if (tmv3_step4LocationHouseKey_(location) === house) byId[tmv3_clean_(location['Location ID'])] = location;
+  });
+  const evidence = ['SAME_HOUSE_DUPLICATE_LOCATIONS_' + Object.keys(byId).length];
+
+  const anchorOrderId = tmv3_clean_(record && record.step3 && record.step3.anchor &&
+    record.step3.anchor.orderId);
+  const anchorOrder = anchorOrderId && refs.orderById ? refs.orderById[anchorOrderId] : null;
+  const lowestUsed = function(tasks) {
+    const used = tmv3_unique_(tasks.map(function(task) { return tmv3_clean_(task['Location ID']); }));
+    used.sort(function(a, b) { return Number(a) - Number(b); });
+    return used[0] || '';
+  };
+  const customerTasks = (refs.tasks || []).filter(function(task) {
+    return tmv3_clean_(task['Customer ID']) === customerId && byId[tmv3_clean_(task['Location ID'])];
+  });
+
+  // 1. The copy this job's own Task already uses: choosing another copy would rewrite the Task.
+  const orderTaskLocation = anchorOrderId ? lowestUsed(customerTasks.filter(function(task) {
+    return tmv3_clean_(task['Order ID']) === anchorOrderId;
+  })) : '';
+  if (orderTaskLocation) {
+    return {status: 'MATCHED', location: byId[orderTaskLocation],
+      evidence: evidence.concat(['DUPLICATE_LOCATION_FROM_ORDER_TASK'])};
+  }
+
+  // 2. The Work Order / Sales Order Location.
+  const orderLocationIds = [tmv3_clean_(preferredLocationId),
+    tmv3_clean_(anchorOrder && anchorOrder['Location ID'])].filter(Boolean);
+  for (let i = 0; i < orderLocationIds.length; i++) {
+    if (byId[orderLocationIds[i]]) {
+      return {status: 'MATCHED', location: byId[orderLocationIds[i]],
+        evidence: evidence.concat(['DUPLICATE_LOCATION_FROM_ORDER'])};
+    }
+  }
+
+  // 3. The copy the Customer's other Tasks use.
+  const customerTaskLocation = lowestUsed(customerTasks);
+  if (customerTaskLocation) {
+    return {status: 'MATCHED', location: byId[customerTaskLocation],
+      evidence: evidence.concat(['DUPLICATE_LOCATION_FROM_CUSTOMER_TASK'])};
+  }
+
+  // 4. The oldest record.
+  const oldest = Object.keys(byId).sort(function(a, b) { return Number(a) - Number(b); })[0];
+  return {status: 'MATCHED', location: byId[oldest],
+    evidence: evidence.concat(['DUPLICATE_LOCATION_OLDEST_RECORD'])};
 }
 
 function tmv3_step4LinkedTaskLocation_(record, refs, customer) {
@@ -20753,6 +20874,7 @@ function tmv3_verticalProductionCycle_(vertical, options) {
       if(['Install','Delivery','Service'].indexOf(vertical)>=0 && !weekScope && !targetIds) {
         const budget=tmv3_strivenApiBudgetStatus_();
         if(budget.exhausted || budget.remaining<Number(policy.verticalProductionMinApiRemaining||60))return Object.assign(result,{status:'API_BUDGET_WAIT'});
+        result.cleanStampsPruned=tmv3_verticalPruneCleanStamps_();
         result.sources=tmv3_slotSourceRefresh_();
         // Every new sweep works from the live Calendars: rebuild this workflow's tab first (no Striven or
         // Calendar writes). Delivery and Service used to sweep a stale tab and found no new events.
@@ -20910,15 +21032,23 @@ function tmv3_verticalProductionCycle_(vertical, options) {
 //     (VERIFIED_CONVERGENCE with only VERIFY_CALENDAR_LINKS, or FULFILLED_NO_RECREATE);
 //   - its Calendar fingerprint (title, location, start/end, description, creator, guests) is
 //     identical to the one seen at that check;
-//   - that check was less than TMV3_VERTICAL_CLEAN_TTL_SECONDS ago (Striven-side edits are picked
-//     up when the stamp expires, so every event is fully re-checked at least twice a day);
+//   - that check was less than TMV3.OPERATIONS.verticalCleanTtlHours ago (default 12; Striven-side
+//     edits are picked up when the stamp expires);
 //   - it does not start within TMV3_VERTICAL_ALWAYS_CHECK_MS (today/tomorrow are always checked);
 //   - it has no INTENT/UNCERTAIN write hold.
-// Stamps live in CacheService only: losing one simply means a full check, never a skipped write.
-// Pass {fullCheck:true} in a cycle's options to ignore stamps for that run.
+// Stamps live in Script Properties (operator 2026-12-15: CacheService keeps nothing past 6 hours, so
+// every morning slot re-checked everything). Losing one simply means a full check, never a skipped
+// write. Expired stamps are pruned when a sweep starts. Pass {fullCheck:true} in a cycle's options to
+// ignore stamps for that run.
 // ---------------------------------------------------------------------------------------------
-const TMV3_VERTICAL_CLEAN_TTL_SECONDS = 6 * 3600;
+const TMV3_VERTICAL_CLEAN_TTL_HOURS_DEFAULT = 12;
 const TMV3_VERTICAL_ALWAYS_CHECK_MS = 36 * 3600000;
+
+function tmv3_verticalCleanTtlMs_() {
+  const hours = Number(TMV3.OPERATIONS && TMV3.OPERATIONS.verticalCleanTtlHours);
+  return (isFinite(hours) && hours > 0 && hours <= 48 ? hours : TMV3_VERTICAL_CLEAN_TTL_HOURS_DEFAULT) *
+    3600000;
+}
 
 function tmv3_verticalCleanKey_(vertical,eventId) {
   return 'TMV3_CLEAN_'+tmv3_hash_(vertical+'|'+eventId);
@@ -20930,23 +21060,40 @@ function tmv3_verticalUnchangedSinceClean_(vertical,record,heldJson) {
     if(heldJson)return false;
     const start=new Date(record.start).getTime();
     if(!isFinite(start) || start-Date.now()<TMV3_VERTICAL_ALWAYS_CHECK_MS)return false;
-    const stamp=JSON.parse(CacheService.getScriptCache().get(tmv3_verticalCleanKey_(vertical,record.eventId))||'null');
-    return !!(stamp && stamp.fp===String(record.fingerprint));
+    const stamp=JSON.parse(PropertiesService.getScriptProperties()
+      .getProperty(tmv3_verticalCleanKey_(vertical,record.eventId))||'null');
+    const at=stamp ? new Date(stamp.at).getTime() : NaN;
+    return !!(stamp && stamp.fp===String(record.fingerprint) && isFinite(at) &&
+      Date.now()-at>=0 && Date.now()-at<tmv3_verticalCleanTtlMs_());
   } catch(ignored) { return false; }
 }
 
 function tmv3_verticalMarkCleanIfNoWrite_(vertical,record,outcome) {
   try {
-    const cache=CacheService.getScriptCache(),key=tmv3_verticalCleanKey_(vertical,record.eventId);
+    const props=PropertiesService.getScriptProperties(),key=tmv3_verticalCleanKey_(vertical,record.eventId);
     const onlyVerify=outcome.status==='VERIFIED_CONVERGENCE' && (outcome.executions||[]).length>0 &&
       outcome.executions.every(function(e){return (e.actions||[]).every(function(a){return a==='VERIFY_CALENDAR_LINKS';});});
     if(outcome.status==='SKIPPED_UNCHANGED')return; // never extend a stamp without a full check
     if(onlyVerify || outcome.status==='FULFILLED_NO_RECREATE') {
-      cache.put(key,JSON.stringify({fp:String(record.fingerprint),at:new Date().toISOString()}),TMV3_VERTICAL_CLEAN_TTL_SECONDS);
+      props.setProperty(key,JSON.stringify({fp:String(record.fingerprint),at:new Date().toISOString()}));
     } else {
-      cache.remove(key); // anything written, held or in review is checked in full next time
+      props.deleteProperty(key); // anything written, held or in review is checked in full next time
     }
   } catch(ignored) {}
+}
+
+/** Delete clean stamps older than the skip window, so Script Properties never fills up. */
+function tmv3_verticalPruneCleanStamps_() {
+  try {
+    const props=PropertiesService.getScriptProperties(),all=props.getProperties(),ttl=tmv3_verticalCleanTtlMs_();
+    let removed=0;
+    Object.keys(all).forEach(function(key){
+      if(key.indexOf('TMV3_CLEAN_')!==0)return;
+      let at=NaN;try{at=new Date(JSON.parse(all[key]).at).getTime();}catch(ignored){}
+      if(!isFinite(at) || Date.now()-at>=ttl){props.deleteProperty(key);removed++;}
+    });
+    return removed;
+  } catch(ignored) { return 0; }
 }
 
 function tmv3_verticalAutomationFailureAlert_(vertical,eventId,error) {

@@ -42,6 +42,9 @@ function tmv3_serviceStep1LegacyAllowed_(title, isAllDay, creator) {
     return false;
   }
 
+  // A technician's availability block ("MATT UNAVAILABLE") is not a customer job (operator 2026-12-15).
+  if (/\bunavailable\b/.test(normalizedTitle)) return false;
+
   return true;
 }
 
@@ -63,7 +66,7 @@ function tmv3_serviceExternalCreatorRecoveryAllowed_(evidence) {
     title === 'classic fireplace' ||
     title === 'classic fireplace bbq' ||
     title === 'classic fireplace and bbq' ||
-    /\b(day off|vacation|sick|take van home|van home|do not book|meeting|lunch|training|warehouse|pickup|pick up)\b/i.test(title)
+    /\b(day off|vacation|sick|unavailable|take van home|van home|do not book|meeting|lunch|training|warehouse|pickup|pick up)\b/i.test(title)
   ) {
     return false;
   }

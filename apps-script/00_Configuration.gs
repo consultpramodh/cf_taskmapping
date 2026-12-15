@@ -199,6 +199,9 @@ const TMV3 = Object.freeze({
     verticalProductionVerticals: ['Service','Delivery','Install'],
     verticalProductionIntervalMinutes: 60,
     verticalProductionMinApiRemaining: 60,
+    // Install/Delivery/Service skip an event whose Calendar entry is unchanged since its last clean
+    // check for this many hours (1-48). Events in the next 36 hours are always checked.
+    verticalCleanTtlHours: 12,
     manualWritesEnabled: false,
     // Independent relationship-only production lane. Other V3 writers remain gated.
     taskFirstProductionEnabled: true,
