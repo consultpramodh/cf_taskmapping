@@ -1124,3 +1124,135 @@ function tmv3_logInstallPreInspectionLinkRegression() {
   r.failed.forEach(function(f) { console.log('FAIL ' + f.name + ': ' + f.detail); });
   if (r.status !== 'PASS') throw new Error('Install Pre-Inspection regression failed: ' + r.failed.map(function(f){return f.name;}).join(', '));
 }
+
+
+
+
+
+
+
+// ---------------------------------------------------------------------------
+// Install Pre-Inspection link probe. READ ONLY: Striven GETs/searches and a
+// Calendar read; no Striven, Calendar, Sheet or audit writes.
+// Shows, per Install event: TMV3's fresh plan, and which completed
+// Pre-Inspection task (with notes) would be linked, plus the sweep cursor.
+// ---------------------------------------------------------------------------
+function tmv3_probeInstallPreInspectionLinks() {
+  const eventIds = [
+    '66b4957d1o7cb5o09ved9aqmlg', // Jacobs
+    '4f26g2cbuvmp2a1ce8uslm4qkt', // Rogers
+    '03jjlmms0g48d34i4bkefuicig', // Wilson
+    '3eveae1u91bm27e132sen4ck0f', // Cope
+    '65bc2ld8joonni9k2n9p36shid', // Doyle
+    '3ghcu1rju7335vs8daqm27qitd', // McMillan
+    '7ena3mh0v8b62pk6p5enq1bd7l', // David Wong
+    '768u567u7ktfth6u73jpo3olmg', // Oliver
+    '7iunuj9fjhohgq0csm70b4jt0d', // Chambers / Gillies
+    '0nvtev2pjasdl8djs7d1rbi2pp', // Boudreau
+    '4g30t7j86m9cs9iruhtcj9ogkm', // Norton
+    '0s85v7gp0vq4igibf05qo6gvc4', // Kilian
+    '14aofv8bticlpb7qs1r74n0g6s'  // Ballinger
+  ];
+  const props = PropertiesService.getScriptProperties();
+  console.log('Install sweep state: ' + (props.getProperty('TMV3_VERTICAL_SWEEP_Install') || 'none'));
+  eventIds.forEach(function(id) {
+    const out = { eventId: id };
+    try {
+      const plans = tmv3_step7FreshPlansForEvent_('Install', id);
+      const p = plans[0] || {};
+      out.plans = plans.map(function(x) {
+        return { taskId: x.taskId, plan: x.plan, blocker: x.blocker || '', actions: x.actions, disposition: x.disposition };
+      });
+      const install = { customerId: tmv3_clean_(p.expectedCustomerId), locationId: tmv3_clean_(p.expectedLocationId), start: p.calendarStart };
+      out.customerId = install.customerId;
+      if (/^[1-9]\d*$/.test(install.customerId)) {
+        const tasks = tmv3_searchPreInspectionTasks_({ 'Customer ID': install.customerId });
+        const rawById = {};
+        tmv3_installRankPreInspectionTasks_(tasks, install).slice(0, 5).forEach(function(t) {
+          rawById[tmv3_clean_(t['Task ID'])] = tmv3_rawTaskById_(t['Task ID']);
+        });
+        const sel = tmv3_installSelectPreInspectionTask_(tasks, install, rawById);
+        out.preInspection = {
+          status: sel.status,
+          candidates: sel.candidates,
+          allType105: tasks.map(function(t) { return t['Task ID'] + ':' + t['Status'] + ':' + String(t['Start'] || '').slice(0, 10); }),
+          linkedTaskId: sel.task ? sel.task['Task ID'] : '',
+          sources: sel.notes || [],
+          inspectorNotesChars: sel.notesText ? sel.notesText.inspectorNotes.length : 0,
+          taskDetailsChars: sel.notesText ? sel.notesText.taskDetails.length : 0
+        };
+        // Which custom fields exist on the linked task (names only), to confirm "Inspector Notes".
+        if (sel.task) {
+          out.preInspection.customFieldNames = tmv3_infoCustomFieldsRaw_(rawById[tmv3_clean_(sel.task['Task ID'])])
+            .map(function(f) { return tmv3_fieldId_(f) + '=' + tmv3_clean_(tmv3_first_(f, ['name','Name','fieldName','FieldName','label','Label'])); });
+        }
+      }
+    } catch (err) {
+      out.error = String(err && err.message || err);
+    }
+    console.log(JSON.stringify(out));
+  });
+}
+
+
+// READ-ONLY. Paste at the bottom of your existing 95_PI_Operator_Tests.gs (same file as the first probe).
+// Shows why the Install sweep has not started a new pass since Dec 10 08:14.
+// Writes nothing to Striven, Calendars, Sheets or Script Properties.
+function tmv3_probeInstallSlotHealth() {
+  const props = PropertiesService.getScriptProperties();
+  const json = function(key) { try { return JSON.parse(props.getProperty(key) || 'null'); } catch (e) { return props.getProperty(key); } };
+  Logger.log('Triggers: ' + JSON.stringify(ScriptApp.getProjectTriggers().map(function(t) { return t.getHandlerFunction(); })));
+  Logger.log('API budget: ' + JSON.stringify(tmv3_strivenApiBudgetStatus_()));
+  Logger.log('Slot chain: ' + JSON.stringify(json('TMV3_SLOT_CHAIN')));
+  Logger.log('Install sweep: ' + JSON.stringify(json('TMV3_VERTICAL_SWEEP_Install')));
+  const recent = json('TMV3_VERTICAL_RESULT_Install');
+  if (recent && recent.results) recent.results = recent.results.map(function(r) { return {eventId:r.eventId, status:r.status, error:String(r.error || '').slice(0, 160)}; });
+  Logger.log('Install last result: ' + JSON.stringify(recent));
+  // Last 25 slot-level TM Audit rows (no per-event rows).
+  const sh = tmv3_sheet_(TMV3.SHEETS.AUDIT), last = sh.getLastRow();
+  const from = Math.max(2, last - 4000);
+  const rows = sh.getRange(from, 1, last - from + 1, 7).getValues().filter(function(r) {
+    return ['STANDARD_DAILY_SLOT', 'SLOT_CHAIN', 'SOURCE_REFRESH'].indexOf(String(r[4])) >= 0 ||
+      (String(r[1]) === 'Install' && String(r[4]) === 'VERTICAL_AUTO');
+  }).slice(-25);
+  rows.forEach(function(r) {
+    Logger.log([Utilities.formatDate(new Date(r[0]), TMV3_TIMEZONE, 'MMM d HH:mm'), r[1], r[4], r[5], String(r[6]).slice(0, 400)].join(' | '));
+  });
+}
+
+
+
+// Read-only. Paste at the end of 95_PI_Operator_Tests.gs and run
+// tmv3_probePreInspectionFulton. Explains why the Matt Fulton (Jan 6)
+// Pre-Inspection event is not picked up by the automation. Writes nothing.
+function tmv3_probePreInspectionFulton() {
+  const eventId = '3vini196k3fnve7j8iub0o1ifn@google.com';
+  const cfg = TMV3.VERTICALS.PreInspection;
+  const source = tmv3_verticalCalendars_('PreInspection', cfg)[0];
+  const props = PropertiesService.getScriptProperties();
+  try {
+    const event = CalendarApp.getCalendarById(source.calendarId).getEventById(eventId);
+    console.log('event found on CF Preinspects: ' + !!event);
+    const record = event && tmv3_calendarEvent_('PreInspection', cfg, source, event, {applyEligibility:false});
+    console.log('record: ' + JSON.stringify(record ? {
+      eventId:record.eventId, start:tmv3_iso_(record.start), title:record.title,
+      customerNumber:record.customerNumber, phone:record.phone, location:record.location,
+      calendarRole:record.calendarRole, fingerprint:record.fingerprint,
+      nonCustomer:tmv3_step2PreInspectionNonCustomer_(record)
+    } : null));
+  } catch (e) {
+    console.log('record error: ' + (e && e.stack || e));
+  }
+  try {
+    const records = tmv3_preInspectionIntakeRecords_({});
+    console.log('intake records ' + records.length + ': ' + records.map(function(r) {
+      return r.eventId.slice(0, 10) + ' ' + tmv3_iso_(r.start).slice(0, 10);
+    }).join(' | '));
+    console.log('Fulton in intake: ' + records.some(function(r) { return r.eventId === eventId; }));
+  } catch (e) {
+    console.log('intake error: ' + (e && e.stack || e));
+  }
+  console.log('done marker: ' + props.getProperty('TMV3_PI_DONE_' + tmv3_hash_(eventId)));
+  console.log('pending events: ' + props.getProperty('TMV3_PI_PENDING_EVENTS'));
+  console.log('sweep state: ' + props.getProperty('TMV3_PI_SWEEP_STATE'));
+}
