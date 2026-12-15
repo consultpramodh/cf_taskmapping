@@ -13418,8 +13418,13 @@ function tmv3_desiredTaskName_(record, options) {
     while((match=pattern.exec(source))!==null)if(numbers.indexOf(match[1])<0)numbers.push(match[1]);
     if(numbers.length>1)return {status:'BLOCKED',value:'',reason:'Existing Task title carries multiple SO numbers; review before renaming.'};
     let standard;
-    if(source && numbers.length===1)standard=source.replace(/\bSO\s*#?\s*\d{4,9}\b/gi,'SO#'+context.orderNumber);
-    if(record.vertical==='Install' && source && numbers.length===1)standard=tmv3_installTaskNameCustomer_(standard,context);
+    // One SO# already in the name: keep the name, normalise the SO#, and collapse a repeated prefix
+    // ("SO#586157 - SO#586157 - ..."), which the 2026-12-14 if/else slip wrote on 86 Tasks.
+    if(source && numbers.length===1) {
+      standard=source.replace(/\bSO\s*#?\s*\d{4,9}\b/gi,'SO#'+context.orderNumber)
+        .replace(/\b(SO#\d{4,9})(?:\s*-\s*\1\b)+/gi,'$1');
+      if(record.vertical==='Install')standard=tmv3_installTaskNameCustomer_(standard,context);
+    }
     else if(source){
       const level=source.match(/^(Level\s+\d+)\s*-\s*(.*)$/i);
       standard=level ? level[1]+' - SO#'+context.orderNumber+' - '+level[2] : 'SO#'+context.orderNumber+' - '+source;
@@ -20957,6 +20962,13 @@ function tmv3_verticalProductionCycle_(vertical, options) {
         if(prior && prior.state==='UNCERTAIN' && tmv3_verticalPrewriteRejection_(prior.error, prior.plan || '')) {
           props.deleteProperty(key);prior=null;
           tmv3_audit_(vertical,id,'','KNOWN_PREWRITE_REJECTION_RECOVERED','PASS','Held error was a proven pre-write rejection; event re-planned from fresh Striven evidence.');
+        }
+        // The 2026-12-14 Task-name slip held every renamed event with this exact error. The write was a
+        // name change and nothing else; re-plan from a fresh Task read, which renames it back.
+        if(prior && prior.state==='UNCERTAIN' &&
+          /^Step 7 read-back did not converge to NO_CHANGE; fresh plan is PATCH_TASK_NAME\.$/.test(prior.error||'')) {
+          props.deleteProperty(key);prior=null;
+          tmv3_audit_(vertical,id,'','TASK_NAME_LOOP_HOLD_RELEASED','PASS','Held by the doubled SO# naming loop; re-planned from fresh Striven evidence.');
         }
         const noTaskActions=plans.every(function(p){return p.plan==='NO_CHANGE' && (p.actions||[]).every(function(a){return a==='VERIFY_CALENDAR_LINKS';});});
         if(prior && ['INTENT','UNCERTAIN'].indexOf(prior.state)>=0 && !noTaskActions) {
