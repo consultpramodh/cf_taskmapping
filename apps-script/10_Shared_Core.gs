@@ -11746,7 +11746,9 @@ function tmv3_step7TitleState_(record, actualTaskName, taskStatus, historical) {
       desiredTask.status === 'BLOCKED'
         ? (desiredTask.reason || '')
         : '',
+    // Delivery never changes the Calendar title, only the Task Name (operator 2026-12-16).
     calendarActionRequired:
+      !(record && record.vertical === 'Delivery') &&
       openTask &&
       desiredCalendar.status === 'READY' &&
       calendarCheck === 'MISMATCH',
@@ -12140,7 +12142,9 @@ function tmv3_step7CreatePlan_(
       desiredTask.status === 'BLOCKED'
         ? (desiredTask.reason || '')
         : '',
+    // Delivery never changes the Calendar title, only the Task Name (operator 2026-12-16).
     calendarActionRequired:
+      !(record && record.vertical === 'Delivery') &&
       desiredCalendar.status === 'READY' &&
       tmv3_clean_(record && record.title) !==
         tmv3_clean_(desiredCalendar.value),

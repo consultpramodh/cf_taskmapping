@@ -559,3 +559,32 @@ test('a rename that never reported back is released for the same Task, name-only
   const other = releaseEnv(Object.assign({}, held, {plan:'PATCH_LOCATION'}), [plan]);
   assert.equal(other.tmv3_deliveryReleaseHeldCreate('ev1')[0].status, 'NOT_RELEASED_DIFFERENT_HOLD');
 });
+
+// ----------------------------------------------------------------------------------------------
+// Delivery never changes the Calendar title (operator 2026-12-16)
+// ----------------------------------------------------------------------------------------------
+function titleState(calendarRule) {
+  const ctx = load({
+    tmv3_desiredCalendarTitle_:() => calendarRule,
+    tmv3_desiredTaskName_:() => ({status:'READY', value:'SO#587350 - Jeannie WILSON - (416) 567-0112'}),
+    tmv3_taskNameNormalizationStatusAllowed_:() => true
+  });
+  vm.runInContext(grab('tmv3_step7TitleState_'), ctx);
+  return (vertical, title) => ctx.tmv3_step7TitleState_({vertical, title}, 'old name', 'Open', false);
+}
+
+test('Delivery: the Calendar title is never planned for change, even if a title rule allowed it', () => {
+  const state = titleState({status:'READY', value:'A DIFFERENT TITLE'})('Delivery', 'SO#587350 - Jeannie WILSON attn: John');
+  assert.equal(state.calendarActionRequired, false);
+  assert.equal(state.taskActionRequired, true, 'the Task Name is still renamed');
+});
+
+test('Install: Calendar title behaviour unchanged by the Delivery guard', () => {
+  const state = titleState({status:'READY', value:'A DIFFERENT TITLE'})('Install', 'old title');
+  assert.equal(state.calendarActionRequired, true);
+});
+
+test('Step 7 create plan: Delivery guard present, other verticals unchanged', () => {
+  const body = grab('tmv3_step7CreatePlan_');
+  assert.match(body, /calendarActionRequired:\s*\n\s*!\(record && record\.vertical === 'Delivery'\) &&/);
+});
