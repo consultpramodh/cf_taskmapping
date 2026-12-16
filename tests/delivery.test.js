@@ -504,3 +504,58 @@ test('other kinds of hold are never released', () => {
   assert.equal(ctx.tmv3_deliveryReleaseHeldCreate('ev1')[0].status, 'NOT_RELEASED_DIFFERENT_HOLD');
   assert.equal(releaseEnv(null, [GOOD_PLAN]).tmv3_deliveryReleaseHeldCreate('ev1')[0].status, 'NOT_HELD');
 });
+
+// ----------------------------------------------------------------------------------------------
+// Cases from the 2026-12-16 runs
+// ----------------------------------------------------------------------------------------------
+const SKY = 'SO#586438 - SO#586438: Sky contracting CROWN VERITY  - Sky Contracting Inc - - (905) 820-5500';
+
+test('Task 20087: repeated SO + another name -> standard name when the Customer is Carmela Di Vecchia', () => {
+  const name = namer(core, {}, 'Carmela Di Vecchia', '(905) 626-0592');
+  const r = name('Delivery', '586438', SKY);
+  assert.equal(r.value, 'SO#586438 - Carmela Di Vecchia - (905) 626-0592');
+  assert.equal(name('Delivery', '586438', r.value).value, r.value);
+});
+
+test('Task 20087: kept (tidied) when the Striven Customer really is Sky Contracting Inc', () => {
+  const name = namer(core, {}, 'Sky Contracting Inc', '(905) 820-5500');
+  const r = name('Delivery', '586438', SKY);
+  assert.equal(r.value, 'SO#586438 - Sky contracting CROWN VERITY - Sky Contracting Inc - (905) 820-5500');
+  assert.equal(name('Delivery', '586438', r.value).value, r.value);
+});
+
+test('Tasks 20531 / 20542: exact names from the run logs', () => {
+  assert.equal(namer(core, {}, 'Michelle Scarlett', '(905) 251-0758')('Delivery', '587267',
+    'SO#587267 - SO #583953: NAPKITCHEN - Scott Rutledge - -').value, 'SO#587267 - Michelle Scarlett - (905) 251-0758');
+  assert.equal(namer(core, {}, 'Jeannie WILSON', '(416) 567-0112')('Delivery', '587350',
+    'SO#587350 - SO #583953: NAPKITCHEN - Scott Rutledge - -').value, 'SO#587350 - Jeannie WILSON - (416) 567-0112');
+});
+
+test('tidy removes dash runs, keeps hyphenated words and phone numbers', () => {
+  const ctx = load();
+  assert.equal(ctx.tmv3_deliveryTidyTaskName_('SO#1234 - A  - B Inc - - (905) 820-5500'), 'SO#1234 - A - B Inc - (905) 820-5500');
+  assert.equal(ctx.tmv3_deliveryTidyTaskName_('- - Smith-Jones - -'), 'Smith-Jones');
+  assert.equal(ctx.tmv3_deliveryTidyTaskName_('SO#1234 – Smith-Jones – 416-555-0100'), 'SO#1234 – Smith-Jones – 416-555-0100');
+});
+
+test('"attn: <staff>" is left out of the customer name', () => {
+  const ctx = load();
+  assert.equal(ctx.tmv3_deliveryLegacyCustomerName_('SO#587350 - Jeannie WILSON - (416) 567-0112 attn: John'), 'Jeannie WILSON');
+  assert.equal(ctx.tmv3_deliveryLegacyCustomerName_('The Fireplace Company attn: John'), 'The Fireplace Company');
+  assert.equal(ctx.tmv3_deliveryLegacyCustomerName_('Smith attn: Mary Jones'), 'Smith Mary Jones', 'non-staff kept');
+});
+
+test('a rename that never reported back is released for the same Task, name-only', () => {
+  const held = {state:'INTENT', at:1797380000028, taskId:'20087', plan:'PATCH_TASK_NAME'};
+  const plan = Object.assign({}, GOOD_PLAN, {taskId:'20087'});
+  const ctx = releaseEnv(held, [plan]);
+  const r = ctx.tmv3_deliveryReleaseHeldCreate('ev1')[0];
+  assert.equal(r.status, 'RELEASED');
+  assert.equal(ctx.__audits[0][3], 'HELD_RENAME_RELEASED');
+  for (const bad of [Object.assign({}, plan, {taskId:'20999'}), Object.assign({}, plan, {actions:['PATCH_TASK_NAME', 'PATCH_DATES']})]) {
+    const c = releaseEnv(held, [bad]);
+    assert.equal(c.tmv3_deliveryReleaseHeldCreate('ev1')[0].status, 'NOT_RELEASED_CHECKS_FAILED');
+  }
+  const other = releaseEnv(Object.assign({}, held, {plan:'PATCH_LOCATION'}), [plan]);
+  assert.equal(other.tmv3_deliveryReleaseHeldCreate('ev1')[0].status, 'NOT_RELEASED_DIFFERENT_HOLD');
+});

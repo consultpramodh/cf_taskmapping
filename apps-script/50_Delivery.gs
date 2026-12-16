@@ -217,6 +217,8 @@ function tmv3_deliveryLegacyCustomerName_(title) {
   // Staff: only a part of the title that is nothing but staff names ("Smith - Jay & SF",
   // "(John) Smith"). "Jay Patel" keeps Jay because Patel is not staff.
   const staffRe = tmv3_deliveryStaffRe_();
+  // "attn: John" marks who the delivery is for on our side: a separate part of the title.
+  text = text.replace(/\s*\b(?:attn|att|attention)\b\.?\s*:?\s*/gi, ' - ');
   text = text.replace(/[(\[]([^()\[\]]*)[)\]]/g, function(all, inner) {
     return tmv3_deliveryIsStaffOnly_(inner, staffRe) ? ' ' : all;
   });
@@ -513,51 +515,55 @@ function tmv3_deliveryTaskNameSoNumbers_(name) {
  */
 function tmv3_deliveryPrepareTaskNameSource_(source, verifiedOrderNumber, approvedNumbers, customerName) {
   const name = tmv3_clean_(source), verified = tmv3_clean_(verifiedOrderNumber);
+  const occurrences = (name.match(new RegExp(TMV3_DELIVERY_TASK_SO_SRC, 'gi')) || []).length;
   const numbers = tmv3_deliveryTaskNameSoNumbers_(name);
-  if (numbers.length <= 1) return {status:'READY', source:name};
+  // One SO number, once: the shared rule handles it (the name is kept as it is).
+  if (occurrences <= 1) return {status:'READY', source:name};
   if (numbers.indexOf(verified) < 0) {
     return {status:'BLOCKED', reason:'Existing Task name lists ' + numbers.map(function(n) { return 'SO#' + n; }).join(', ') +
       ' but not the verified Sales Order SO#' + verified + '; review before renaming.'};
   }
   const others = numbers.filter(function(n) { return n !== verified; });
-  let approved;
-  try { approved = approvedNumbers || tmv3_deliveryApprovedSalesOrderNumbers_(); }
-  catch (err) { return {status:'BLOCKED', reason:'Could not read Source Orders to check the other SO numbers in the Task name.'}; }
-  const stillApproved = others.filter(function(n) { return approved[n] === true; });
-  if (stillApproved.length) {
-    return {status:'BLOCKED', reason:'Existing Task name also lists ' + stillApproved.map(function(n) { return 'SO#' + n; }).join(', ') +
-      ', which is still an Approved Sales Order (possibly a combined delivery); review before renaming.'};
+  if (others.length) {
+    let approved;
+    try { approved = approvedNumbers || tmv3_deliveryApprovedSalesOrderNumbers_(); }
+    catch (err) { return {status:'BLOCKED', reason:'Could not read Source Orders to check the other SO numbers in the Task name.'}; }
+    const stillApproved = others.filter(function(n) { return approved[n] === true; });
+    if (stillApproved.length) {
+      return {status:'BLOCKED', reason:'Existing Task name also lists ' + stillApproved.map(function(n) { return 'SO#' + n; }).join(', ') +
+        ', which is still an Approved Sales Order (possibly a combined delivery); review before renaming.'};
+    }
   }
-  let cleaned = name;
-  others.forEach(function(n) {
-    cleaned = cleaned.replace(new RegExp('\\bSO\\s*#?\\s*' + n + '\\b\\s*[:;,]?', 'gi'), ' ');
-  });
-  cleaned = tmv3_deliveryTidyTaskName_(cleaned);
-  // The removed SO numbers usually came with another job's name ("NAPKITCHEN - Scott Rutledge" on
-  // Michelle Scarlett's Task, 2026-12-16). Keep the rest of the name only when it names the verified
-  // Customer; otherwise return an empty source so the standard "SO# - Customer - Phone" name is used.
-  const rest = cleaned.replace(new RegExp(TMV3_DELIVERY_TASK_SO_SRC, 'gi'), ' ');
   if (!tmv3_clean_(customerName)) {
     return {status:'BLOCKED', reason:'Verified Customer name is needed to rename a Task name with several SO numbers.'};
   }
-  if (!tmv3_deliveryNamesAgree_(rest, customerName)) {
+  // Everything after the SO numbers. A name with several (or repeated) SO numbers was often copied from
+  // another job ("NAPKITCHEN - Scott Rutledge" on Michelle Scarlett's Task, 2026-12-16): keep the rest
+  // only when it names the verified Customer; otherwise use the standard "SO# - Customer - Phone" name.
+  const rest = tmv3_deliveryTidyTaskName_(' - ' +
+    name.replace(new RegExp(TMV3_DELIVERY_TASK_SO_SRC + '\\s*[:;,]?', 'gi'), ' - ') + ' - ');
+  if (!rest || !tmv3_deliveryNamesAgree_(rest, customerName)) {
     return {status:'READY', source:'', removed:others, rebuilt:true};
   }
-  return {status:'READY', source:cleaned, removed:others};
+  return {status:'READY', source:'SO#' + verified + ' - ' + rest, removed:others};
 }
 
 /** Drops empty " - " parts and stray colons: "SO#1 -  - Name - -" -> "SO#1 - Name". Hyphenated words stay. */
 // A name with nothing to tidy is returned exactly as it was, so clean Task names are never renamed.
+// Separators are dashes standing alone between spaces; "Smith-Jones" and "820-5500" are not.
 function tmv3_deliveryTidyTaskName_(name) {
   const original = String(name || '');
   // "SO#587350: Smith" -> "SO#587350 - Smith"
   const separated = original.replace(/\b(SO#\d{4,9})\s*[:;]\s*(?=\S)(?![-–—]\s)/gi, '$1 - ');
-  if (separated !== original) return tmv3_deliveryTidyTaskName_(separated) || separated;
-  const raw = original.split(/\s+[-–—]\s+|\s+[-–—]$|^[-–—]\s+|^[-–—]$/);
+  const DELIM = '\u0000';
+  const raw = separated.replace(/(?:^|\s+)[-–—](?:\s+[-–—])*(?=\s|$)\s*/g, DELIM).split(DELIM);
   const parts = raw.map(function(part) { return tmv3_clean_(part).replace(/^[:;,\s]+|[:;,\s]+$/g, ''); });
-  const broken = parts.some(function(part, i) { return !part || /^[-–—]+$/.test(part) || part !== raw[i]; });
+  const dashRun = /(?:^|\s)[-–—](?:\s+[-–—])+(?=\s|$)/.test(separated) ||
+    /^\s*[-–—](?:\s|$)/.test(separated) || /\s[-–—]\s*$/.test(separated);
+  const broken = separated !== original || dashRun ||
+    parts.some(function(part, i) { return !part || part !== tmv3_clean_(raw[i]); });
   if (!broken) return original;
-  return parts.filter(function(part) { return part && !/^[-–—]+$/.test(part); }).join(' - ');
+  return parts.filter(Boolean).join(' - ');
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -619,7 +625,9 @@ function tmv3_deliveryExplainEvents(eventIds) {
 
 /**
  * Releases a Delivery event held since a CREATE whose only failure was the old multiple-SO Task-name
- * check ("CREATE read-back did not converge to Step 7 NO_CHANGE; fresh plan is REVIEW_TASK_NAME_EVIDENCE.").
+ * check ("CREATE read-back did not converge to Step 7 NO_CHANGE; fresh plan is REVIEW_TASK_NAME_EVIDENCE."),
+ * or since a Task rename (PATCH_TASK_NAME) that never reported back. A rename hold is released only for the
+ * same Task, and only when the rename and link check are all that is left.
  * Run from the editor, with one Event ID or none (none = every held event in the last Delivery run).
  * Releases only when a fresh read shows the Task was created: exactly one existing Task matched, Customer
  * and Order match, no blocker, and no create/recreate action left. It writes nothing to Striven or
@@ -643,8 +651,11 @@ function tmv3_deliveryReleaseHeldCreate(eventId) {
         const key = 'TMV3_VERTICAL_EVENT_' + tmv3_hash_('Delivery|' + id);
         const held = JSON.parse(props.getProperty(key) || 'null');
         if (!held) return {eventId:id, status:'NOT_HELD'};
-        if (held.state !== 'UNCERTAIN' || held.plan !== 'CREATE_TASK' || !HELD_ERROR.test(held.error || ''))
-          return {eventId:id, status:'NOT_RELEASED_DIFFERENT_HOLD', held:held};
+        const createHold = held.state === 'UNCERTAIN' && held.plan === 'CREATE_TASK' && HELD_ERROR.test(held.error || '');
+        // A rename that started and never reported back (execution ended mid-write). A name change is
+        // safe to redo from a fresh read: the next sweep renames it, or finds it already renamed.
+        const nameHold = ['INTENT', 'UNCERTAIN'].indexOf(held.state) >= 0 && held.plan === 'PATCH_TASK_NAME';
+        if (!createHold && !nameHold) return {eventId:id, status:'NOT_RELEASED_DIFFERENT_HOLD', held:held};
         const plans = tmv3_step7FreshPlansForEvent_('Delivery', id);
         const summary = plans.map(function(p) {
           return {taskId:p.taskId, disposition:p.disposition, plan:p.plan, actions:p.actions, blocker:p.blocker || '',
@@ -652,12 +663,15 @@ function tmv3_deliveryReleaseHeldCreate(eventId) {
             taskNameBlocker:p.taskNameBlocker || ''};
         });
         const p = plans[0];
+        const NAME_ONLY = ['PATCH_TASK_NAME', 'VERIFY_CALENDAR_LINKS'];
         const ok = plans.length === 1 && !!p.taskId && p.disposition === 'MATCH_EXISTING' && !tmv3_clean_(p.blocker) &&
           p.customerCheck === 'MATCH' && p.orderCheck === 'MATCH' &&
-          !(p.actions || []).some(function(a) { return FORBIDDEN.indexOf(a) >= 0; });
+          !(p.actions || []).some(function(a) { return FORBIDDEN.indexOf(a) >= 0; }) &&
+          (!nameHold || String(p.taskId) === String(held.taskId || '') &&
+            (p.actions || []).every(function(a) { return NAME_ONLY.indexOf(a) >= 0; }));
         if (!ok) return {eventId:id, status:'NOT_RELEASED_CHECKS_FAILED', held:held, plans:summary};
         props.deleteProperty(key);
-        tmv3_audit_('Delivery', id, p.taskId, 'HELD_CREATE_RELEASED', 'PASS',
+        tmv3_audit_('Delivery', id, p.taskId, createHold ? 'HELD_CREATE_RELEASED' : 'HELD_RENAME_RELEASED', 'PASS',
           JSON.stringify({heldSince:new Date(Number(held.at || 0)).toISOString(), heldError:held.error, nextPlan:summary[0]}));
         return {eventId:id, status:'RELEASED', taskId:p.taskId, nextPlan:summary[0]};
       } catch (err) {
