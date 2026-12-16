@@ -511,7 +511,7 @@ function tmv3_deliveryTaskNameSoNumbers_(name) {
  * one SO number left, or {status:'BLOCKED', reason}. approvedNumbers is for tests; omitted, it reads
  * Source Orders.
  */
-function tmv3_deliveryPrepareTaskNameSource_(source, verifiedOrderNumber, approvedNumbers) {
+function tmv3_deliveryPrepareTaskNameSource_(source, verifiedOrderNumber, approvedNumbers, customerName) {
   const name = tmv3_clean_(source), verified = tmv3_clean_(verifiedOrderNumber);
   const numbers = tmv3_deliveryTaskNameSoNumbers_(name);
   if (numbers.length <= 1) return {status:'READY', source:name};
@@ -532,7 +532,18 @@ function tmv3_deliveryPrepareTaskNameSource_(source, verifiedOrderNumber, approv
   others.forEach(function(n) {
     cleaned = cleaned.replace(new RegExp('\\bSO\\s*#?\\s*' + n + '\\b\\s*[:;,]?', 'gi'), ' ');
   });
-  return {status:'READY', source:tmv3_deliveryTidyTaskName_(cleaned), removed:others};
+  cleaned = tmv3_deliveryTidyTaskName_(cleaned);
+  // The removed SO numbers usually came with another job's name ("NAPKITCHEN - Scott Rutledge" on
+  // Michelle Scarlett's Task, 2026-12-16). Keep the rest of the name only when it names the verified
+  // Customer; otherwise return an empty source so the standard "SO# - Customer - Phone" name is used.
+  const rest = cleaned.replace(new RegExp(TMV3_DELIVERY_TASK_SO_SRC, 'gi'), ' ');
+  if (!tmv3_clean_(customerName)) {
+    return {status:'BLOCKED', reason:'Verified Customer name is needed to rename a Task name with several SO numbers.'};
+  }
+  if (!tmv3_deliveryNamesAgree_(rest, customerName)) {
+    return {status:'READY', source:'', removed:others, rebuilt:true};
+  }
+  return {status:'READY', source:cleaned, removed:others};
 }
 
 /** Drops empty " - " parts and stray colons: "SO#1 -  - Name - -" -> "SO#1 - Name". Hyphenated words stay. */

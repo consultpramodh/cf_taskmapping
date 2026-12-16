@@ -13433,7 +13433,7 @@ function tmv3_desiredTaskName_(record, options) {
     // Delivery audit 2026-12-16 (50_Delivery.gs): drop extra SO numbers that are no longer Approved
     // when the verified Sales Order is one of them; anything else still goes to REVIEW.
     if(record.vertical==='Delivery' && typeof tmv3_deliveryPrepareTaskNameSource_==='function') {
-      const prepared=tmv3_deliveryPrepareTaskNameSource_(source,context.orderNumber);
+      const prepared=tmv3_deliveryPrepareTaskNameSource_(source,context.orderNumber,null,context.customerName);
       if(prepared.status!=='READY')return {status:'BLOCKED',value:'',reason:prepared.reason};
       source=prepared.source;
     }

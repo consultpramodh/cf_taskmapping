@@ -391,10 +391,10 @@ function coreWithoutDeliveryNameHooks() {
 }
 
 /** tmv3_desiredTaskName_ from a given core source, with Delivery helpers loaded and context stubbed. */
-function namer(coreSource, approved) {
+function namer(coreSource, approved, customerName, phone) {
   const g = n => { const i = coreSource.indexOf('function ' + n + '('); return coreSource.slice(i, coreSource.indexOf('\n}\n', i) + 3); };
-  const ctx = load({tmv3_verifiedTitleContext_:r => ({verified:true, customerName:'Scott Rutledge', address:'1 Main St',
-    phone:'416-555-0100', orderNumber:r.orderNumber}),
+  const ctx = load({tmv3_verifiedTitleContext_:r => ({verified:true, customerName:customerName || 'Scott Rutledge', address:'1 Main St',
+    phone:phone || '416-555-0100', orderNumber:r.orderNumber}),
     TMV3_HARD_RULES:{PreInspection:{presentation:{taskTitleParts:[]}}, GLOBAL:{titleDelimiter:' - '}},
     tmv3_installTaskNameCustomer_:s => s});
   ctx.tmv3_deliveryApprovedSalesOrderNumbers_ = () => approved || {};
@@ -404,10 +404,18 @@ function namer(coreSource, approved) {
 
 const NAPKITCHEN = 'SO#587350 - SO #583953: NAPKITCHEN - Scott Rutledge - -';
 
-test('Delivery Task name: extra SO that is not Approved is removed', () => {
+test('Delivery Task name: extra SO that is not Approved is removed (name matches the Customer)', () => {
   const r = namer(core)('Delivery', '587350', NAPKITCHEN);
   assert.equal(r.status, 'READY');
   assert.equal(r.value, 'SO#587350 - NAPKITCHEN - Scott Rutledge');
+});
+
+test('Delivery Task name: another job\'s name is not kept on this Customer\'s Task (Task 20531)', () => {
+  const name = namer(core, {}, 'Michelle Scarlett', '905.251.0758');
+  const r = name('Delivery', '587267', 'SO#587267 - SO #583953: NAPKITCHEN - Scott Rutledge - -');
+  assert.equal(r.status, 'READY');
+  assert.equal(r.value, 'SO#587267 - Michelle Scarlett - 905.251.0758');
+  assert.equal(name('Delivery', '587267', r.value).value, r.value, 'stable on the next run');
 });
 
 test('Delivery Task name: renaming again changes nothing (no rename loop)', () => {
@@ -417,7 +425,7 @@ test('Delivery Task name: renaming again changes nothing (no rename loop)', () =
 });
 
 test('Delivery Task name: extra SO in front, and several extras', () => {
-  const name = namer(core);
+  const name = namer(core, {}, 'John Smith');
   assert.equal(name('Delivery', '587350', 'SO #583953 - SO#587350 - Smith').value, 'SO#587350 - Smith');
   assert.equal(name('Delivery', '587350', 'SO#583953, SO#580001 - SO#587350 - Smith').value, 'SO#587350 - Smith');
 });
