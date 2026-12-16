@@ -197,6 +197,8 @@ const TMV3 = Object.freeze({
     verticalFailureAlertEmail: 'pramodh@classicfireplace.ca',
     verticalProductionEnabled: true,
     verticalProductionVerticals: ['Service','Delivery','Install'],
+    // Service sweep first adds missing fireplace Task links (FP#1, FP#2, ...): 60_Service.gs.
+    serviceFpLinkRepairEnabled: true,
     verticalProductionIntervalMinutes: 60,
     verticalProductionMinApiRemaining: 60,
     manualWritesEnabled: false,

@@ -421,17 +421,38 @@ function tmv3_serviceCheck1700() { return tmv3_standardVerticalSlot_('Service','
 
 // Original: 60_Automation; Function: tmv3_serviceSweepContinue
 function tmv3_serviceSweepContinue(){return {status:'RETIRED_OUTSIDE_STANDARD_SLOTS',writes:0};}
-/**
- * READ-ONLY. Lists upcoming Service Calendar events (next 60 days) whose Work Order has a
- * multi-fireplace Task set (FP#1, FP#2, ...) but whose Calendar description does not link
- * every fireplace Task. Uses the Calendars and the cached Striven sheets only: no Striven
- * API calls, no Calendar or Striven writes. Run it from the editor and read the log.
- */
-function tmv3_findServiceEventsMissingFpLinks() {
+
+/************************************************************
+ * SERVICE MULTI-FIREPLACE LINK REPAIR (standard automation, 2026-12-16)
+ *
+ * A Service event whose Work Order has a fireplace Task set (FP#1, FP#2, ...)
+ * must link every fireplace Task in its "Striven Links" block. Every Service
+ * sweep (tmv3_runFullVerticalSweep_) first runs tmv3_serviceFpLinkRepairPass_:
+ *
+ *  1. FIND (read-only): upcoming Service Calendar events whose Work Order has a
+ *     valid FP# set (tmv3_serviceFireplaceTaskSet_) in the Task cache and whose
+ *     Calendar description lacks one or more of those Task links.
+ *  2. FIX: each event goes through the canonical Step 7 path
+ *     (tmv3_verticalProductionCycle_ with that one Event ID). That path re-reads
+ *     Striven, refuses anything held or in review, writes the full link block
+ *     and reads it back. The repair never writes the Calendar by itself.
+ *
+ * Limits per run: TMV3_SERVICE_FP_REPAIR_MAX_EVENTS events and
+ * TMV3_SERVICE_FP_REPAIR_MS of run time. An event that did not converge is not
+ * retried for TMV3_SERVICE_FP_REPAIR_RETRY_HOURS; the regular sweep still checks it.
+ * Turn it off with TMV3.OPERATIONS.serviceFpLinkRepairEnabled = false.
+ ************************************************************/
+const TMV3_SERVICE_FP_REPAIR_DAYS = 60;
+const TMV3_SERVICE_FP_REPAIR_MAX_EVENTS = 4;
+const TMV3_SERVICE_FP_REPAIR_MS = 120000;
+const TMV3_SERVICE_FP_REPAIR_RETRY_HOURS = 6;
+
+/** READ-ONLY. Upcoming Service events missing fireplace Task links (Calendars + Task cache only). */
+function tmv3_serviceEventsMissingFpLinks_(days) {
   const cfg = TMV3.VERTICALS.Service;
   const refs = tmv3_referenceIndex_();
   const start = new Date(); start.setHours(0, 0, 0, 0);
-  const end = new Date(start.getTime() + 60 * 24 * 3600000);
+  const end = new Date(start.getTime() + Number(days || TMV3_SERVICE_FP_REPAIR_DAYS) * 24 * 3600000);
   const seen = {}, out = [];
 
   tmv3_verticalCalendars_('Service', cfg).forEach(function(calCfg) {
@@ -441,18 +462,21 @@ function tmv3_findServiceEventsMissingFpLinks() {
       const id = tmv3_clean_(event.getId());
       if (!id || seen[id]) return;
       seen[id] = true;
+      if (event.isAllDayEvent()) return;
 
       const description = String(event.getDescription() || '');
       const links = tmv3_extractLinks_(description);
       const orderNumber = tmv3_extractLegacyServiceOrderNumber_(event.getTitle() + ' ' + description);
+      const byNumber = refs.ordersByNumber[orderNumber] || [];
       const order = links.orderId && refs.orderById[links.orderId]
         ? refs.orderById[links.orderId]
-        : ((refs.ordersByNumber[orderNumber] || []).length === 1 ? refs.ordersByNumber[orderNumber][0] : null);
+        : (byNumber.length === 1 ? byNumber[0] : null);
       if (!order) return;
 
       const set = tmv3_serviceFireplaceTaskSet_(refs, order['Order ID']);
       if (!set.length) return;
 
+      const label = function(item) { return 'FP#' + item.fireplaceNumber + ' Task ' + item.task['Task ID']; };
       const missing = set.filter(function(item) {
         return description.indexOf('TaskID=' + tmv3_clean_(item.task['Task ID'])) < 0;
       });
@@ -464,35 +488,121 @@ function tmv3_findServiceEventsMissingFpLinks() {
         title: event.getTitle(),
         calendar: calCfg.technician,
         workOrder: tmv3_clean_(order['Order Number'] || orderNumber),
-        fireplaceTasks: set.map(function(i) { return 'FP#' + i.fireplaceNumber + ' Task ' + i.task['Task ID']; }),
-        missingLinks: missing.map(function(i) { return 'FP#' + i.fireplaceNumber + ' Task ' + i.task['Task ID']; })
+        fingerprint: tmv3_hash_(description),
+        fireplaceTasks: set.map(label),
+        missingLinks: missing.map(label)
       });
     });
   });
 
-  out.sort(function(a, b) { return a.start < b.start ? -1 : 1; });
+  return out.sort(function(a, b) { return a.start < b.start ? -1 : 1; });
+}
+
+function tmv3_serviceFpRepairRetryKey_(eventId) {
+  return 'TMV3_SERVICE_FP_REPAIR_' + tmv3_hash_(eventId);
+}
+
+/**
+ * Runs inside every Service sweep. Finds events missing fireplace Task links and
+ * fixes each through the canonical Step 7 executor. Returns a summary; never throws
+ * for a single event.
+ */
+function tmv3_serviceFpLinkRepairPass_(options) {
+  options = options || {};
+  const policy = TMV3.OPERATIONS || {};
+  if (policy.serviceFpLinkRepairEnabled === false) return {status: 'DISABLED', writes: 0};
+
+  const began = Date.now();
+  const deadline = Number(options.deadline || began + TMV3_SERVICE_FP_REPAIR_MS);
+  const maxEvents = Number(options.maxEvents || TMV3_SERVICE_FP_REPAIR_MAX_EVENTS);
+  const cache = CacheService.getScriptCache();
+  const props = PropertiesService.getScriptProperties();
+  const found = tmv3_serviceEventsMissingFpLinks_();
+  const result = {status: found.length ? 'ACTIVE' : 'NONE_MISSING', found: found.length,
+    attempted: 0, fixed: 0, deferred: 0, writes: 0, results: []};
+
+  for (let i = 0; i < found.length; i++) {
+    const row = found[i];
+    const retryKey = tmv3_serviceFpRepairRetryKey_(row.eventId);
+    let retry = null;
+    try { retry = cache.get(retryKey); } catch (ignored) {}
+    // Skip an event that recently failed to converge, unless its Calendar changed since.
+    if (retry && retry === row.fingerprint) {
+      result.deferred++;
+      result.results.push({eventId: row.eventId, status: 'RETRY_LATER', missing: row.missingLinks});
+      continue;
+    }
+    if (result.attempted >= maxEvents || Date.now() > deadline - 60000) {
+      result.deferred++;
+      result.results.push({eventId: row.eventId, status: 'NEXT_RUN', missing: row.missingLinks});
+      continue;
+    }
+
+    result.attempted++;
+    let cycle = null, status = 'ATTENTION', error = '';
+    try {
+      cycle = tmv3_verticalProductionCycle_('Service', {eventIds: [row.eventId], deadline: deadline});
+      const outcome = (cycle.results || []).filter(function(r) { return r.eventId === row.eventId; })[0];
+      status = outcome ? outcome.status : cycle.status;
+      error = outcome && outcome.error ? String(outcome.error).slice(0, 300) : '';
+      result.writes += Number(cycle.writes || 0);
+    } catch (err) {
+      error = String(err && err.message || err).slice(0, 300);
+    } finally {
+      tmv3_serviceFpRepairClearTargetState_([row.eventId]);
+    }
+
+    const fixed = status === 'VERIFIED_CONVERGENCE';
+    if (fixed) result.fixed++;
+    else { try { cache.put(retryKey, row.fingerprint, TMV3_SERVICE_FP_REPAIR_RETRY_HOURS * 3600); } catch (ignored) {} }
+
+    const entry = {eventId: row.eventId, start: row.start, title: row.title, workOrder: row.workOrder,
+      added: fixed ? row.missingLinks : [], missing: fixed ? [] : row.missingLinks, status: status, error: error};
+    result.results.push(entry);
+    tmv3_audit_('Service', row.eventId, '', 'FP_LINK_REPAIR', fixed ? 'PASS' : 'ATTENTION', JSON.stringify(entry));
+
+    // Nothing else can run right now: leave the rest for the next run.
+    if (cycle && ['LOCK_BUSY', 'API_BUDGET_WAIT', 'VERTICAL_DISABLED'].indexOf(cycle.status) >= 0) {
+      result.status = cycle.status;
+      break;
+    }
+  }
+
+  if (result.status === 'ACTIVE') result.status = result.deferred ? 'PARTIAL_NEXT_RUN' : 'COMPLETE';
+  try { props.setProperty('TMV3_SERVICE_FP_REPAIR_LAST', JSON.stringify(Object.assign({at: new Date().toISOString()}, result, {results: result.results.slice(0, 12)}))); } catch (ignored) {}
+  return result;
+}
+
+/** A one-event targeted cycle keeps a sweep snapshot in Script Properties; remove it once done. */
+function tmv3_serviceFpRepairClearTargetState_(eventIds) {
+  try {
+    const props = PropertiesService.getScriptProperties();
+    const stateKey = 'TMV3_VERTICAL_SWEEP_Service_TARGET_' + tmv3_hash_(eventIds.slice().sort().join('|'));
+    const state = JSON.parse(props.getProperty(stateKey) || 'null');
+    if (!state || !state.complete) return;
+    for (let n = 0; n < Number(state.chunks || 0); n++) props.deleteProperty(stateKey + '_IDS_' + n);
+    props.deleteProperty(stateKey);
+  } catch (ignored) {}
+}
+
+/** READ-ONLY. Run from the editor: lists events missing fireplace Task links. */
+function tmv3_findServiceEventsMissingFpLinks() {
+  const out = tmv3_serviceEventsMissingFpLinks_();
   Logger.log(out.length + ' Service event(s) missing fireplace Task links.');
   out.forEach(function(row) { Logger.log(JSON.stringify(row)); });
   return out;
 }
 
-/** READ-ONLY. How many Tasks the given Service event resolves to now (expect one per FP#). */
-function tmv3_checkServiceFpEvent(eventId) {
-  eventId = eventId || tmv3_findServiceEventsMissingFpLinks().map(function(r) { return r.eventId; })[0];
-  if (!eventId) { Logger.log('No Service event is missing fireplace Task links.'); return []; }
-  const plans = tmv3_step7FreshPlansForEvent_('Service', eventId);
-  const out = plans.map(function(p) {
-    return {taskId: p.taskId, plan: p.plan, disposition: p.disposition, blocker: p.blocker};
-  });
-  Logger.log('Event ' + eventId + ': ' + JSON.stringify(out));
-  return out;
+/** WRITES. Run from the editor: the same repair the Service sweep runs, right now. */
+function tmv3_runServiceFpLinkRepair() {
+  const r = tmv3_serviceFpLinkRepairPass_({maxEvents: 10, deadline: Date.now() + 300000});
+  Logger.log(JSON.stringify(r));
+  return r;
 }
 
-/** WRITES. Runs the Service automation for one event only (defaults to the first event found above). */
-function tmv3_fixServiceFpEvent(eventId) {
-  eventId = eventId || tmv3_findServiceEventsMissingFpLinks().map(function(r) { return r.eventId; })[0];
-  if (!eventId) { Logger.log('No Service event is missing fireplace Task links.'); return null; }
-  const r = tmv3_verticalProductionCycle_('Service', {eventIds: [eventId]});
-  Logger.log('Event ' + eventId + ': ' + JSON.stringify(r));
-  return r;
+/** READ-ONLY. Run from the editor: what the last automatic repair did. */
+function tmv3_showServiceFpLinkRepairStatus() {
+  const last = PropertiesService.getScriptProperties().getProperty('TMV3_SERVICE_FP_REPAIR_LAST') || '{}';
+  Logger.log(last);
+  return JSON.parse(last);
 }

@@ -21311,6 +21311,12 @@ function tmv3_runFullVerticalSweep_(vertical, options) {
   options = options || {};
   const followOn = !!TMV3_VERTICAL_FOLLOW_ON[vertical];
   const began=Date.now();const deadline=began+TMV3_VERTICAL_SWEEP_RUN_MS;
+  // Service: add missing fireplace Task links (FP#1, FP#2, ...) before the sweep (60_Service.gs).
+  let fpLinkRepair=null;
+  if(vertical==='Service' && typeof tmv3_serviceFpLinkRepairPass_==='function') {
+    try { fpLinkRepair=tmv3_serviceFpLinkRepairPass_({deadline:began+TMV3_SERVICE_FP_REPAIR_MS}); }
+    catch(err) { fpLinkRepair={status:'ATTENTION',error:String(err && err.message || err).slice(0,200)}; }
+  }
   let result=tmv3_verticalProductionCycle_(vertical,{deadline:deadline});
   // Another workflow holds the script lock: keep asking for up to 2 minutes instead of giving up.
   // Every workflow waits (operator 2026-11-18: one run per slot, so a LOCK_BUSY slot would do nothing).
@@ -21346,6 +21352,7 @@ function tmv3_runFullVerticalSweep_(vertical, options) {
   PropertiesService.getScriptProperties().setProperty('TMV3_SHEET_REFRESH_PENDING','true');
   result.sheetRefresh={status:'DEFERRED_TO_NEXT_STANDARD_SLOT'};
   if(vertical==='Install' && result.sweep && result.sweep.complete)result.sheetRefresh=tmv3_installSchedulePublication_();
+  if(fpLinkRepair){result.fpLinkRepair=fpLinkRepair;result.writes=Number(result.writes||0)+Number(fpLinkRepair.writes||0);}
   Logger.log(JSON.stringify(result));return result;
 }
 
