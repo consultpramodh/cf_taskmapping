@@ -476,6 +476,80 @@ function tmv3_deliveryRecordViewFailure_(err) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Delivery Task names (called from tmv3_desiredTaskName_ for Delivery only)
+// A Task name with more than one SO number used to be held for REVIEW for good. Now, when the
+// verified (Approved) Sales Order is one of them and none of the others is still an Approved Sales
+// Order, the others are removed: "SO#587350 - SO #583953: NAPKITCHEN - Scott Rutledge - -" becomes
+// "SO#587350 - NAPKITCHEN - Scott Rutledge". Two Approved Sales Orders may be one combined delivery,
+// so that, and a name without the verified SO, still goes to REVIEW.
+// ---------------------------------------------------------------------------------------------
+
+const TMV3_DELIVERY_TASK_SO_SRC = '\\bSO\\s*#?\\s*(\\d{4,9})\\b';
+let TMV3_DELIVERY_APPROVED_SO_CACHE = null;
+
+/** Sales Order numbers in Source Orders that Delivery accepts (Approved / Delivery Approved). Cached per run. */
+function tmv3_deliveryApprovedSalesOrderNumbers_() {
+  if (TMV3_DELIVERY_APPROVED_SO_CACHE) return TMV3_DELIVERY_APPROVED_SO_CACHE;
+  const out = {};
+  tmv3_rows_(TMV3.SHEETS.ORDERS).forEach(function(order) {
+    const number = tmv3_clean_(order['Order Number']);
+    if (number && tmv3_step3OrderMatchesVertical_(order, 'Delivery')) out[number] = true;
+  });
+  TMV3_DELIVERY_APPROVED_SO_CACHE = out;
+  return out;
+}
+
+function tmv3_deliveryTaskNameSoNumbers_(name) {
+  const re = new RegExp(TMV3_DELIVERY_TASK_SO_SRC, 'gi'), found = [];
+  let m;
+  while ((m = re.exec(String(name || ''))) !== null) if (found.indexOf(m[1]) < 0) found.push(m[1]);
+  return found;
+}
+
+/**
+ * Prepares an existing Delivery Task name for renaming. Returns {status:'READY', source} with at most
+ * one SO number left, or {status:'BLOCKED', reason}. approvedNumbers is for tests; omitted, it reads
+ * Source Orders.
+ */
+function tmv3_deliveryPrepareTaskNameSource_(source, verifiedOrderNumber, approvedNumbers) {
+  const name = tmv3_clean_(source), verified = tmv3_clean_(verifiedOrderNumber);
+  const numbers = tmv3_deliveryTaskNameSoNumbers_(name);
+  if (numbers.length <= 1) return {status:'READY', source:name};
+  if (numbers.indexOf(verified) < 0) {
+    return {status:'BLOCKED', reason:'Existing Task name lists ' + numbers.map(function(n) { return 'SO#' + n; }).join(', ') +
+      ' but not the verified Sales Order SO#' + verified + '; review before renaming.'};
+  }
+  const others = numbers.filter(function(n) { return n !== verified; });
+  let approved;
+  try { approved = approvedNumbers || tmv3_deliveryApprovedSalesOrderNumbers_(); }
+  catch (err) { return {status:'BLOCKED', reason:'Could not read Source Orders to check the other SO numbers in the Task name.'}; }
+  const stillApproved = others.filter(function(n) { return approved[n] === true; });
+  if (stillApproved.length) {
+    return {status:'BLOCKED', reason:'Existing Task name also lists ' + stillApproved.map(function(n) { return 'SO#' + n; }).join(', ') +
+      ', which is still an Approved Sales Order (possibly a combined delivery); review before renaming.'};
+  }
+  let cleaned = name;
+  others.forEach(function(n) {
+    cleaned = cleaned.replace(new RegExp('\\bSO\\s*#?\\s*' + n + '\\b\\s*[:;,]?', 'gi'), ' ');
+  });
+  return {status:'READY', source:tmv3_deliveryTidyTaskName_(cleaned), removed:others};
+}
+
+/** Drops empty " - " parts and stray colons: "SO#1 -  - Name - -" -> "SO#1 - Name". Hyphenated words stay. */
+// A name with nothing to tidy is returned exactly as it was, so clean Task names are never renamed.
+function tmv3_deliveryTidyTaskName_(name) {
+  const original = String(name || '');
+  // "SO#587350: Smith" -> "SO#587350 - Smith"
+  const separated = original.replace(/\b(SO#\d{4,9})\s*[:;]\s*(?=\S)(?![-–—]\s)/gi, '$1 - ');
+  if (separated !== original) return tmv3_deliveryTidyTaskName_(separated) || separated;
+  const raw = original.split(/\s+[-–—]\s+|\s+[-–—]$|^[-–—]\s+|^[-–—]$/);
+  const parts = raw.map(function(part) { return tmv3_clean_(part).replace(/^[:;,\s]+|[:;,\s]+$/g, ''); });
+  const broken = parts.some(function(part, i) { return !part || /^[-–—]+$/.test(part) || part !== raw[i]; });
+  if (!broken) return original;
+  return parts.filter(function(part) { return part && !/^[-–—]+$/.test(part); }).join(' - ');
+}
+
+// ---------------------------------------------------------------------------------------------
 // Diagnostics (read-only: no Striven, Calendar or Sheet writes)
 // ---------------------------------------------------------------------------------------------
 

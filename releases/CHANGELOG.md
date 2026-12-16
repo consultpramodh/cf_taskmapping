@@ -9,6 +9,8 @@ Built on the 2026-12-15 live capture. Not deployed.
 - Step 3 (Delivery only): REVIEW when the title's Sales Order disagrees with the linked order, or when a parsed Sales Order's Customer shares no name with the title. Property TMV3_DELIVERY_SO_NAME_CHECK=OFF turns off the name check.
 - Delivery tab rebuild: checks before writing, reads back, restores the old rows on failure; operator email after two failed rebuilds in a row.
 - Removed unused tmv3_deliverySweepIntake_ / tmv3_deliveryIntakeAttention_; follow-on handler documented as retired and made safe.
+- Delivery Task names: a name with several SO numbers is renamed to keep only the verified Approved Sales Order when no other SO in it is still Approved (otherwise REVIEW, as before); empty " - " parts and "SO#n:" colons are tidied. Clean names are never renamed. Install and Service naming unchanged.
+- tmv3_deliveryExplainEvents: read-only diagnostic for events the last Delivery run did not verify.
 - tests/delivery.test.js: Node harness (node --test tests/delivery.test.js).
 
 ## Unreleased

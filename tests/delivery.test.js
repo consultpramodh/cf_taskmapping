@@ -374,3 +374,79 @@ test('Step 3 calls the Delivery guard before VERIFIED', () => {
   const hook = body.indexOf('tmv3_deliveryAnchorReview_(record, order, customer)');
   assert.ok(hook > 0 && hook < body.lastIndexOf("'ANCHOR_ORDER_VERIFIED'"));
 });
+
+// ----------------------------------------------------------------------------------------------
+// Delivery Task names
+// ----------------------------------------------------------------------------------------------
+// The shared core as it was before the Delivery Task-name hooks: the same file with those two Delivery-only
+// lines/blocks taken out, so the comparison needs no second copy of the 22,000-line core.
+function coreWithoutDeliveryNameHooks() {
+  const out = core
+    .replace(/\n\s*\/\/ Delivery audit 2026-12-16 \(50_Delivery\.gs\): drop extra SO[\s\S]*?source=prepared\.source;\n    \}/, '')
+    .replace(/\n\s*if\(record\.vertical==='Delivery' && typeof tmv3_deliveryTidyTaskName_==='function'\)standard=tmv3_deliveryTidyTaskName_\(standard\);/, '')
+    .replace('let source=tmv3_clean_(options.sourceTaskTitle);', 'const source=tmv3_clean_(options.sourceTaskTitle);');
+  if (/tmv3_deliveryPrepareTaskNameSource_|tmv3_deliveryTidyTaskName_/.test(out)) throw Error('hook strip failed');
+  return out;
+}
+
+/** tmv3_desiredTaskName_ from a given core source, with Delivery helpers loaded and context stubbed. */
+function namer(coreSource, approved) {
+  const g = n => { const i = coreSource.indexOf('function ' + n + '('); return coreSource.slice(i, coreSource.indexOf('\n}\n', i) + 3); };
+  const ctx = load({tmv3_verifiedTitleContext_:r => ({verified:true, customerName:'Scott Rutledge', address:'1 Main St',
+    phone:'416-555-0100', orderNumber:r.orderNumber}),
+    TMV3_HARD_RULES:{PreInspection:{presentation:{taskTitleParts:[]}}, GLOBAL:{titleDelimiter:' - '}},
+    tmv3_installTaskNameCustomer_:s => s});
+  ctx.tmv3_deliveryApprovedSalesOrderNumbers_ = () => approved || {};
+  vm.runInContext(g('tmv3_desiredTaskName_'), ctx);
+  return (vertical, orderNumber, title) => ctx.tmv3_desiredTaskName_({vertical, orderNumber}, {sourceTaskTitle:title});
+}
+
+const NAPKITCHEN = 'SO#587350 - SO #583953: NAPKITCHEN - Scott Rutledge - -';
+
+test('Delivery Task name: extra SO that is not Approved is removed', () => {
+  const r = namer(core)('Delivery', '587350', NAPKITCHEN);
+  assert.equal(r.status, 'READY');
+  assert.equal(r.value, 'SO#587350 - NAPKITCHEN - Scott Rutledge');
+});
+
+test('Delivery Task name: renaming again changes nothing (no rename loop)', () => {
+  const name = namer(core);
+  const once = name('Delivery', '587350', NAPKITCHEN).value;
+  assert.equal(name('Delivery', '587350', once).value, once);
+});
+
+test('Delivery Task name: extra SO in front, and several extras', () => {
+  const name = namer(core);
+  assert.equal(name('Delivery', '587350', 'SO #583953 - SO#587350 - Smith').value, 'SO#587350 - Smith');
+  assert.equal(name('Delivery', '587350', 'SO#583953, SO#580001 - SO#587350 - Smith').value, 'SO#587350 - Smith');
+});
+
+test('Delivery Task name: another Approved SO in the name still goes to REVIEW', () => {
+  const r = namer(core, {'583953':true})('Delivery', '587350', NAPKITCHEN);
+  assert.equal(r.status, 'BLOCKED');
+  assert.match(r.reason, /SO#583953, which is still an Approved Sales Order/);
+});
+
+test('Delivery Task name: verified SO missing from a multi-SO name still goes to REVIEW', () => {
+  const r = namer(core)('Delivery', '590000', NAPKITCHEN);
+  assert.equal(r.status, 'BLOCKED');
+  assert.match(r.reason, /not the verified Sales Order SO#590000/);
+});
+
+test('Delivery Task name: clean names are left exactly as they are', () => {
+  const name = namer(core);
+  for (const t of ['SO#587350 - NAPKITCHEN - Scott Rutledge', 'SO#587350 – Smith-Jones – 416-555-0100'])
+    assert.equal(name('Delivery', '587350', t).value, t);
+});
+
+test('Delivery Task name: single-SO name with empty parts is tidied', () => {
+  assert.equal(namer(core)('Delivery', '587350', 'SO#587350: Smith - - ').value, 'SO#587350 - Smith');
+});
+
+test('Install and Service Task names are unchanged from the live code', () => {
+  const live = coreWithoutDeliveryNameHooks();
+  const titles = [NAPKITCHEN, 'SO#587350 - Smith', 'SO#587350 - SO#587350 - Smith', 'Smith - -', '', 'Level 2 - Smith'];
+  for (const v of ['Install', 'Service'])
+    for (const t of titles)
+      assert.deepEqual(JSON.stringify(namer(core)(v, '587350', t)), JSON.stringify(namer(live)(v, '587350', t)), v + ': ' + t);
+});
