@@ -35,6 +35,10 @@ vm.runInContext(`
   PropertiesService = { getScriptProperties: function() { return __props; } };
   tmv3_audit_ = function() {};
   tmv3_hash_ = function(v) { return String(v).length + ':' + String(v).slice(-40); };
+  tmv3_findFreshEventRecord_ = function(v, id) {
+    return { rawDescription: __cycleStatus === 'VERIFIED_CONVERGENCE' || __cycleStatus === 'MULTI_TASK_CONTINUATION'
+      ? 'TaskID=501 TaskID=502' : 'TaskID=502' };
+  };
   tmv3_verticalProductionCycle_ = function(vertical, options) {
     __cycles.push({ vertical: vertical, ids: options.eventIds });
     return { status: __cycleStatus === 'LOCK_BUSY' ? 'LOCK_BUSY' : 'SWEEP_COMPLETE', writes: 0,
@@ -54,7 +58,18 @@ ok(ctx.__cycles.length === 1 && ctx.__cycles[0].vertical === 'Service' && ctx.__
 ok(r.fixed === 1 && r.status === 'COMPLETE', 'Repair: verified convergence counts as fixed');
 ok(JSON.parse(props.TMV3_SERVICE_FP_REPAIR_LAST).fixed === 1, 'Repair: last result saved for the status function');
 
-ctx.__cycles.length = 0; ctx.__cycleStatus = 'REVIEW';
+Object.keys(cache).forEach(k => delete cache[k]); ctx.__cycles.length = 0; ctx.__cycleStatus = 'MULTI_TASK_CONTINUATION';
+r = run({});
+ok(r.fixed === 1 && r.results[0].status === 'LINKS_ADDED_MULTI_TASK_CONTINUATION' && r.results[0].added.join() === 'FP#1 Task 501',
+  'Repair: links confirmed in the Calendar count as fixed even when sibling Tasks continue next run');
+
+Object.keys(cache).forEach(k => delete cache[k]); ctx.__cycles.length = 0;
+r = run({ fromSweep: true, startBy: Date.now() + 30000, deadline: Date.now() + 240000 });
+ok(ctx.__cycles.length === 1, 'Sweep: repair runs (one event)');
+r = run({ fromSweep: true, startBy: Date.now() + 30000, deadline: Date.now() + 240000 });
+ok(r.status === 'RAN_RECENTLY' && ctx.__cycles.length === 1, 'Sweep: repair runs at most every 10 minutes');
+
+Object.keys(cache).forEach(k => delete cache[k]); ctx.__cycles.length = 0; ctx.__cycleStatus = 'REVIEW';
 r = run({});
 ok(r.fixed === 0 && r.results[0].status === 'REVIEW', 'Repair: a REVIEW outcome is reported, not counted as fixed');
 r = run({});

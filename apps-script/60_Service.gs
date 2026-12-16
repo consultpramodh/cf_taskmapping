@@ -437,15 +437,27 @@ function tmv3_serviceSweepContinue(){return {status:'RETIRED_OUTSIDE_STANDARD_SL
  *     Striven, refuses anything held or in review, writes the full link block
  *     and reads it back. The repair never writes the Calendar by itself.
  *
- * Limits per run: TMV3_SERVICE_FP_REPAIR_MAX_EVENTS events and
- * TMV3_SERVICE_FP_REPAIR_MS of run time. An event that did not converge is not
- * retried for TMV3_SERVICE_FP_REPAIR_RETRY_HOURS; the regular sweep still checks it.
+ * Limits: inside the Service sweep one event per run, at most every 10 minutes;
+ * run by hand, as many events as fit in one run. A new event starts only while
+ * ~3 minutes of the run are left, so no execution is cut off mid-write. An event
+ * whose links could not be added is not retried for
+ * TMV3_SERVICE_FP_REPAIR_RETRY_HOURS unless its Calendar changes; the regular
+ * sweep still checks it. Success = every FP# link confirmed in the Calendar.
  * Turn it off with TMV3.OPERATIONS.serviceFpLinkRepairEnabled = false.
  ************************************************************/
 const TMV3_SERVICE_FP_REPAIR_DAYS = 60;
 const TMV3_SERVICE_FP_REPAIR_MAX_EVENTS = 4;
-const TMV3_SERVICE_FP_REPAIR_MS = 120000;
+const TMV3_SERVICE_FP_REPAIR_MS = 330000;
 const TMV3_SERVICE_FP_REPAIR_RETRY_HOURS = 6;
+// Inside the Service sweep: one event per run, at most once every 10 minutes, so the sweep keeps its time.
+const TMV3_SERVICE_FP_REPAIR_SWEEP_MAX_EVENTS = 1;
+const TMV3_SERVICE_FP_REPAIR_SWEEP_EVERY_MS = 10 * 60000;
+
+/** Fireplace Task IDs still missing from one event's Calendar description (fresh Calendar read). */
+function tmv3_serviceFpLinksStillMissing_(eventId, taskIds) {
+  const description = String(tmv3_findFreshEventRecord_('Service', eventId).rawDescription || '');
+  return (taskIds || []).filter(function(id) { return description.indexOf('TaskID=' + id) < 0; });
+}
 
 /** READ-ONLY. Upcoming Service events missing fireplace Task links (Calendars + Task cache only). */
 function tmv3_serviceEventsMissingFpLinks_(days) {
@@ -490,6 +502,7 @@ function tmv3_serviceEventsMissingFpLinks_(days) {
         workOrder: tmv3_clean_(order['Order Number'] || orderNumber),
         fingerprint: tmv3_hash_(description),
         fireplaceTasks: set.map(label),
+        fireplaceTaskIds: set.map(function(item) { return tmv3_clean_(item.task['Task ID']); }),
         missingLinks: missing.map(label)
       });
     });
@@ -512,10 +525,21 @@ function tmv3_serviceFpLinkRepairPass_(options) {
   const policy = TMV3.OPERATIONS || {};
   if (policy.serviceFpLinkRepairEnabled === false) return {status: 'DISABLED', writes: 0};
 
+  const cache = CacheService.getScriptCache();
+  if (options.fromSweep) {
+    let last = null;
+    try { last = cache.get('TMV3_SERVICE_FP_REPAIR_SWEEP_AT'); } catch (ignored) {}
+    if (last && Date.now() - Number(last) < TMV3_SERVICE_FP_REPAIR_SWEEP_EVERY_MS) return {status: 'RAN_RECENTLY', writes: 0};
+    try { cache.put('TMV3_SERVICE_FP_REPAIR_SWEEP_AT', String(Date.now()), 3600); } catch (ignored) {}
+  }
+
   const began = Date.now();
   const deadline = Number(options.deadline || began + TMV3_SERVICE_FP_REPAIR_MS);
-  const maxEvents = Number(options.maxEvents || TMV3_SERVICE_FP_REPAIR_MAX_EVENTS);
-  const cache = CacheService.getScriptCache();
+  // One event can take ~3 minutes (fresh plan + execution + read-back): start a new one only while
+  // that much of the run is left, so no execution is cut off by Apps Script's 6-minute limit.
+  const startBy = Number(options.startBy || deadline - 180000);
+  const maxEvents = Number(options.maxEvents ||
+    (options.fromSweep ? TMV3_SERVICE_FP_REPAIR_SWEEP_MAX_EVENTS : TMV3_SERVICE_FP_REPAIR_MAX_EVENTS));
   const props = PropertiesService.getScriptProperties();
   const found = tmv3_serviceEventsMissingFpLinks_();
   const result = {status: found.length ? 'ACTIVE' : 'NONE_MISSING', found: found.length,
@@ -532,7 +556,7 @@ function tmv3_serviceFpLinkRepairPass_(options) {
       result.results.push({eventId: row.eventId, status: 'RETRY_LATER', missing: row.missingLinks});
       continue;
     }
-    if (result.attempted >= maxEvents || Date.now() > deadline - 60000) {
+    if (result.attempted >= maxEvents || Date.now() > startBy) {
       result.deferred++;
       result.results.push({eventId: row.eventId, status: 'NEXT_RUN', missing: row.missingLinks});
       continue;
@@ -552,12 +576,18 @@ function tmv3_serviceFpLinkRepairPass_(options) {
       tmv3_serviceFpRepairClearTargetState_([row.eventId]);
     }
 
-    const fixed = status === 'VERIFIED_CONVERGENCE';
+    // The goal is the links: confirm them in the Calendar itself. A multi-fireplace event can stop
+    // between Tasks (MULTI_TASK_CONTINUATION) after its links are written; the rest continues next run.
+    let stillMissing = row.fireplaceTaskIds;
+    try { stillMissing = tmv3_serviceFpLinksStillMissing_(row.eventId, row.fireplaceTaskIds); } catch (ignored) {}
+    const fixed = stillMissing.length === 0;
     if (fixed) result.fixed++;
     else { try { cache.put(retryKey, row.fingerprint, TMV3_SERVICE_FP_REPAIR_RETRY_HOURS * 3600); } catch (ignored) {} }
 
     const entry = {eventId: row.eventId, start: row.start, title: row.title, workOrder: row.workOrder,
-      added: fixed ? row.missingLinks : [], missing: fixed ? [] : row.missingLinks, status: status, error: error};
+      added: row.missingLinks.filter(function(l) { return stillMissing.indexOf(l.replace(/^.*Task /, '')) < 0; }),
+      missing: row.missingLinks.filter(function(l) { return stillMissing.indexOf(l.replace(/^.*Task /, '')) >= 0; }),
+      status: fixed ? (status === 'VERIFIED_CONVERGENCE' ? status : 'LINKS_ADDED_' + status) : status, error: error};
     result.results.push(entry);
     tmv3_audit_('Service', row.eventId, '', 'FP_LINK_REPAIR', fixed ? 'PASS' : 'ATTENTION', JSON.stringify(entry));
 
@@ -595,7 +625,7 @@ function tmv3_findServiceEventsMissingFpLinks() {
 
 /** WRITES. Run from the editor: the same repair the Service sweep runs, right now. */
 function tmv3_runServiceFpLinkRepair() {
-  const r = tmv3_serviceFpLinkRepairPass_({maxEvents: 10, deadline: Date.now() + 300000});
+  const r = tmv3_serviceFpLinkRepairPass_({maxEvents: 10, deadline: Date.now() + 330000});
   Logger.log(JSON.stringify(r));
   return r;
 }

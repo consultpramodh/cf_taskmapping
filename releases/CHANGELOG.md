@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Service: multi-fireplace events stay inside Apps Script's 6 minutes (2026-12-16)
+
+First live repair run: Vella (2 fireplaces) took 5.5 minutes, ~2.5 minutes per Task execution (each re-plans
+and reads back the whole event). A 5-fireplace event would be cut off mid-write and held as uncertain.
+
+- `tmv3_verticalProductionCycle_`: a sibling fireplace Task whose fresh plan is NO_CHANGE and whose link is
+  already in the Calendar is recorded as `NO_CHANGE_LINK_PRESENT` instead of being executed again (the first
+  execution writes and verifies every FP# link). A sibling with changes still executes, but only while
+  ~2.5 minutes remain; otherwise the event stops cleanly between Tasks as `MULTI_TASK_CONTINUATION` (no write
+  hold) and the rest continues next run.
+- Repair pass: success is every FP# link confirmed in the Calendar. Inside the sweep it does one event per run,
+  at most every 10 minutes; a new event starts only while ~3 minutes of the run are left.
+- Test: `node tests/service-multi-task-execution.test.js`.
+
 ### Service: automatic fireplace-link repair in every Service sweep (2026-12-16)
 
 `tmv3_runFullVerticalSweep_('Service')` first runs `tmv3_serviceFpLinkRepairPass_` (60_Service). It finds
