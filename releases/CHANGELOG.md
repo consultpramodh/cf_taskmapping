@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Service: the fireplace-link repair attempts every eligible event (2026-12-16)
+
+One Apps Script run stops at 6 minutes and one event takes ~1.5-3 minutes, so the repair now runs as a chain:
+each run fixes the events that fit, then schedules `tmv3_serviceFpLinkRepairFollowOn` a minute later, until no
+eligible event is left (one pending run at a time, 60 runs a day at most; lock busy -> retry in 1 minute, API
+budget low -> 5 minutes). The Service sweep only detects missing links and starts the chain, so it keeps its own
+time. `tmv3_runServiceFpLinkRepair` starts the chain by hand; `tmv3_stopServiceFpLinkRepair` stops it.
+
 ### Service: multi-fireplace events stay inside Apps Script's 6 minutes (2026-12-16)
 
 First live repair run: Vella (2 fireplaces) took 5.5 minutes, ~2.5 minutes per Task execution (each re-plans

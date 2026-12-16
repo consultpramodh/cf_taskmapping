@@ -437,21 +437,26 @@ function tmv3_serviceSweepContinue(){return {status:'RETIRED_OUTSIDE_STANDARD_SL
  *     Striven, refuses anything held or in review, writes the full link block
  *     and reads it back. The repair never writes the Calendar by itself.
  *
- * Limits: inside the Service sweep one event per run, at most every 10 minutes;
- * run by hand, as many events as fit in one run. A new event starts only while
- * ~3 minutes of the run are left, so no execution is cut off mid-write. An event
- * whose links could not be added is not retried for
- * TMV3_SERVICE_FP_REPAIR_RETRY_HOURS unless its Calendar changes; the regular
- * sweep still checks it. Success = every FP# link confirmed in the Calendar.
+ * Every eligible event is attempted. An Apps Script run stops at 6 minutes and
+ * one event takes ~1.5-3 minutes, so the repair works as a chain: each run fixes
+ * the events that fit (a new event starts only while ~3 minutes are left, so no
+ * write is cut off), then schedules the next run a minute later, until no
+ * eligible event is left (cap: 60 runs a day). The Service sweep only detects
+ * missing links and starts the chain, at most every 10 minutes. An event whose
+ * links could not be added is not retried for TMV3_SERVICE_FP_REPAIR_RETRY_HOURS
+ * unless its Calendar changes. Success = every FP# link confirmed in the Calendar.
  * Turn it off with TMV3.OPERATIONS.serviceFpLinkRepairEnabled = false.
  ************************************************************/
 const TMV3_SERVICE_FP_REPAIR_DAYS = 60;
 const TMV3_SERVICE_FP_REPAIR_MAX_EVENTS = 4;
 const TMV3_SERVICE_FP_REPAIR_MS = 330000;
 const TMV3_SERVICE_FP_REPAIR_RETRY_HOURS = 6;
-// Inside the Service sweep: one event per run, at most once every 10 minutes, so the sweep keeps its time.
-const TMV3_SERVICE_FP_REPAIR_SWEEP_MAX_EVENTS = 1;
+// Inside the Service sweep the repair only detects and starts the follow-on chain (no event work, so the
+// sweep keeps its time); it looks at most once every 10 minutes.
 const TMV3_SERVICE_FP_REPAIR_SWEEP_EVERY_MS = 10 * 60000;
+// Follow-on chain: one run a minute later, again and again, until every eligible event was attempted.
+const TMV3_SERVICE_FP_REPAIR_FOLLOW_ON = 'tmv3_serviceFpLinkRepairFollowOn';
+const TMV3_SERVICE_FP_REPAIR_FOLLOW_ON_DAILY_MAX = 60;
 
 /** Fireplace Task IDs still missing from one event's Calendar description (fresh Calendar read). */
 function tmv3_serviceFpLinksStillMissing_(eventId, taskIds) {
@@ -538,12 +543,12 @@ function tmv3_serviceFpLinkRepairPass_(options) {
   // One event can take ~3 minutes (fresh plan + execution + read-back): start a new one only while
   // that much of the run is left, so no execution is cut off by Apps Script's 6-minute limit.
   const startBy = Number(options.startBy || deadline - 180000);
-  const maxEvents = Number(options.maxEvents ||
-    (options.fromSweep ? TMV3_SERVICE_FP_REPAIR_SWEEP_MAX_EVENTS : TMV3_SERVICE_FP_REPAIR_MAX_EVENTS));
+  const maxEvents = options.fromSweep ? 0 : Number(options.maxEvents || TMV3_SERVICE_FP_REPAIR_MAX_EVENTS);
   const props = PropertiesService.getScriptProperties();
   const found = tmv3_serviceEventsMissingFpLinks_();
   const result = {status: found.length ? 'ACTIVE' : 'NONE_MISSING', found: found.length,
-    attempted: 0, fixed: 0, deferred: 0, writes: 0, results: []};
+    attempted: 0, fixed: 0, deferred: 0, pending: 0, writes: 0, results: []};
+  let stoppedAt = found.length;
 
   for (let i = 0; i < found.length; i++) {
     const row = found[i];
@@ -558,6 +563,7 @@ function tmv3_serviceFpLinkRepairPass_(options) {
     }
     if (result.attempted >= maxEvents || Date.now() > startBy) {
       result.deferred++;
+      result.pending++;
       result.results.push({eventId: row.eventId, status: 'NEXT_RUN', missing: row.missingLinks});
       continue;
     }
@@ -594,11 +600,21 @@ function tmv3_serviceFpLinkRepairPass_(options) {
     // Nothing else can run right now: leave the rest for the next run.
     if (cycle && ['LOCK_BUSY', 'API_BUDGET_WAIT', 'VERTICAL_DISABLED'].indexOf(cycle.status) >= 0) {
       result.status = cycle.status;
+      stoppedAt = i + 1;
       break;
     }
   }
 
-  if (result.status === 'ACTIVE') result.status = result.deferred ? 'PARTIAL_NEXT_RUN' : 'COMPLETE';
+  // Events not reached because the lock was busy or the API budget ran low are still pending.
+  for (let k = stoppedAt; k < found.length; k++) {
+    result.pending++; result.deferred++;
+    result.results.push({eventId: found[k].eventId, status: 'NEXT_RUN', missing: found[k].missingLinks});
+  }
+  if (result.status === 'ACTIVE') result.status = result.pending ? 'PARTIAL_NEXT_RUN' : 'COMPLETE';
+  // Keep going until every eligible event was attempted: schedule the next run of the chain.
+  result.followOn = result.pending && ['DISABLED', 'VERTICAL_DISABLED'].indexOf(result.status) < 0
+    ? tmv3_serviceFpRepairScheduleFollowOn_(result.status === 'API_BUDGET_WAIT' ? 5 : 1)
+    : (result.pending ? 'NOT_SCHEDULED' : 'NOT_NEEDED');
   try { props.setProperty('TMV3_SERVICE_FP_REPAIR_LAST', JSON.stringify(Object.assign({at: new Date().toISOString()}, result, {results: result.results.slice(0, 12)}))); } catch (ignored) {}
   return result;
 }
@@ -623,11 +639,46 @@ function tmv3_findServiceEventsMissingFpLinks() {
   return out;
 }
 
-/** WRITES. Run from the editor: the same repair the Service sweep runs, right now. */
-function tmv3_runServiceFpLinkRepair() {
-  const r = tmv3_serviceFpLinkRepairPass_({maxEvents: 10, deadline: Date.now() + 330000});
+/** One pending follow-on run of the repair chain, in `minutes` (never more than one; daily cap). */
+function tmv3_serviceFpRepairScheduleFollowOn_(minutes) {
+  try {
+    const props = PropertiesService.getScriptProperties();
+    const day = Utilities.formatDate(new Date(), TMV3_TIMEZONE, 'yyyy-MM-dd');
+    const countKey = 'TMV3_SERVICE_FP_REPAIR_CHAIN_' + day;
+    const count = Number(props.getProperty(countKey) || 0);
+    if (count >= TMV3_SERVICE_FP_REPAIR_FOLLOW_ON_DAILY_MAX) return 'DAILY_LIMIT_REACHED_NEXT_SWEEP_RESTARTS';
+    tmv3_serviceFpRepairClearFollowOn_();
+    ScriptApp.newTrigger(TMV3_SERVICE_FP_REPAIR_FOLLOW_ON).timeBased().after(Number(minutes || 1) * 60000).create();
+    props.setProperty(countKey, String(count + 1));
+    return 'NEXT_RUN_IN_' + Number(minutes || 1) + '_MIN';
+  } catch (err) {
+    return 'FOLLOW_ON_SCHEDULING_FAILED: ' + String(err && err.message || err).slice(0, 160);
+  }
+}
+
+function tmv3_serviceFpRepairClearFollowOn_() {
+  ScriptApp.getProjectTriggers().forEach(function(t) {
+    if (t.getHandlerFunction() === TMV3_SERVICE_FP_REPAIR_FOLLOW_ON) ScriptApp.deleteTrigger(t);
+  });
+}
+
+/** Trigger handler: one run of the repair chain. Schedules the next run itself while events remain. */
+function tmv3_serviceFpLinkRepairFollowOn() {
+  try { tmv3_serviceFpRepairClearFollowOn_(); } catch (ignored) {}
+  const r = tmv3_serviceFpLinkRepairPass_({maxEvents: 50, deadline: Date.now() + 330000});
   Logger.log(JSON.stringify(r));
   return r;
+}
+
+/** WRITES. Run from the editor: starts the repair now; it keeps running a minute apart until done. */
+function tmv3_runServiceFpLinkRepair() {
+  return tmv3_serviceFpLinkRepairFollowOn();
+}
+
+/** Run from the editor: stops a running repair chain (the next Service sweep starts it again if needed). */
+function tmv3_stopServiceFpLinkRepair() {
+  tmv3_serviceFpRepairClearFollowOn_();
+  Logger.log('Repair chain stopped.');
 }
 
 /** READ-ONLY. Run from the editor: what the last automatic repair did. */

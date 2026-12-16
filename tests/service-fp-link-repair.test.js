@@ -34,6 +34,14 @@ vm.runInContext(`
   CacheService = { getScriptCache: function() { return __cache; } };
   PropertiesService = { getScriptProperties: function() { return __props; } };
   tmv3_audit_ = function() {};
+  Utilities = { formatDate: function(d) { return d.toISOString().slice(0, 10); } };
+  __triggers = [];
+  ScriptApp = {
+    getProjectTriggers: function() { return __triggers.slice(); },
+    deleteTrigger: function(t) { __triggers.splice(__triggers.indexOf(t), 1); },
+    newTrigger: function(handler) { return { timeBased: function() { return { after: function(ms) { return { create: function() {
+      var t = { handler: handler, ms: ms, getHandlerFunction: function() { return handler; } }; __triggers.push(t); return t; } }; } }; } }; }
+  };
   tmv3_hash_ = function(v) { return String(v).length + ':' + String(v).slice(-40); };
   tmv3_findFreshEventRecord_ = function(v, id) {
     return { rawDescription: __cycleStatus === 'VERIFIED_CONVERGENCE' || __cycleStatus === 'MULTI_TASK_CONTINUATION'
@@ -64,10 +72,13 @@ ok(r.fixed === 1 && r.results[0].status === 'LINKS_ADDED_MULTI_TASK_CONTINUATION
   'Repair: links confirmed in the Calendar count as fixed even when sibling Tasks continue next run');
 
 Object.keys(cache).forEach(k => delete cache[k]); ctx.__cycles.length = 0;
+vm.runInContext('__triggers.length = 0', ctx);
 r = run({ fromSweep: true, startBy: Date.now() + 30000, deadline: Date.now() + 240000 });
-ok(ctx.__cycles.length === 1, 'Sweep: repair runs (one event)');
+ok(ctx.__cycles.length === 0 && r.pending === 1, 'Sweep: detects the missing links without spending sweep time on them');
+ok(vm.runInContext('__triggers.length === 1 && __triggers[0].handler === "tmv3_serviceFpLinkRepairFollowOn" && __triggers[0].ms === 60000', ctx),
+  'Sweep: starts the repair chain (next run in 1 minute)');
 r = run({ fromSweep: true, startBy: Date.now() + 30000, deadline: Date.now() + 240000 });
-ok(r.status === 'RAN_RECENTLY' && ctx.__cycles.length === 1, 'Sweep: repair runs at most every 10 minutes');
+ok(r.status === 'RAN_RECENTLY' && ctx.__cycles.length === 0, 'Sweep: looks at most every 10 minutes');
 
 Object.keys(cache).forEach(k => delete cache[k]); ctx.__cycles.length = 0; ctx.__cycleStatus = 'REVIEW';
 r = run({});
@@ -80,8 +91,25 @@ r = run({});
 ok(r.status === 'LOCK_BUSY', 'Repair: stops when the script lock is busy');
 
 Object.keys(cache).forEach(k => delete cache[k]); ctx.__cycles.length = 0;
+vm.runInContext('__triggers.length = 0', ctx);
 r = run({ deadline: Date.now() + 1000 });
 ok(ctx.__cycles.length === 0 && r.results[0].status === 'NEXT_RUN', 'Repair: no time left -> deferred to the next run');
+ok(r.followOn === 'NEXT_RUN_IN_1_MIN' && vm.runInContext('__triggers.length', ctx) === 1, 'Chain: schedules exactly one next run');
+run({ deadline: Date.now() + 1000 });
+ok(vm.runInContext('__triggers.length', ctx) === 1, 'Chain: never more than one pending run');
+
+// Chain run handler: clears its own trigger, attempts everything, stops scheduling when nothing is left.
+Object.keys(cache).forEach(k => delete cache[k]); ctx.__cycles.length = 0; ctx.__cycleStatus = 'VERIFIED_CONVERGENCE';
+ctx.__events.splice(0, 1, ev('missing@google.com', order(9001) + link(502)), ev('missing2@google.com', order(9001), 'Two SO#586157'));
+r = vm.runInContext('tmv3_serviceFpLinkRepairFollowOn()', ctx);
+ok(ctx.__cycles.length === 2 && r.fixed === 2 && r.pending === 0, 'Chain run: attempts every eligible event that fits the run');
+ok(r.followOn === 'NOT_NEEDED' && vm.runInContext('__triggers.length', ctx) === 0, 'Chain: ends when nothing is left');
+
+// The lock was busy: the event not reached stays pending and the chain retries.
+Object.keys(cache).forEach(k => delete cache[k]); ctx.__cycles.length = 0; ctx.__cycleStatus = 'LOCK_BUSY';
+r = vm.runInContext('tmv3_serviceFpLinkRepairFollowOn()', ctx);
+ok(r.status === 'LOCK_BUSY' && r.pending === 1 && vm.runInContext('__triggers.length', ctx) === 1, 'Chain: lock busy -> remaining events retried next run');
+ctx.__events.splice(1, 1); vm.runInContext('__triggers.length = 0', ctx);
 
 // Config switch: load the sources again with serviceFpLinkRepairEnabled: false.
 const off = { console, Logger: { log() {} } }; vm.createContext(off);
