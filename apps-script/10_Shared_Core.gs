@@ -5413,6 +5413,22 @@ function tmv3_step3ResolveOrderAnchor_(record, refs) {
     );
   }
 
+  // Delivery audit 2026-12-16 (50_Delivery.gs): the title's Sales Order must agree with an order
+  // already linked on the event, and a parsed Sales Order's Customer must match the title's name.
+  // The REVIEW codes are not in tmv3_step4AnchorPendingIdentityAllowed_, so nothing is written.
+  if (record.vertical === 'Delivery' && typeof tmv3_deliveryAnchorReview_ === 'function') {
+    const deliveryReview = tmv3_deliveryAnchorReview_(record, order, customer);
+    if (deliveryReview) {
+      return tmv3_step3Decision_(
+        'REVIEW',
+        deliveryReview.code,
+        deliveryReview.reason,
+        anchor,
+        evidence.concat(deliveryReview.evidence || [])
+      );
+    }
+  }
+
   return tmv3_step3Decision_(
     'VERIFIED',
     'ANCHOR_ORDER_VERIFIED',

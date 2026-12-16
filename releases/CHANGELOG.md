@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased: Delivery audit fixes (2026-12-16)
+
+Built on the 2026-12-15 live capture. Not deployed.
+
+- Delivery Sales Order parsing: ambiguous titles (two Sales Orders, or a Sales Order and a different Order #) go to REVIEW; Back/Change/Special Order, Job, Ref, Ticket, Serial/SN, Model, Acct, Permit numbers are ignored; lowercase "so" with no marker needs 5+ digits; bare 6-digit dates are ignored.
+- Delivery customer name: same reference removal as the Sales Order parser; staff names removed only as the assignee part of the title, from config.
+- Step 3 (Delivery only): REVIEW when the title's Sales Order disagrees with the linked order, or when a parsed Sales Order's Customer shares no name with the title. Property TMV3_DELIVERY_SO_NAME_CHECK=OFF turns off the name check.
+- Delivery tab rebuild: checks before writing, reads back, restores the old rows on failure; operator email after two failed rebuilds in a row.
+- Removed unused tmv3_deliverySweepIntake_ / tmv3_deliveryIntakeAttention_; follow-on handler documented as retired and made safe.
+- tests/delivery.test.js: Node harness (node --test tests/delivery.test.js).
+
 ## Unreleased
 
 Imported 2026-11-10 live source capture as migration baseline. Not tested as a release; no Apps Script change or deployment.

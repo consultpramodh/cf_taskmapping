@@ -1,0 +1,376 @@
+// Node harness for apps-script/50_Delivery.gs. Run: node --test tests/
+// Loads the real .gs source into a sandbox with Apps Script services mocked. No network, no Google.
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+const dir = path.join(__dirname, '..', 'apps-script');
+const core = fs.readFileSync(path.join(dir, '10_Shared_Core.gs'), 'utf8');
+const delivery = fs.readFileSync(path.join(dir, '50_Delivery.gs'), 'utf8');
+
+function grab(name) {
+  const i = core.indexOf('function ' + name + '(');
+  if (i < 0) throw Error('missing ' + name);
+  return core.slice(i, core.indexOf('\n}\n', i) + 3);
+}
+
+const DELIVERY_ASSIGNEES = [
+  {employeeId:18, name:'John Hoang', patterns:['john', 'john hoang']},
+  {employeeId:1, name:'Jay Scott', patterns:['jay', 'jay scott']},
+  {employeeId:15, name:'Stephen Foley', patterns:['sf', 'stephen', 'steven', 'stephen foley', 'steven foley']},
+  {employeeId:20, name:'Spencer', patterns:['spencer']},
+  {employeeId:9, name:'Thang', patterns:['thang']},
+  {employeeId:6, name:'Pramodh', patterns:['pramodh']},
+  {employeeId:26, name:'Matthew Thompson', patterns:['matt', 'matthew', 'matthew thompson']},
+  {employeeId:null, name:'Aiden', patterns:['aiden'], ignoreAssignment:true}
+];
+
+/** Fresh sandbox. `env` overrides any mock. */
+function load(env) {
+  const props = {};
+  const mail = [];
+  const audits = [];
+  const ctx = Object.assign({
+    console,
+    TMV3_TIMEZONE:'America/Toronto',
+    TMV3:{VERTICALS:{Delivery:{sheet:'Delivery', lookbackDays:0, lookaheadDays:365,
+      calendarIds:['cal-1'], assignees:DELIVERY_ASSIGNEES}},
+      OPERATIONS:{verticalFailureAlertEmail:'ops@example.invalid'}},
+    TMV3_STEP1_HEADERS:['Calendar Start', 'Event ID', 'Name'],
+    PropertiesService:{getScriptProperties:() => ({
+      getProperty:k => (k in props ? props[k] : null),
+      setProperty:(k, v) => { props[k] = String(v); },
+      deleteProperty:k => { delete props[k]; }
+    })},
+    MailApp:{getRemainingDailyQuota:() => 100, sendEmail:m => mail.push(m)},
+    Utilities:{formatDate:d => d.toISOString().slice(0, 10)},
+    SpreadsheetApp:{flush() {}},
+    tmv3_audit_:(...a) => audits.push(a),
+    tmv3_brandSubject_:(v, s) => s,
+    tmv3_verticalRunSummary_:(slot, r) => JSON.stringify({slot, status:r.status}),
+    tmv3_verticalClearFollowOn_() {},
+    TMV3_VERTICAL_FOLLOW_ON:{}
+  }, env || {});
+  vm.createContext(ctx);
+  vm.runInContext([grab('tmv3_clean_'), grab('tmv3_stripPhonesForOrderParsing_'), delivery].join('\n'), ctx);
+  ctx.__props = props; ctx.__mail = mail; ctx.__audits = audits;
+  return ctx;
+}
+
+// ----------------------------------------------------------------------------------------------
+// Sales Order parser
+// ----------------------------------------------------------------------------------------------
+// Date-shaped cases are built from today's date so they stay valid in any year.
+const NOW = new Date();
+const p2 = n => String(n).padStart(2, '0');
+const DD = p2(NOW.getDate() > 12 ? NOW.getDate() : 16), MM = p2(NOW.getMonth() + 1), YY = p2(NOW.getFullYear() % 100);
+const ORDER_CASES = [
+  // [title, expected, why]
+  ['SO 585729 Smith', '585729', 'plain label'],
+  ['SO#585729 Smith', '585729', 'hash'],
+  ['SO: 585729 Smith', '585729', 'colon'],
+  ['SO-585729 Smith', '585729', 'dash'],
+  ['S/O 585729 Smith', '585729', 'S/O'],
+  ['S.O. 585729 Smith', '585729', 'S.O.'],
+  ['Sales Order No. 585729 Smith', '585729', 'Sales Order No.'],
+  ['sales order number 585729 smith', '585729', 'Sales Order, any case'],
+  ['so# 585729 smith', '585729', 'lowercase with marker'],
+  ['so 585729 smith', '585729', 'lowercase bare, 6 digits'],
+  ['so 2025 we deliver Smith', '', 'lowercase bare, 4 digits is not a label'],
+  ['SO 2025 Smith', '2025', 'uppercase 4 digits still a label'],
+  ['SO 585729 / SO 585730 Smith delivery', '', 'two labelled Sales Orders'],
+  ['SO 585729 & 585730 Smith', '', 'list after a label'],
+  ['SO 585729, 585730 and 585731 Smith', '', 'longer list'],
+  ['SO 585729 Smith Order #585111', '', 'Sales Order and a different Order #'],
+  ['Sales Order 585729 Smith', '585729', 'Sales Order also matches Order (same number)'],
+  ['SO 585729 SO#585729 Smith', '585729', 'same number twice'],
+  ['Order #585729 Smith', '585729', 'Order #'],
+  ['Back Order #585729 Smith', '', 'back order'],
+  ['Back-Order 585729 Smith', '', 'back-order'],
+  ['B/O 585729 Smith', '', 'B/O'],
+  ['Change Order 585729 Smith', '', 'change order'],
+  ['Special Order #585729 Smith', '', 'special order'],
+  ['Job #585729 Smith', '', 'job'],
+  ['Ref #585729 Smith', '', 'ref'],
+  ['Ticket 585729 Smith', '', 'ticket'],
+  ['Model DVX36 SN 585729 Smith', '', 'model + serial'],
+  ['Smith S/N: 585729', '', 'S/N'],
+  ['Acct 585729 Smith', '', 'account'],
+  ['Permit #585729 Smith', '', 'permit'],
+  ['Work Order 585729 Smith', '', 'work order'],
+  ['PO 585729 Smith', '', 'purchase order'],
+  ['Invoice #585729 Smith', '', 'invoice'],
+  ['Quote 585729 Smith', '', 'quote'],
+  ['Task #585729 Smith', '', 'task'],
+  ['Smith Cust #48812 SO#585729', '585729', 'customer number removed first'],
+  ['Cust #485729 SO 585729 Smith', '585729', 'customer number is 6 digits too'],
+  ['Smith #48812 #585729', '', 'two unlabelled #numbers'],
+  ['Smith #585729', '585729', 'one unlabelled #number'],
+  ['Smith 585729', '585729', 'one bare 6-digit number'],
+  ['Smith 585729 585730', '', 'two bare 6-digit numbers'],
+  ['Smith delivery ' + DD + MM + YY, '', 'bare DDMMYY date'],
+  ['Smith delivery ' + YY + MM + DD, '', 'bare YYMMDD date'],
+  ['Smith delivery ' + MM + DD + YY, '', 'bare MMDDYY date'],
+  ['Smith 905-555-1234 585729', '585729', 'phone removed'],
+  ['Smith (416) 555-1234 x22 585729', '585729', 'phone with extension removed'],
+  ['Smith https://striven.example/so/585730 SO 585729', '585729', 'http link removed'],
+  ['Smith www.striven.example/585730 SO 585729', '585729', 'www link removed'],
+  ['SO 585729 Task 585730', '585729', 'task number ignored'],
+  ['ALSO 585729 Smith', '585729', 'ALSO is not a label; bare fallback'],
+  ['Smith', '', 'nothing'],
+  ['', '', 'empty']
+];
+
+test('Sales Order parser', async t => {
+  const ctx = load();
+  for (const [title, want, why] of ORDER_CASES) {
+    await t.test(why + ': ' + title, () => {
+      assert.equal(ctx.tmv3_extractLegacyDeliveryOrderNumber_(title), want);
+    });
+  }
+});
+
+test('ambiguous result reports its candidates', () => {
+  const r = load().tmv3_deliveryOrderNumberCandidates_('SO 585729 & 585730 Smith', NOW);
+  assert.equal(r.ambiguous, true);
+  assert.equal(r.source, 'LABELLED');
+  assert.deepEqual(Array.from(r.candidates), ['585729', '585730']);
+});
+
+// ----------------------------------------------------------------------------------------------
+// Customer name parser
+// ----------------------------------------------------------------------------------------------
+const NAME_CASES = [
+  ['SO No. 585729 John Smith delivery', 'John Smith', 'customer called John keeps his name'],
+  ['Sales Order Number 585729 Smith', 'Smith', 'long label removed'],
+  ['Fire and Ice Fireplace Ltd SO 585729', 'Fire and Ice Fireplace Ltd', 'business name kept'],
+  ['Jay Patel SO 585729', 'Jay Patel', 'staff first name inside a customer name kept'],
+  ['Smith — SO 585729', 'Smith', 'em dash'],
+  ['Smith Cust #48812 PO 99881 SO 585729', 'Smith', 'customer and PO numbers removed'],
+  ['Customer - Jay & SF / Pramodh', 'Customer', 'staff assignee part removed'],
+  ['Customer - John & Aiden 2-3', 'Customer', 'staff + time range'],
+  ['Customer - Matthew Thompson', 'Customer', 'full staff name'],
+  ['Customer delivery 2-3', 'Customer', 'job word + time'],
+  ['(John) Smith SO 585729', 'Smith', 'staff in parentheses'],
+  ['Smith 10am-12pm SO#585729 - Spencer', 'Smith', 'time range with am/pm'],
+  ['Smith Unit 5-12 Main St', 'Smith Unit 5-12 Main St', 'unit range is an address, not a time'],
+  ['Smith-Jones SO 585729', 'Smith-Jones', 'hyphenated name kept'],
+  ['SO 585729 & 585730 Smith', 'Smith', 'Sales Order list removed'],
+  ['Smith 905-555-1234 Fireplace delivery', 'Smith', 'phone + product word'],
+  ['Smith https://striven.example/x', 'Smith', 'link removed'],
+  ['', '', 'empty']
+];
+
+test('customer name parser', async t => {
+  const ctx = load();
+  for (const [title, want, why] of NAME_CASES) {
+    await t.test(why + ': ' + title, () => {
+      assert.equal(ctx.tmv3_deliveryLegacyCustomerName_(title), want);
+    });
+  }
+});
+
+test('staff list comes from config, not code', () => {
+  const ctx = load();
+  ctx.TMV3.VERTICALS.Delivery.assignees = [{name:'Zed', patterns:['zed']}];
+  assert.equal(ctx.tmv3_deliveryLegacyCustomerName_('Smith - Zed'), 'Smith');
+  assert.equal(ctx.tmv3_deliveryLegacyCustomerName_('Smith - Jay'), 'Smith Jay');
+});
+
+// ----------------------------------------------------------------------------------------------
+// Step 3 guard
+// ----------------------------------------------------------------------------------------------
+test('anchor guard: title Sales Order differs from linked order', () => {
+  const r = load().tmv3_deliveryAnchorReview_(
+    {existingOrderId:'9001', orderNumber:'585730', calendarCustomerName:'Smith'},
+    {'Order ID':'9001', 'Order Number':'585729'}, {Name:'Smith, Ann'});
+  assert.equal(r.code, 'DELIVERY_TITLE_SO_LINK_CONFLICT');
+});
+
+test('anchor guard: linked order that agrees passes, even with a different name', () => {
+  const r = load().tmv3_deliveryAnchorReview_(
+    {existingOrderId:'9001', orderNumber:'585729', calendarCustomerName:'Builder Co'},
+    {'Order ID':'9001', 'Order Number':'585729'}, {Name:'Smith, Ann'});
+  assert.equal(r, null);
+});
+
+test('anchor guard: parsed Sales Order on a different customer goes to REVIEW', () => {
+  const r = load().tmv3_deliveryAnchorReview_(
+    {existingOrderId:'', orderNumber:'585729', calendarCustomerName:'Smith'},
+    {'Order ID':'9001', 'Order Number':'585729'}, {Name:'Jones, Bob'});
+  assert.equal(r.code, 'DELIVERY_SO_CUSTOMER_NAME_MISMATCH');
+});
+
+test('anchor guard: name matching tolerates order, case, accents and plurals', () => {
+  const ctx = load();
+  const ok = (cal, cust) => ctx.tmv3_deliveryAnchorReview_(
+    {orderNumber:'585729', calendarCustomerName:cal}, {'Order ID':'1', 'Order Number':'585729'}, {Name:cust});
+  assert.equal(ok('John Smith', 'Smith, John'), null);
+  assert.equal(ok('ann o\'neil', 'ONeil Ann'), null);
+  assert.equal(ok('Lefèvre', 'LEFEVRE, Marc'), null);
+  assert.equal(ok('Thompsons', 'Thompson Homes'), null);
+  assert.equal(ok('', 'Jones'), null, 'no name in the title: nothing to compare');
+});
+
+test('anchor guard: name check can be switched off by property', () => {
+  const ctx = load();
+  ctx.__props.TMV3_DELIVERY_SO_NAME_CHECK = 'OFF';
+  assert.equal(ctx.tmv3_deliveryAnchorReview_(
+    {orderNumber:'585729', calendarCustomerName:'Smith'},
+    {'Order ID':'1', 'Order Number':'585729'}, {Name:'Jones'}), null);
+});
+
+// ----------------------------------------------------------------------------------------------
+// Delivery tab rebuild
+// ----------------------------------------------------------------------------------------------
+function fakeSheet(initial) {
+  let data = initial.map(r => r.slice());
+  return {
+    get data() { return data; },
+    getLastRow:() => data.length,
+    getLastColumn:() => data.reduce((m, r) => Math.max(m, r.length), 0),
+    getRange:(row, col, nRows, nCols) => ({
+      getValues:() => data.slice(row - 1, row - 1 + nRows).map(r => {
+        const out = []; for (let c = 0; c < nCols; c++) out.push(r[col - 1 + c] === undefined ? '' : r[col - 1 + c]); return out;
+      }),
+      setValues:v => { v.forEach((r, i) => { data[row - 1 + i] = r.slice(); }); }
+    }),
+    clearContents:() => { data = []; }
+  };
+}
+
+function pipelineEnv(sheet, decisions, extra) {
+  return Object.assign({
+    CalendarApp:{getCalendarById:id => (id === 'cal-1' ? {getName:() => 'Delivery', getEvents:() => []} : null)},
+    tmv3_verticalCalendars_:(v, cfg) => cfg.calendarIds.map(calendarId => ({calendarId})),
+    tmv3_calendarEvent_:() => null,
+    tmv3_mergeLogicalCalendarRecords_:r => r,
+    tmv3_step2CalendarRecords_:r => r,
+    tmv3_step3BusinessAnchorRecords_:r => r,
+    tmv3_step3AnchorIndex_:() => ({}),
+    tmv3_step4IdentityRecords_:r => r,
+    tmv3_step4IdentityIndex_:() => ({}),
+    tmv3_step5TaskRecords_:r => r,
+    tmv3_step5TaskIndex_:() => ({}),
+    tmv3_step6DecisionRecords_:() => decisions.slice(),
+    tmv3_step6OperatorRow_:d => [d.start, d.eventId, d.name],
+    tmv3_sheet_:() => sheet,
+    tmv3_replaceRows_:(name, headers, rows) => { sheet.clearContents(); sheet.getRange(1, 1, 1, 3).setValues([headers]); if (rows.length) sheet.getRange(2, 1, rows.length, 3).setValues(rows); },
+    tmv3_step1FormatOperatorView_() {}
+  }, extra || {});
+}
+
+const OLD = [['Calendar Start', 'Event ID', 'Name'], ['2026-12-01', 'old-1', 'Old']];
+
+test('rebuild writes rows sorted by start, invalid dates last', () => {
+  const sheet = fakeSheet(OLD);
+  const ctx = load(pipelineEnv(sheet, [
+    {start:'bad', eventId:'e3', name:'C'}, {start:'2026-12-18', eventId:'e2', name:'B'}, {start:'2026-12-17', eventId:'e1', name:'A'}]));
+  const r = ctx.tmv3_deliveryRefreshView_('TEST');
+  assert.equal(r.status, 'DELIVERY_VIEW_REFRESHED');
+  assert.deepEqual(sheet.data.slice(1).map(x => x[1]), ['e1', 'e2', 'e3']);
+  assert.ok(ctx.__props.TMV3_DELIVERY_VIEW_LAST_SUCCESS);
+});
+
+test('rebuild refuses to write a row without an Event ID', () => {
+  const sheet = fakeSheet(OLD);
+  const ctx = load(pipelineEnv(sheet, [{start:'2026-12-17', eventId:'', name:'A'}]));
+  assert.throws(() => ctx.tmv3_deliveryRefreshView_('TEST'), /ROW_WITHOUT_EVENT_ID_NO_WRITE/);
+  assert.deepEqual(sheet.data, OLD, 'tab untouched');
+});
+
+test('rebuild puts the old rows back when the write fails partway', () => {
+  const sheet = fakeSheet(OLD);
+  const ctx = load(pipelineEnv(sheet, [{start:'2026-12-17', eventId:'e1', name:'A'}], {
+    tmv3_replaceRows_:() => { sheet.clearContents(); throw Error('Service Spreadsheets timed out'); }
+  }));
+  assert.throws(() => ctx.tmv3_deliveryRefreshView_('TEST'), /WRITE_FAILED_RESTORED:Service Spreadsheets timed out/);
+  assert.deepEqual(sheet.data, OLD);
+});
+
+test('rebuild puts the old rows back when the read-back disagrees', () => {
+  const sheet = fakeSheet(OLD);
+  const ctx = load(pipelineEnv(sheet, [{start:'2026-12-17', eventId:'e1', name:'A'}], {
+    tmv3_replaceRows_:(n, h, rows) => { sheet.clearContents(); sheet.getRange(1, 1, 1, 3).setValues([h]); sheet.getRange(2, 1, 1, 3).setValues([['x', 'WRONG', 'y']]); }
+  }));
+  assert.throws(() => ctx.tmv3_deliveryRefreshView_('TEST'), /RESTORED:DELIVERY_VIEW_ROW_READBACK_FAILED:row 2/);
+  assert.deepEqual(sheet.data, OLD);
+});
+
+test('formatting failure keeps the new rows', () => {
+  const sheet = fakeSheet(OLD);
+  const ctx = load(pipelineEnv(sheet, [{start:'2026-12-17', eventId:'e1', name:'A'}], {
+    tmv3_step1FormatOperatorView_() { throw Error('format boom'); }
+  }));
+  const r = ctx.tmv3_deliveryRefreshView_('TEST');
+  assert.match(r.formatting, /FAILED: format boom/);
+  assert.equal(sheet.data[1][1], 'e1');
+});
+
+test('unavailable calendar names the calendar ID', () => {
+  const ctx = load(pipelineEnv(fakeSheet(OLD), []));
+  ctx.TMV3.VERTICALS.Delivery.calendarIds = ['cal-missing'];
+  assert.throws(() => ctx.tmv3_deliveryRefreshView_('TEST'), /DELIVERY_CALENDAR_UNAVAILABLE:cal-missing/);
+});
+
+test('bad lookback config fails clearly before reading anything', () => {
+  const ctx = load(pipelineEnv(fakeSheet(OLD), []));
+  ctx.TMV3.VERTICALS.Delivery.lookbackDays = 'two';
+  assert.throws(() => ctx.tmv3_deliveryRefreshView_('TEST'), /DELIVERY_CONFIG_INVALID:lookbackDays=two/);
+});
+
+test('second failure in a row emails once; success resets the count', () => {
+  const ctx = load(pipelineEnv(fakeSheet(OLD), []));
+  ctx.TMV3.VERTICALS.Delivery.calendarIds = ['cal-missing'];
+  assert.throws(() => ctx.tmv3_deliveryRefreshView_('S1'));
+  assert.equal(ctx.__mail.length, 0);
+  assert.throws(() => ctx.tmv3_deliveryRefreshView_('S2'));
+  assert.equal(ctx.__mail.length, 1);
+  assert.match(ctx.__mail[0].body, /cal-missing/);
+  assert.throws(() => ctx.tmv3_deliveryRefreshView_('S3'));
+  assert.equal(ctx.__mail.length, 1, 'once a day');
+  ctx.TMV3.VERTICALS.Delivery.calendarIds = ['cal-1'];
+  ctx.tmv3_deliveryRefreshView_('S4');
+  assert.equal(ctx.__props.TMV3_DELIVERY_VIEW_FAILURES, undefined);
+});
+
+test('a failing alert never hides the original error', () => {
+  const ctx = load(Object.assign(pipelineEnv(fakeSheet(OLD), []), {
+    MailApp:{getRemainingDailyQuota:() => 100, sendEmail() { throw Error('mail down'); }}
+  }));
+  ctx.TMV3.VERTICALS.Delivery.calendarIds = ['cal-missing'];
+  ctx.__props.TMV3_DELIVERY_VIEW_FAILURES = '5';
+  assert.throws(() => ctx.tmv3_deliveryRefreshView_('S'), /DELIVERY_CALENDAR_UNAVAILABLE/);
+});
+
+// ----------------------------------------------------------------------------------------------
+// Follow-on handler
+// ----------------------------------------------------------------------------------------------
+test('follow-on is retired while TMV3_VERTICAL_FOLLOW_ON is empty', () => {
+  const ctx = load({tmv3_runFullVerticalSweep_() { throw Error('must not run'); }});
+  assert.equal(ctx.tmv3_deliverySweepContinue().status, 'RETIRED_OUTSIDE_STANDARD_SLOTS');
+});
+
+test('follow-on, if re-enabled, logs a failed sweep instead of throwing', () => {
+  const ctx = load({TMV3_VERTICAL_FOLLOW_ON:{Delivery:'tmv3_deliverySweepContinue'},
+    tmv3_runFullVerticalSweep_() { throw Error('sweep boom'); }});
+  const r = ctx.tmv3_deliverySweepContinue();
+  assert.equal(r.status, 'ATTENTION');
+  assert.equal(ctx.__audits[0][3], 'FOLLOW_ON_RUN');
+});
+
+// ----------------------------------------------------------------------------------------------
+// Removed dead code stays removed; the shared core calls the guard.
+// ----------------------------------------------------------------------------------------------
+test('dead intake functions are gone', () => {
+  assert.ok(!/function tmv3_deliverySweepIntake_|function tmv3_deliveryIntakeAttention_/.test(delivery));
+});
+
+test('Step 3 calls the Delivery guard before VERIFIED', () => {
+  const body = grab('tmv3_step3ResolveOrderAnchor_');
+  const hook = body.indexOf('tmv3_deliveryAnchorReview_(record, order, customer)');
+  assert.ok(hook > 0 && hook < body.lastIndexOf("'ANCHOR_ORDER_VERIFIED'"));
+});
