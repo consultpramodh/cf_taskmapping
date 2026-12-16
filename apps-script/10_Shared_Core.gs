@@ -5085,10 +5085,13 @@ function tmv3_verticalClickableDescription_(description,plan) {
     }
     return !/^TASK/.test(link.key)||label.indexOf(link.label.replace(/^.*?Task #\d+\s*[–-]\s*/,''))>=0;
   });
-  if(correct)return raw;
+  // Delivery now uses the shared Service-style block (operator 2026-12-16). A block still in the
+  // old sectioned layout ("Sales Order" / "Delivery Task" sub-headings) is rebuilt once.
+  if(correct && !(plan.vertical==='Delivery' && typeof tmv3_deliveryLegacyLinkLayout_==='function' && tmv3_deliveryLegacyLinkLayout_(raw,heading)))return raw;
   let authored=tmv3_stripManagedLinkBlocks_(raw);const esc=tmv3_calendarHtmlEscape_;
   // Install: drop trailing breaks so the block is always separated by exactly one blank line.
-  if(plan.vertical==='Install')authored=authored.replace(/(?:\s*<br\s*\/?>)+\s*$/i,'');
+  // Delivery does the same, so replacing its old sectioned block leaves no extra blank lines.
+  if(plan.vertical==='Install'||plan.vertical==='Delivery')authored=authored.replace(/(?:\s*<br\s*\/?>)+\s*$/i,'');
   const anchor=function(link,label){return '<a href="'+esc(link.url)+'">'+esc(label||link.label)+'</a>';};
   const tasks=links.filter(function(l){return /^TASK/.test(l.key);});
   const order=links.filter(function(l){return l.key==='ORDER';})[0];
@@ -5098,7 +5101,6 @@ function tmv3_verticalClickableDescription_(description,plan) {
   if(plan.vertical==='Install')block=heading+'<br><br>'+taskLines.join('<br>')+
     (preTask?'<br><br>'+rules.presentation.preInspectionLinkHeading+'<br><br>'+anchor(preTask,preTask.label.replace(/^(.*?Task #\d+)\s*–\s*/,'$1 - '))+tmv3_installPreInspectionNotesHtml_(preTask):'')+
     '<br><br>------------------------------------';
-  else if(plan.vertical==='Delivery')block=heading+'<br><br>'+rules.presentation.orderSection+'<br>'+(order?anchor(order,order.label.replace(/^Sales Order\s*[–-]\s*/,'SO #')):'')+'<br><br>'+rules.presentation.taskSection+'<br>'+taskLines.join('<br>')+'<br><br>------------------------------------';
   else block=heading+'<br>'+(order?anchor(order,order.label.replace(/\s*[–-]\s*/,' #'))+'<br>':'')+taskLines.join('<br>')+'<br>------------------------------------';
   return (authored?authored+'<br><br>':'')+block;
 }

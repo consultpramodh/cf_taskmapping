@@ -588,3 +588,76 @@ test('Step 7 create plan: Delivery guard present, other verticals unchanged', ()
   const body = grab('tmv3_step7CreatePlan_');
   assert.match(body, /calendarActionRequired:\s*\n\s*!\(record && record\.vertical === 'Delivery'\) &&/);
 });
+
+// ----------------------------------------------------------------------------------------------
+// Calendar "Striven Links" block: Delivery uses the shared Service layout (operator 2026-12-16)
+// ----------------------------------------------------------------------------------------------
+const HEADINGS = {
+  Delivery:{presentation:{linkHeading:'------- Delivery Striven Links -------', orderSection:'Sales Order', taskSection:'Delivery Task'}},
+  Service:{presentation:{linkHeading:'------- Striven Links -------'}},
+  Install:{presentation:{linkHeading:'------- Install Striven Task Link -------',
+    preInspectionLinkHeading:'------- Preinspection Striven Task Link -------'}}
+};
+function linker(coreSource) {
+  const g = n => { const i = coreSource.indexOf('function ' + n + '('); if (i < 0) throw Error('missing ' + n);
+    return coreSource.slice(i, coreSource.indexOf('\n}\n', i) + 3); };
+  const ctx = load({TMV3_HARD_RULES:HEADINGS, TMV3_LINK_BLOCK_START:'<!--TMV3_START-->', TMV3_LINK_BLOCK_END:'<!--TMV3_END-->',
+    tmv3_installPreInspectionNotesHtml_:() => ''});
+  vm.runInContext(['tmv3_verticalClickableDescription_', 'tmv3_stripManagedLinkBlocks_', 'tmv3_stripV3ManagedBlock_',
+    'tmv3_regexEscape_', 'tmv3_managedCalendarBlockStart_', 'tmv3_decodeCalendarHtmlEntities_', 'tmv3_calendarHtmlEscape_']
+    .map(g).join('\n'), ctx);
+  return ctx.tmv3_verticalClickableDescription_;
+}
+const coreBeforeLinkChange = core
+  .replace("  // Delivery does the same, so replacing its old sectioned block leaves no extra blank lines.\n  if(plan.vertical==='Install'||plan.vertical==='Delivery')", "  if(plan.vertical==='Install')")
+  .replace(/\n  \/\/ Delivery now uses the shared Service-style block[\s\S]*?return raw;\n/, '\n  if(correct)return raw;\n')
+  .replace("  else block=heading+'<br>'", "  else if(plan.vertical==='Delivery')block=heading+'<br><br>'+rules.presentation.orderSection+'<br>'+(order?anchor(order,order.label.replace(/^Sales Order\\s*[–-]\\s*/,'SO #')):'')+'<br><br>'+rules.presentation.taskSection+'<br>'+taskLines.join('<br>')+'<br><br>------------------------------------';\n  else block=heading+'<br>'");
+const ORDER_URL = 'https://example.invalid/order/9001';
+const TASK_URL = 'https://example.invalid/task/20542';
+const deliveryPlan = {vertical:'Delivery', links:[
+  {key:'ORDER', label:'Sales Order – 587350', url:ORDER_URL},
+  {key:'TASK', label:'Delivery Task #20542 – SO#587350 - Jeannie WILSON - (416) 567-0112', url:TASK_URL}]};
+
+test('Delivery links block now matches the Service layout', () => {
+  const out = linker(core)('Bring the mantel.', deliveryPlan);
+  assert.equal(out, 'Bring the mantel.<br><br>------- Delivery Striven Links -------<br>' +
+    '<a href="' + ORDER_URL + '">Sales Order #587350</a><br>' +
+    '<a href="' + TASK_URL + '">Delivery Task #20542 - SO#587350 - Jeannie WILSON - (416) 567-0112</a><br>' +
+    '------------------------------------');
+});
+
+test('Delivery: an old sectioned block is replaced once, with no duplicate block', () => {
+  const old = linker(coreBeforeLinkChange)('Bring the mantel.', deliveryPlan);
+  assert.match(old, /<br><br>Sales Order<br>/, 'fixture is the old layout');
+  const fn = linker(core);
+  const once = fn(old, deliveryPlan);
+  assert.notEqual(once, old);
+  assert.equal(once, fn('Bring the mantel.', deliveryPlan));
+  assert.equal(once.split('Delivery Striven Links').length, 2, 'exactly one block');
+  assert.equal(fn(once, deliveryPlan), once, 'second run changes nothing');
+});
+
+test('Delivery: old block written by Calendar as plain text lines is also detected', () => {
+  const ctx = load();
+  const h = '------- Delivery Striven Links -------';
+  assert.equal(ctx.tmv3_deliveryLegacyLinkLayout_('x\n' + h + '\n\nSales Order\nSO #587350\n\nDelivery Task\nT\n\n------', h), true);
+  assert.equal(ctx.tmv3_deliveryLegacyLinkLayout_('x\n' + h + '\nSales Order #587350\nT\n------', h), false);
+  assert.equal(ctx.tmv3_deliveryLegacyLinkLayout_('Sales Order\nno heading', h), false);
+  assert.equal(ctx.tmv3_deliveryLegacyLinkLayout_(h + '\nA\n------------\nSales Order', h), false, 'text after the block is ignored');
+});
+
+test('Service and Install links blocks are unchanged by the Delivery change', () => {
+  const before = linker(coreBeforeLinkChange), after = linker(core);
+  const plans = [
+    {vertical:'Service', links:[{key:'ORDER', label:'Work Order – 1234', url:ORDER_URL},
+      {key:'TASK', label:'FP1 Task #300 – SO#1234 - A Person', url:TASK_URL}]},
+    {vertical:'Install', links:[{key:'TASK', label:'Install Task #301 – SO#5 - B Person', url:TASK_URL}]},
+    {vertical:'Install', links:[{key:'TASK', label:'Install Task #301 – SO#5 - B Person', url:TASK_URL},
+      {key:'PREINSPECTION_TASK', label:'Task #302 – B Person', url:ORDER_URL}]}
+  ];
+  ['', 'Notes here.', 'Notes<br><br>------- Striven Links -------<br>old<br>------'].forEach(desc => plans.forEach(plan => {
+    const a = after(desc, plan);
+    assert.equal(a, before(desc, plan), plan.vertical + ' / ' + JSON.stringify(desc));
+    assert.equal(after(a, plan), before(a, plan));
+  }));
+});

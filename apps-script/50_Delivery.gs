@@ -684,3 +684,27 @@ function tmv3_deliveryReleaseHeldCreate(eventId) {
     lock.releaseLock();
   }
 }
+
+/**
+ * True when the Delivery link block after `heading` still uses the retired sectioned layout:
+ * a "Sales Order" or "Delivery Task" sub-heading line between the heading and the links.
+ * Works on HTML (<br>) and plain-text (newline) descriptions.
+ */
+function tmv3_deliveryLegacyLinkLayout_(description, heading) {
+  const raw = String(description || '');
+  const at = raw.indexOf(String(heading || ''));
+  if (!heading || at < 0) return false;
+  const after = raw.slice(at + heading.length)
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div)>/gi, '\n')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;| /gi, ' ');
+  const lines = after.split(/\r?\n/).map(function(line) { return line.trim(); });
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line) continue;
+    if (/^-{5,}$/.test(line)) return false;
+    if (/^(?:Sales Order|Delivery Task)$/i.test(line)) return true;
+  }
+  return false;
+}
