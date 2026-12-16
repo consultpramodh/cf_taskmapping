@@ -569,6 +569,17 @@ function tmv3_deliveryTidyTaskName_(name) {
  * Step 2-6 decision codes, and any held write state. Run from the editor with no argument to explain
  * every non-verified event in the last Delivery run, or pass one Event ID (or a list).
  */
+function tmv3_deliveryExplainPlans_(id) {
+  try {
+    return tmv3_step7FreshPlansForEvent_('Delivery', id).map(function(p) {
+      return {taskId:p.taskId, plan:p.plan, actions:p.actions, blocker:p.blocker || '',
+        actualTaskName:p.actualTaskName, desiredTaskName:p.desiredTaskName, taskNameBlocker:p.taskNameBlocker || ''};
+    });
+  } catch (err) {
+    return {error:String(err && err.message || err)};
+  }
+}
+
 function tmv3_deliveryExplainEvents(eventIds) {
   let ids = eventIds ? [].concat(eventIds) : [];
   if (!ids.length) {
@@ -595,7 +606,9 @@ function tmv3_deliveryExplainEvents(eventIds) {
         orderNumber:record.orderNumber, orderParse:{source:parse.source, ambiguous:parse.ambiguous, candidates:parse.candidates},
         existingOrderId:record.existingOrderId || '', calendarCustomerName:record.calendarCustomerName,
         step2:step(s2, 'step2'), step3:step(s3, 'step3'), step4:step(s4, 'step4'), step5:step(s5, 'step5'), step6:step(s6, 'step6'),
-        heldWrite:held ? {state:held.state, since:new Date(Number(held.at || 0)).toISOString(), plan:held.plan || '', error:held.error || ''} : null};
+        heldWrite:held ? {state:held.state, since:new Date(Number(held.at || 0)).toISOString(), plan:held.plan || '', error:held.error || ''} : null,
+        // What the next sweep would do (fresh read-only Task GET; nothing is written).
+        nextPlan:tmv3_deliveryExplainPlans_(id)};
     } catch (err) {
       return {eventId:id, error:String(err && err.message || err)};
     }
