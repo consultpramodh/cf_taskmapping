@@ -474,3 +474,47 @@ function tmv3_deliveryRecordViewFailure_(err) {
     props.setProperty(key, 'SENT');
   } catch (ignored) {}
 }
+
+// ---------------------------------------------------------------------------------------------
+// Diagnostics (read-only: no Striven, Calendar or Sheet writes)
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Explains why Delivery events were held or sent to REVIEW: the parsed Sales Order and name, the
+ * Step 2-6 decision codes, and any held write state. Run from the editor with no argument to explain
+ * every non-verified event in the last Delivery run, or pass one Event ID (or a list).
+ */
+function tmv3_deliveryExplainEvents(eventIds) {
+  let ids = eventIds ? [].concat(eventIds) : [];
+  if (!ids.length) {
+    const recent = JSON.parse(tmv3_statusNoteGet_('TMV3_VERTICAL_RESULT_Delivery') || 'null') || {};
+    ids = (recent.results || []).filter(function(r) {
+      return ['VERIFIED_CONVERGENCE', 'FULFILLED_NO_RECREATE', 'ALREADY_ALIGNED_READ_ONLY', 'SKIPPED_UNCHANGED']
+        .indexOf(r.status) < 0;
+    }).map(function(r) { return r.eventId; });
+  }
+  const props = PropertiesService.getScriptProperties();
+  const out = ids.map(function(id) {
+    try {
+      const record = tmv3_findFreshEventRecord_('Delivery', id);
+      const parse = tmv3_deliveryOrderNumberCandidates_(
+        tmv3_clean_(record.title) + ' ' + tmv3_clean_(record.descriptionClean));
+      const s2 = tmv3_step2CalendarRecords_([record]);
+      const s3 = tmv3_step3BusinessAnchorRecords_(s2, tmv3_step3AnchorIndex_());
+      const s4 = tmv3_step4IdentityRecords_(s3, tmv3_step4IdentityIndex_());
+      const s5 = tmv3_step5TaskRecords_(s4, tmv3_step5TaskIndex_());
+      const s6 = tmv3_step6DecisionRecords_(s5);
+      const step = function(r, k) { const d = (r && r[0] && r[0][k]) || {}; return {disposition:d.disposition, code:d.code, reason:d.reason}; };
+      const held = JSON.parse(props.getProperty('TMV3_VERTICAL_EVENT_' + tmv3_hash_('Delivery|' + id)) || 'null');
+      return {eventId:id, title:record.title, start:record.start,
+        orderNumber:record.orderNumber, orderParse:{source:parse.source, ambiguous:parse.ambiguous, candidates:parse.candidates},
+        existingOrderId:record.existingOrderId || '', calendarCustomerName:record.calendarCustomerName,
+        step2:step(s2, 'step2'), step3:step(s3, 'step3'), step4:step(s4, 'step4'), step5:step(s5, 'step5'), step6:step(s6, 'step6'),
+        heldWrite:held ? {state:held.state, since:new Date(Number(held.at || 0)).toISOString(), plan:held.plan || '', error:held.error || ''} : null};
+    } catch (err) {
+      return {eventId:id, error:String(err && err.message || err)};
+    }
+  });
+  Logger.log(JSON.stringify(out, null, 2));
+  return out;
+}
