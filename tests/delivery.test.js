@@ -35,6 +35,7 @@ function load(env) {
   const audits = [];
   const ctx = Object.assign({
     console,
+    Logger:{log() {}},
     TMV3_TIMEZONE:'America/Toronto',
     TMV3:{VERTICALS:{Delivery:{sheet:'Delivery', lookbackDays:0, lookaheadDays:365,
       calendarIds:['cal-1'], assignees:DELIVERY_ASSIGNEES}},
@@ -449,4 +450,49 @@ test('Install and Service Task names are unchanged from the live code', () => {
   for (const v of ['Install', 'Service'])
     for (const t of titles)
       assert.deepEqual(JSON.stringify(namer(core)(v, '587350', t)), JSON.stringify(namer(live)(v, '587350', t)), v + ': ' + t);
+});
+
+// ----------------------------------------------------------------------------------------------
+// Held-CREATE release
+// ----------------------------------------------------------------------------------------------
+const HELD = {state:'UNCERTAIN', at:1797300000000, plan:'CREATE_TASK',
+  error:'CREATE read-back did not converge to Step 7 NO_CHANGE; fresh plan is REVIEW_TASK_NAME_EVIDENCE.'};
+const GOOD_PLAN = {taskId:20531, disposition:'MATCH_EXISTING', plan:'PATCH_TASK_NAME', actions:['PATCH_TASK_NAME', 'VERIFY_CALENDAR_LINKS'],
+  blocker:'', customerCheck:'MATCH', orderCheck:'MATCH', actualTaskName:'SO#587267 - SO#583000 - Michelle Scarlett', desiredTaskName:'SO#587267 - Michelle Scarlett'};
+
+function releaseEnv(held, plans) {
+  const ctx = load({LockService:{getScriptLock:() => ({tryLock:() => true, releaseLock() {}})},
+    tmv3_hash_:s => 'h:' + s, tmv3_statusNoteGet_:() => null, tmv3_step7FreshPlansForEvent_:() => plans});
+  if (held) ctx.__props['TMV3_VERTICAL_EVENT_h:Delivery|ev1'] = JSON.stringify(held);
+  return ctx;
+}
+
+test('held CREATE is released when the created Task is matched', () => {
+  const ctx = releaseEnv(HELD, [GOOD_PLAN]);
+  const r = ctx.tmv3_deliveryReleaseHeldCreate('ev1')[0];
+  assert.equal(r.status, 'RELEASED');
+  assert.equal(ctx.__props['TMV3_VERTICAL_EVENT_h:Delivery|ev1'], undefined);
+  assert.equal(ctx.__audits[0][3], 'HELD_CREATE_RELEASED');
+  assert.equal(ctx.__audits[0][4], 'PASS');
+});
+
+test('held CREATE stays held when a create would happen again, or anything does not match', () => {
+  for (const bad of [
+    [Object.assign({}, GOOD_PLAN, {actions:['CREATE_TASK']})],
+    [Object.assign({}, GOOD_PLAN, {taskId:''})],
+    [Object.assign({}, GOOD_PLAN, {customerCheck:'MISMATCH'})],
+    [Object.assign({}, GOOD_PLAN, {blocker:'x'})],
+    [GOOD_PLAN, Object.assign({}, GOOD_PLAN, {taskId:20999})],
+    []
+  ]) {
+    const ctx = releaseEnv(HELD, bad);
+    assert.equal(ctx.tmv3_deliveryReleaseHeldCreate('ev1')[0].status, 'NOT_RELEASED_CHECKS_FAILED');
+    assert.ok(ctx.__props['TMV3_VERTICAL_EVENT_h:Delivery|ev1']);
+  }
+});
+
+test('other kinds of hold are never released', () => {
+  const ctx = releaseEnv(Object.assign({}, HELD, {error:'Fresh Location ownership mismatch'}), [GOOD_PLAN]);
+  assert.equal(ctx.tmv3_deliveryReleaseHeldCreate('ev1')[0].status, 'NOT_RELEASED_DIFFERENT_HOLD');
+  assert.equal(releaseEnv(null, [GOOD_PLAN]).tmv3_deliveryReleaseHeldCreate('ev1')[0].status, 'NOT_HELD');
 });

@@ -592,3 +592,57 @@ function tmv3_deliveryExplainEvents(eventIds) {
   Logger.log(JSON.stringify(out, null, 2));
   return out;
 }
+
+/**
+ * Releases a Delivery event held since a CREATE whose only failure was the old multiple-SO Task-name
+ * check ("CREATE read-back did not converge to Step 7 NO_CHANGE; fresh plan is REVIEW_TASK_NAME_EVIDENCE.").
+ * Run from the editor, with one Event ID or none (none = every held event in the last Delivery run).
+ * Releases only when a fresh read shows the Task was created: exactly one existing Task matched, Customer
+ * and Order match, no blocker, and no create/recreate action left. It writes nothing to Striven or
+ * Calendar; it only clears the hold so the next sweep re-plans the event (normally PATCH_TASK_NAME).
+ */
+function tmv3_deliveryReleaseHeldCreate(eventId) {
+  const HELD_ERROR = /^CREATE read-back did not converge to Step 7 NO_CHANGE; fresh plan is REVIEW_TASK_NAME_EVIDENCE\.$/;
+  const FORBIDDEN = ['CREATE_TASK', 'RECREATE_TASK', 'CREATE_LOCATION'];
+  let ids = eventId ? [].concat(eventId) : [];
+  if (!ids.length) {
+    const recent = JSON.parse(tmv3_statusNoteGet_('TMV3_VERTICAL_RESULT_Delivery') || 'null') || {};
+    ids = (recent.results || []).filter(function(r) { return r.status === 'UNCERTAIN_RECONCILIATION_REQUIRED'; })
+      .map(function(r) { return r.eventId; });
+  }
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(30000)) return {status:'LOCK_BUSY_TRY_AGAIN'};
+  try {
+    const props = PropertiesService.getScriptProperties();
+    const out = ids.map(function(id) {
+      try {
+        const key = 'TMV3_VERTICAL_EVENT_' + tmv3_hash_('Delivery|' + id);
+        const held = JSON.parse(props.getProperty(key) || 'null');
+        if (!held) return {eventId:id, status:'NOT_HELD'};
+        if (held.state !== 'UNCERTAIN' || held.plan !== 'CREATE_TASK' || !HELD_ERROR.test(held.error || ''))
+          return {eventId:id, status:'NOT_RELEASED_DIFFERENT_HOLD', held:held};
+        const plans = tmv3_step7FreshPlansForEvent_('Delivery', id);
+        const summary = plans.map(function(p) {
+          return {taskId:p.taskId, disposition:p.disposition, plan:p.plan, actions:p.actions, blocker:p.blocker || '',
+            customerCheck:p.customerCheck, orderCheck:p.orderCheck, actualTaskName:p.actualTaskName, desiredTaskName:p.desiredTaskName,
+            taskNameBlocker:p.taskNameBlocker || ''};
+        });
+        const p = plans[0];
+        const ok = plans.length === 1 && !!p.taskId && p.disposition === 'MATCH_EXISTING' && !tmv3_clean_(p.blocker) &&
+          p.customerCheck === 'MATCH' && p.orderCheck === 'MATCH' &&
+          !(p.actions || []).some(function(a) { return FORBIDDEN.indexOf(a) >= 0; });
+        if (!ok) return {eventId:id, status:'NOT_RELEASED_CHECKS_FAILED', held:held, plans:summary};
+        props.deleteProperty(key);
+        tmv3_audit_('Delivery', id, p.taskId, 'HELD_CREATE_RELEASED', 'PASS',
+          JSON.stringify({heldSince:new Date(Number(held.at || 0)).toISOString(), heldError:held.error, nextPlan:summary[0]}));
+        return {eventId:id, status:'RELEASED', taskId:p.taskId, nextPlan:summary[0]};
+      } catch (err) {
+        return {eventId:id, status:'ERROR', error:String(err && err.message || err)};
+      }
+    });
+    Logger.log(JSON.stringify(out, null, 2));
+    return out;
+  } finally {
+    lock.releaseLock();
+  }
+}
