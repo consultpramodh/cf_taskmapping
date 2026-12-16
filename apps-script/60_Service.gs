@@ -295,6 +295,87 @@ function tmv3_extractServiceFireplaceNumber_(taskName) {
   return 0;
 }
 
+/**
+ * Open Service Tasks on one Work Order that form a valid multi-fireplace set:
+ * two or more applicable OPEN Tasks, each carrying its own unique FP#n.
+ * Same rule as Step 5's MATCHED_MULTI. Returns [{task, fireplaceNumber}]
+ * sorted by FP#, or [] when the Order has no such set. Reads the cache only.
+ */
+function tmv3_serviceFireplaceTaskSet_(refs, orderId) {
+  const id = tmv3_clean_(orderId);
+  if (!id || !refs || !refs.tasksByOrder) return [];
+
+  const cfg = TMV3.VERTICALS.Service;
+  const items = (refs.tasksByOrder[id] || [])
+    .filter(function(task) {
+      return (
+        tmv3_taskFitsVertical_(task, 'Service', cfg) &&
+        tmv3_taskIsOpen_(task['Status'])
+      );
+    })
+    .map(function(task) {
+      return {
+        task: task,
+        fireplaceNumber: tmv3_extractServiceFireplaceNumber_(task['Name'])
+      };
+    });
+
+  if (items.length < 2) return [];
+  if (items.some(function(item) { return !(item.fireplaceNumber > 0); })) return [];
+
+  const numbers = tmv3_unique_(items.map(function(item) {
+    return String(item.fireplaceNumber);
+  }));
+  if (numbers.length !== items.length) return [];
+
+  return items.sort(function(a, b) {
+    return a.fireplaceNumber - b.fireplaceNumber;
+  });
+}
+
+/**
+ * Calendar link records for one Service Step 7 execution.
+ *
+ * Each Step 7 execution carries exactly one Task. On a multi-fireplace Work
+ * Order (FP#1, FP#2, ...) the Calendar link block must still list every
+ * fireplace Task: the block is rewritten whole, so a one-Task plan erased the
+ * sibling FP# links whenever the block was rebuilt (for example after the
+ * 2026-12-14 Task renames changed every link label).
+ *
+ * The executing Task keeps its fresh record; siblings come from the Task
+ * cache and are links only (no Task writes). Anything other than a valid
+ * FP# set that contains the executing Task leaves the records unchanged.
+ */
+function tmv3_serviceFireplaceLinkRecords_(records, refs) {
+  const list = Array.isArray(records) ? records : [records];
+  const current = list[0] || {};
+  const currentId = tmv3_clean_(current.taskId);
+
+  if (list.length !== 1 || !currentId) return list;
+
+  const set = tmv3_serviceFireplaceTaskSet_(refs, current.orderId);
+  const includesCurrent = set.some(function(item) {
+    return tmv3_clean_(item.task['Task ID']) === currentId;
+  });
+
+  if (!includesCurrent) return list;
+
+  return set.map(function(item) {
+    const taskId = tmv3_clean_(item.task['Task ID']);
+    if (taskId === currentId) return current;
+
+    return {
+      taskId: Number(taskId),
+      task: tmv3_clean_(item.task['Name']),
+      order: current.order,
+      orderId: current.orderId,
+      customerId: current.customerId,
+      locationId: current.locationId,
+      status: 'READY'
+    };
+  });
+}
+
 // Original: 50_Verticals; Function: tmv3_servicePolicy
 function tmv3_servicePolicy() {
   return {

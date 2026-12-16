@@ -9686,6 +9686,25 @@ function tmv3_step5ResolveStandardTask_(record, refs) {
     }
 
     if (linked) candidates = [linked];
+
+    // tmv3_extractLinks_ reads only the FIRST Task link, so a multi-fireplace
+    // event linked to FP#1 used to resolve to FP#1 alone. When the linked Task
+    // is one of the Work Order's FP#n set, resolve the whole set so every
+    // fireplace Task is reconciled and linked (MATCHED_MULTI below).
+    if (
+      linked &&
+      record.vertical === 'Service' &&
+      orderId &&
+      tmv3_clean_(linked['Order ID']) === orderId
+    ) {
+      const fireplaceSet = tmv3_serviceFireplaceTaskSet_(refs, orderId);
+      if (fireplaceSet.some(function(item) {
+        return tmv3_clean_(item.task['Task ID']) === linkedId;
+      })) {
+        candidates = fireplaceSet.map(function(item) { return item.task; });
+        evidence.push('CALENDAR_TASK_LINK_SERVICE_FIREPLACE_SET');
+      }
+    }
   }
 
   if (!candidates.length && orderId) {
@@ -15856,13 +15875,19 @@ function tmv3_operationWriteCalendarLinks_(bundle, scope) {
     eventRecord,
     scope
   );
-  const records = (bundle.records || [bundle.resolved]).map(function(record) {
+  let records = (bundle.records || [bundle.resolved]).map(function(record) {
     return Object.assign({}, record || {});
   });
 
   records.forEach(function(record) {
     tmv3_assertResolvedRecordWritable_(record, { requireTask: true });
   });
+
+  // Multi-fireplace Work Orders: keep every FP#n Task link in the block,
+  // not only the Task this execution carries.
+  if (eventRecord.vertical === 'Service') {
+    records = tmv3_serviceFireplaceLinkRecords_(records, bundle.refs);
+  }
 
   if (
     eventRecord.vertical === 'PreInspection' &&
