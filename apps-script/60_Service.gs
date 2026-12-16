@@ -421,3 +421,78 @@ function tmv3_serviceCheck1700() { return tmv3_standardVerticalSlot_('Service','
 
 // Original: 60_Automation; Function: tmv3_serviceSweepContinue
 function tmv3_serviceSweepContinue(){return {status:'RETIRED_OUTSIDE_STANDARD_SLOTS',writes:0};}
+/**
+ * READ-ONLY. Lists upcoming Service Calendar events (next 60 days) whose Work Order has a
+ * multi-fireplace Task set (FP#1, FP#2, ...) but whose Calendar description does not link
+ * every fireplace Task. Uses the Calendars and the cached Striven sheets only: no Striven
+ * API calls, no Calendar or Striven writes. Run it from the editor and read the log.
+ */
+function tmv3_findServiceEventsMissingFpLinks() {
+  const cfg = TMV3.VERTICALS.Service;
+  const refs = tmv3_referenceIndex_();
+  const start = new Date(); start.setHours(0, 0, 0, 0);
+  const end = new Date(start.getTime() + 60 * 24 * 3600000);
+  const seen = {}, out = [];
+
+  tmv3_verticalCalendars_('Service', cfg).forEach(function(calCfg) {
+    const calendar = CalendarApp.getCalendarById(calCfg.calendarId);
+    if (!calendar) return;
+    calendar.getEvents(start, end).forEach(function(event) {
+      const id = tmv3_clean_(event.getId());
+      if (!id || seen[id]) return;
+      seen[id] = true;
+
+      const description = String(event.getDescription() || '');
+      const links = tmv3_extractLinks_(description);
+      const orderNumber = tmv3_extractLegacyServiceOrderNumber_(event.getTitle() + ' ' + description);
+      const order = links.orderId && refs.orderById[links.orderId]
+        ? refs.orderById[links.orderId]
+        : ((refs.ordersByNumber[orderNumber] || []).length === 1 ? refs.ordersByNumber[orderNumber][0] : null);
+      if (!order) return;
+
+      const set = tmv3_serviceFireplaceTaskSet_(refs, order['Order ID']);
+      if (!set.length) return;
+
+      const missing = set.filter(function(item) {
+        return description.indexOf('TaskID=' + tmv3_clean_(item.task['Task ID'])) < 0;
+      });
+      if (!missing.length) return;
+
+      out.push({
+        eventId: id,
+        start: event.getStartTime().toISOString(),
+        title: event.getTitle(),
+        calendar: calCfg.technician,
+        workOrder: tmv3_clean_(order['Order Number'] || orderNumber),
+        fireplaceTasks: set.map(function(i) { return 'FP#' + i.fireplaceNumber + ' Task ' + i.task['Task ID']; }),
+        missingLinks: missing.map(function(i) { return 'FP#' + i.fireplaceNumber + ' Task ' + i.task['Task ID']; })
+      });
+    });
+  });
+
+  out.sort(function(a, b) { return a.start < b.start ? -1 : 1; });
+  Logger.log(out.length + ' Service event(s) missing fireplace Task links.');
+  out.forEach(function(row) { Logger.log(JSON.stringify(row)); });
+  return out;
+}
+
+/** READ-ONLY. How many Tasks the given Service event resolves to now (expect one per FP#). */
+function tmv3_checkServiceFpEvent(eventId) {
+  eventId = eventId || tmv3_findServiceEventsMissingFpLinks().map(function(r) { return r.eventId; })[0];
+  if (!eventId) { Logger.log('No Service event is missing fireplace Task links.'); return []; }
+  const plans = tmv3_step7FreshPlansForEvent_('Service', eventId);
+  const out = plans.map(function(p) {
+    return {taskId: p.taskId, plan: p.plan, disposition: p.disposition, blocker: p.blocker};
+  });
+  Logger.log('Event ' + eventId + ': ' + JSON.stringify(out));
+  return out;
+}
+
+/** WRITES. Runs the Service automation for one event only (defaults to the first event found above). */
+function tmv3_fixServiceFpEvent(eventId) {
+  eventId = eventId || tmv3_findServiceEventsMissingFpLinks().map(function(r) { return r.eventId; })[0];
+  if (!eventId) { Logger.log('No Service event is missing fireplace Task links.'); return null; }
+  const r = tmv3_verticalProductionCycle_('Service', {eventIds: [eventId]});
+  Logger.log('Event ' + eventId + ': ' + JSON.stringify(r));
+  return r;
+}
