@@ -5085,10 +5085,13 @@ function tmv3_verticalClickableDescription_(description,plan) {
     }
     return !/^TASK/.test(link.key)||label.indexOf(link.label.replace(/^.*?Task #\d+\s*[–-]\s*/,''))>=0;
   });
-  if(correct)return raw;
+  // Delivery now uses the shared Service-style block (operator 2026-12-16). A block still in the
+  // old sectioned layout ("Sales Order" / "Delivery Task" sub-headings) is rebuilt once.
+  if(correct && !(plan.vertical==='Delivery' && typeof tmv3_deliveryLegacyLinkLayout_==='function' && tmv3_deliveryLegacyLinkLayout_(raw,heading)))return raw;
   let authored=tmv3_stripManagedLinkBlocks_(raw);const esc=tmv3_calendarHtmlEscape_;
   // Install: drop trailing breaks so the block is always separated by exactly one blank line.
-  if(plan.vertical==='Install')authored=authored.replace(/(?:\s*<br\s*\/?>)+\s*$/i,'');
+  // Delivery does the same, so replacing its old sectioned block leaves no extra blank lines.
+  if(plan.vertical==='Install'||plan.vertical==='Delivery')authored=authored.replace(/(?:\s*<br\s*\/?>)+\s*$/i,'');
   const anchor=function(link,label){return '<a href="'+esc(link.url)+'">'+esc(label||link.label)+'</a>';};
   const tasks=links.filter(function(l){return /^TASK/.test(l.key);});
   const order=links.filter(function(l){return l.key==='ORDER';})[0];
@@ -5098,7 +5101,6 @@ function tmv3_verticalClickableDescription_(description,plan) {
   if(plan.vertical==='Install')block=heading+'<br><br>'+taskLines.join('<br>')+
     (preTask?'<br><br>'+rules.presentation.preInspectionLinkHeading+'<br><br>'+anchor(preTask,preTask.label.replace(/^(.*?Task #\d+)\s*–\s*/,'$1 - '))+tmv3_installPreInspectionNotesHtml_(preTask):'')+
     '<br><br>------------------------------------';
-  else if(plan.vertical==='Delivery')block=heading+'<br><br>'+rules.presentation.orderSection+'<br>'+(order?anchor(order,order.label.replace(/^Sales Order\s*[–-]\s*/,'SO #')):'')+'<br><br>'+rules.presentation.taskSection+'<br>'+taskLines.join('<br>')+'<br><br>------------------------------------';
   else block=heading+'<br>'+(order?anchor(order,order.label.replace(/\s*[–-]\s*/,' #'))+'<br>':'')+taskLines.join('<br>')+'<br>------------------------------------';
   return (authored?authored+'<br><br>':'')+block;
 }
@@ -5411,6 +5413,22 @@ function tmv3_step3ResolveOrderAnchor_(record, refs) {
       anchor,
       evidence
     );
+  }
+
+  // Delivery audit 2026-12-16 (50_Delivery.gs): the title's Sales Order must agree with an order
+  // already linked on the event, and a parsed Sales Order's Customer must match the title's name.
+  // The REVIEW codes are not in tmv3_step4AnchorPendingIdentityAllowed_, so nothing is written.
+  if (record.vertical === 'Delivery' && typeof tmv3_deliveryAnchorReview_ === 'function') {
+    const deliveryReview = tmv3_deliveryAnchorReview_(record, order, customer);
+    if (deliveryReview) {
+      return tmv3_step3Decision_(
+        'REVIEW',
+        deliveryReview.code,
+        deliveryReview.reason,
+        anchor,
+        evidence.concat(deliveryReview.evidence || [])
+      );
+    }
   }
 
   return tmv3_step3Decision_(
@@ -11730,7 +11748,9 @@ function tmv3_step7TitleState_(record, actualTaskName, taskStatus, historical) {
       desiredTask.status === 'BLOCKED'
         ? (desiredTask.reason || '')
         : '',
+    // Delivery never changes the Calendar title, only the Task Name (operator 2026-12-16).
     calendarActionRequired:
+      !(record && record.vertical === 'Delivery') &&
       openTask &&
       desiredCalendar.status === 'READY' &&
       calendarCheck === 'MISMATCH',
@@ -12124,7 +12144,9 @@ function tmv3_step7CreatePlan_(
       desiredTask.status === 'BLOCKED'
         ? (desiredTask.reason || '')
         : '',
+    // Delivery never changes the Calendar title, only the Task Name (operator 2026-12-16).
     calendarActionRequired:
+      !(record && record.vertical === 'Delivery') &&
       desiredCalendar.status === 'READY' &&
       tmv3_clean_(record && record.title) !==
         tmv3_clean_(desiredCalendar.value),
@@ -13413,7 +13435,14 @@ function tmv3_desiredTaskName_(record, options) {
 
   if(record.vertical!=='PreInspection') {
     if(!/^\d+$/.test(String(context.orderNumber||'')))return {status:'BLOCKED',value:'',reason:'Verified Sales Order number required for standard Task naming.'};
-    const source=tmv3_clean_(options.sourceTaskTitle);
+    let source=tmv3_clean_(options.sourceTaskTitle);
+    // Delivery audit 2026-12-16 (50_Delivery.gs): drop extra SO numbers that are no longer Approved
+    // when the verified Sales Order is one of them; anything else still goes to REVIEW.
+    if(record.vertical==='Delivery' && typeof tmv3_deliveryPrepareTaskNameSource_==='function') {
+      const prepared=tmv3_deliveryPrepareTaskNameSource_(source,context.orderNumber,null,context.customerName);
+      if(prepared.status!=='READY')return {status:'BLOCKED',value:'',reason:prepared.reason};
+      source=prepared.source;
+    }
     const numbers=[];let match;const pattern=/\bSO\s*#?\s*(\d{4,9})\b/gi;
     while((match=pattern.exec(source))!==null)if(numbers.indexOf(match[1])<0)numbers.push(match[1]);
     if(numbers.length>1)return {status:'BLOCKED',value:'',reason:'Existing Task title carries multiple SO numbers; review before renaming.'};
@@ -13429,6 +13458,7 @@ function tmv3_desiredTaskName_(record, options) {
       const level=source.match(/^(Level\s+\d+)\s*-\s*(.*)$/i);
       standard=level ? level[1]+' - SO#'+context.orderNumber+' - '+level[2] : 'SO#'+context.orderNumber+' - '+source;
     } else standard='SO#'+context.orderNumber+' - '+context.customerName+' - '+context.phone;
+    if(record.vertical==='Delivery' && typeof tmv3_deliveryTidyTaskName_==='function')standard=tmv3_deliveryTidyTaskName_(standard);
     const fireplaceNumber=Number(record.serviceFireplaceNumber||0);
     if(record.vertical==='Service' && fireplaceNumber>0 && !new RegExp('\\bFP#'+fireplaceNumber+'\\b','i').test(standard))standard+=' - FP#'+fireplaceNumber;
     return {status:'READY',value:standard,reason:'',source:'VERIFIED_ORDER_PRESERVE_EXISTING_STANDARD_TASK_NAME'};
