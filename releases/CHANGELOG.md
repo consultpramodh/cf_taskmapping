@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Service: restore the fireplace-link fix in 10_Shared_Core.gs on top of the Dec 16 Delivery update (2026-12-18)
+
+Live capture 2026-12-16T19:55Z showed the new `60_Service.gs` deployed but a `10_Shared_Core.gs` that came
+from the Delivery audit, built on the older file. It had none of the Service changes: Step 5 FP set resolution,
+`tmv3_serviceFireplaceLinkRecords_` in `tmv3_operationWriteCalendarLinks_`, the multi-task time guard, and the
+repair pass in the Service sweep. So every Service write kept rebuilding the link block with one Task, and the
+repair chain could not succeed. Still FP#1-only on 2026-12-18: Kanga (587309), Thomas (586705), Claux (587404),
+Gedalof (587188, rewritten 2026-12-18). This file is live `10_Shared_Core.gs` with the Service patch re-applied
+cleanly; `50_Delivery.gs` and `95_PI_Operator_Tests.gs` are taken from live unchanged.
+
 ### Service: the fireplace-link repair attempts every eligible event (2026-12-16)
 
 One Apps Script run stops at 6 minutes and one event takes ~1.5-3 minutes, so the repair now runs as a chain:

@@ -1256,3 +1256,5 @@ function tmv3_probePreInspectionFulton() {
   console.log('pending events: ' + props.getProperty('TMV3_PI_PENDING_EVENTS'));
   console.log('sweep state: ' + props.getProperty('TMV3_PI_SWEEP_STATE'));
 }
+
+
