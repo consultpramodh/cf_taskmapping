@@ -4,13 +4,15 @@
 // exactly the way the scheduled runs do and respects their write gates and API budget.
 //
 // Apps Script stops a run at 6 minutes and one workflow's sweep can take up to 4, so this
-// runs one workflow at a time and stops before the limit. Run it again and it carries on
-// from the next workflow. It logs "ALL_DONE" when all four have run since you started.
+// runs one workflow at a time and stops before the limit. A workflow whose sweep could not
+// finish (events still pending) is run again next time, until it finishes or stops making
+// progress; then the next workflow starts. It logs "ALL_DONE" when all four are through.
 //
 // To start over from Pre-Inspection, run tmv3_runAllVerticalsNow_reset().
 
 const TMV3_RUN_ALL_ORDER = ['PreInspection', 'Install', 'Delivery', 'Service'];
 const TMV3_RUN_ALL_KEY = 'TMV3_RUN_ALL_NEXT_INDEX';
+const TMV3_RUN_ALL_PENDING_KEY = 'TMV3_RUN_ALL_LAST_PENDING';
 // Start another workflow only if at least this much of the 6 minutes is left (ms).
 const TMV3_RUN_ALL_MIN_REMAINING_MS = 250000;
 const TMV3_RUN_ALL_LIMIT_MS = 360000;
@@ -35,16 +37,26 @@ function tmv3_runAllVerticalsNow() {
     } catch (err) {
       result = { status: 'ERROR', error: String(err && err.message || err).slice(0, 400) };
     }
+    const pending = Number(result && (result.pending !== undefined ? result.pending
+      : (result.sweep && result.sweep.remaining)) || 0);
+    const before = props.getProperty(TMV3_RUN_ALL_PENDING_KEY);
+    // Stay on this workflow while its sweep has events left and the last run got further.
+    const repeat = pending > 0 && (before === null || pending < Number(before));
     ran.push({
       vertical: vertical,
       status: result && result.status,
       writes: result && result.writes,
-      pending: result && (result.pending !== undefined ? result.pending
-        : (result.sweep && result.sweep.remaining)),
+      pending: pending,
       error: result && result.error,
       seconds: Math.round((Date.now() - began) / 1000),
+      next: repeat ? 'SAME_WORKFLOW_AGAIN' : 'NEXT_WORKFLOW',
     });
-    index += 1;
+    if (repeat) {
+      props.setProperty(TMV3_RUN_ALL_PENDING_KEY, String(pending));
+    } else {
+      props.deleteProperty(TMV3_RUN_ALL_PENDING_KEY);
+      index += 1;
+    }
     // Save progress after each workflow, so a timeout never repeats finished work.
     props.setProperty(TMV3_RUN_ALL_KEY, String(index));
   }
@@ -61,6 +73,16 @@ function tmv3_runAllVerticalsNow() {
 }
 
 function tmv3_runAllVerticalsNow_reset() {
-  PropertiesService.getScriptProperties().deleteProperty(TMV3_RUN_ALL_KEY);
+  const props = PropertiesService.getScriptProperties();
+  props.deleteProperty(TMV3_RUN_ALL_KEY);
+  props.deleteProperty(TMV3_RUN_ALL_PENDING_KEY);
   Logger.log('Reset: the next run starts from PreInspection.');
+}
+
+// Point the next run at one workflow, e.g. to go back and finish Install.
+function tmv3_runAllVerticalsNow_resumeInstall() {
+  const props = PropertiesService.getScriptProperties();
+  props.setProperty(TMV3_RUN_ALL_KEY, String(TMV3_RUN_ALL_ORDER.indexOf('Install')));
+  props.deleteProperty(TMV3_RUN_ALL_PENDING_KEY);
+  Logger.log('The next run starts from Install.');
 }
