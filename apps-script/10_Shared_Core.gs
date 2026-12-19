@@ -9704,6 +9704,25 @@ function tmv3_step5ResolveStandardTask_(record, refs) {
     }
 
     if (linked) candidates = [linked];
+
+    // tmv3_extractLinks_ reads only the FIRST Task link, so a multi-fireplace
+    // event linked to FP#1 used to resolve to FP#1 alone. When the linked Task
+    // is one of the Work Order's FP#n set, resolve the whole set so every
+    // fireplace Task is reconciled and linked (MATCHED_MULTI below).
+    if (
+      linked &&
+      record.vertical === 'Service' &&
+      orderId &&
+      tmv3_clean_(linked['Order ID']) === orderId
+    ) {
+      const fireplaceSet = tmv3_serviceFireplaceTaskSet_(refs, orderId);
+      if (fireplaceSet.some(function(item) {
+        return tmv3_clean_(item.task['Task ID']) === linkedId;
+      })) {
+        candidates = fireplaceSet.map(function(item) { return item.task; });
+        evidence.push('CALENDAR_TASK_LINK_SERVICE_FIREPLACE_SET');
+      }
+    }
   }
 
   if (!candidates.length && orderId) {
@@ -15886,13 +15905,19 @@ function tmv3_operationWriteCalendarLinks_(bundle, scope) {
     eventRecord,
     scope
   );
-  const records = (bundle.records || [bundle.resolved]).map(function(record) {
+  let records = (bundle.records || [bundle.resolved]).map(function(record) {
     return Object.assign({}, record || {});
   });
 
   records.forEach(function(record) {
     tmv3_assertResolvedRecordWritable_(record, { requireTask: true });
   });
+
+  // Multi-fireplace Work Orders: keep every FP#n Task link in the block,
+  // not only the Task this execution carries.
+  if (eventRecord.vertical === 'Service') {
+    records = tmv3_serviceFireplaceLinkRecords_(records, bundle.refs);
+  }
 
   if (
     eventRecord.vertical === 'PreInspection' &&
@@ -20884,6 +20909,10 @@ function tmv3_verticalEnrichEvidence_(vertical, record, plans) {
   return {status:'EVIDENCE_REFRESHED',orderId:id,orderStatus:proof.status,contactVerified:!!proof.contactId,locationMatches:locations.length};
 }
 
+// Multi-fireplace Service events: start another Task execution only while this much of the run is left.
+const TMV3_VERTICAL_MULTI_TASK_START_LIMIT_MS = 150000;
+const TMV3_VERTICAL_MULTI_TASK_MIN_REMAINING_MS = 150000;
+
 function tmv3_verticalProductionCycle_(vertical, options) {
   options=options || {};
   const weekScope=tmv3_verticalRepairScope_(vertical,options);
@@ -21007,8 +21036,29 @@ function tmv3_verticalProductionCycle_(vertical, options) {
         if(options.forceLinkFormat && plans.some(function(p){return !p.taskId||(p.actions||[]).some(function(a){return a!=='VERIFY_CALENDAR_LINKS';});})){result.results.push({eventId:id,status:'REVIEW',error:'LINK_FORMAT_ONLY_OTHER_CHANGES_REQUIRE_SEPARATE_REPAIR'});continue;}
         const taskIds=[];
         if(plans.some(function(p){const duplicate=p.taskId && taskIds.indexOf(String(p.taskId))>=0;if(p.taskId)taskIds.push(String(p.taskId));return duplicate;})) throw new Error('DUPLICATE_TASK_CONTRACTS');
-        const executions=[];
+        const executions=[];let multiStoppedAt=-1,linkedDescription=null;
         for(let j=0;j<plans.length;j++) {
+          // Multi-fireplace Service events: every Task execution re-plans and reads back the whole event
+          // (~1-2.5 min each), so a 5-fireplace event could outrun Apps Script's 6 minutes mid-write and
+          // be held as uncertain. The first execution already writes and verifies every FP# link.
+          if(j>0 && vertical==='Service') {
+            const initial=plans[j];
+            // A sibling whose fresh plan (fresh Task read above) is NO_CHANGE and whose link is in the
+            // Calendar has nothing to execute: record it as verified by plan and move on.
+            if(initial.taskId && initial.plan==='NO_CHANGE' &&
+                (initial.actions||[]).every(function(a){return a==='VERIFY_CALENDAR_LINKS';})) {
+              if(linkedDescription===null)linkedDescription=String(tmv3_findFreshEventRecord_(vertical,id).rawDescription||'');
+              if(linkedDescription.indexOf('TaskID='+tmv3_clean_(initial.taskId))>=0) {
+                executions.push({taskId:initial.taskId,status:'NO_CHANGE_LINK_PRESENT',actions:[],planVerified:true,readbackVerified:false});
+                continue;
+              }
+            }
+            // Not enough time for another full execution: stop cleanly between Tasks (no write in flight).
+            if(Date.now()-now>TMV3_VERTICAL_MULTI_TASK_START_LIMIT_MS ||
+                options.deadline && options.deadline-Date.now()<TMV3_VERTICAL_MULTI_TASK_MIN_REMAINING_MS) {
+              multiStoppedAt=j;break;
+            }
+          }
           const plan=j ? tmv3_step7FreshExecutionContract_(vertical,id,plans[j].taskId) : plans[j];
           if(plan.blocker)throw new Error('FRESH_SIBLING_CONTRACT_BLOCKED');
           if(vertical==='Service' && (plan.actions||[]).some(function(a){return /CREATE|RECREATE/.test(a);})) throw new Error('SERVICE_TASK_CREATION_OWNED_BY_STRIVEN');
@@ -21021,6 +21071,15 @@ function tmv3_verticalProductionCycle_(vertical, options) {
             if(['VERIFIED_CONVERGENCE','CREATED_VERIFIED_AND_CONVERGED'].indexOf(execution.status)<0) throw new Error('VERTICAL_CONVERGENCE_NOT_VERIFIED:'+execution.status);
             executions.push({taskId:execution.taskId||plan.taskId,status:execution.status,actions:plan.actions,readbackVerified:true});
           }finally{delete tmv3_verticalProductionCycle_.context;}
+        }
+        if(multiStoppedAt>=0) {
+          // Every started execution converged; the remaining fireplace Tasks continue next run.
+          props.deleteProperty(key);
+          result.writes+=noTaskActions?0:1;
+          result.results.push({eventId:id,status:'MULTI_TASK_CONTINUATION',executions:executions,
+            remainingTaskIds:plans.slice(multiStoppedAt).map(function(p){return p.taskId;})});
+          tmv3_audit_(vertical,id,'','VERTICAL_AUTO','PARTIAL',JSON.stringify(result.results[result.results.length-1]));
+          continue;
         }
         // Verified: nothing left to hold. The TM Audit sheet keeps the history.
         props.deleteProperty(key);
@@ -21316,6 +21375,12 @@ function tmv3_runFullVerticalSweep_(vertical, options) {
   options = options || {};
   const followOn = !!TMV3_VERTICAL_FOLLOW_ON[vertical];
   const began=Date.now();const deadline=began+TMV3_VERTICAL_SWEEP_RUN_MS;
+  // Service: add missing fireplace Task links (FP#1, FP#2, ...) before the sweep (60_Service.gs).
+  let fpLinkRepair=null;
+  if(vertical==='Service' && typeof tmv3_serviceFpLinkRepairPass_==='function') {
+    try { fpLinkRepair=tmv3_serviceFpLinkRepairPass_({fromSweep:true,startBy:began+30000,deadline:deadline}); }
+    catch(err) { fpLinkRepair={status:'ATTENTION',error:String(err && err.message || err).slice(0,200)}; }
+  }
   let result=tmv3_verticalProductionCycle_(vertical,{deadline:deadline});
   // Another workflow holds the script lock: keep asking for up to 2 minutes instead of giving up.
   // Every workflow waits (operator 2026-11-18: one run per slot, so a LOCK_BUSY slot would do nothing).
@@ -21351,6 +21416,7 @@ function tmv3_runFullVerticalSweep_(vertical, options) {
   PropertiesService.getScriptProperties().setProperty('TMV3_SHEET_REFRESH_PENDING','true');
   result.sheetRefresh={status:'DEFERRED_TO_NEXT_STANDARD_SLOT'};
   if(vertical==='Install' && result.sweep && result.sweep.complete)result.sheetRefresh=tmv3_installSchedulePublication_();
+  if(fpLinkRepair){result.fpLinkRepair=fpLinkRepair;result.writes=Number(result.writes||0)+Number(fpLinkRepair.writes||0);}
   Logger.log(JSON.stringify(result));return result;
 }
 
