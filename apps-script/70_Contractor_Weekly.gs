@@ -1481,7 +1481,7 @@ function cwcDescriptionHtml_(points, meta) {
   if (notes.length) html.push('<p><b>Notes</b></p>' + list(notes));
   if (message.length) html.push('<p><b>' + (work.length ? 'Email message' : 'Contractor\'s notes') + '</b></p>' + list(message));
   if (details.length) html.push('<p>' + details.map(d => '<b>' + esc(d[0]) + ':</b> ' + esc(d[1])).join('<br>') + '</p>');
-  if (meta.contractor || meta.date) html.push('<p><i>From ' + esc(meta.contractor || 'contractor') + '\'s email' + (meta.date ? ' of ' + esc(meta.date) : '') + ' (added by Contractor automation)</i></p>');
+  if (meta.contractor || meta.date) html.push('<p><i>From ' + esc(meta.contractor ? meta.contractor + "'s" : "the contractor's") + ' email' + (meta.date ? ' of ' + esc(meta.date) : '') + " (added by Pramodh's Contractor automation)</i></p>");
   return (work.length || notes.length || message.length || warnings.length) ? html.join('\n') : (html.length > 1 ? html.join('\n') : '');
 }
 
