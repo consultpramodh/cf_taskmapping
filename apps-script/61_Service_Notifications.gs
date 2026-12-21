@@ -1583,12 +1583,13 @@ function tmv3_sn_noticeName_(kind) {
 // WEB_APP_URL (or Script Property TMV3_SN_WEB_APP_URL). Opening a link only shows the page; the answer is
 // recorded when the customer presses the button, so mail scanners that open links cannot answer for them.
 
-/** Web app entry point. Only answers Service response links (?sn=...). */
+/** The project's only web app entry point: Service response links (?sn=...) and Pre-Inspection YES/NO links (?pi=confirm). */
 function doGet(e) {
   const p = (e && e.parameter) || {};
   try {
     if (p.ping) return HtmlService.createHtmlOutput('<p style="font-family:Arial,sans-serif;padding:24px;">Service response page is running.</p>');
     if (p.sn) return tmv3_serviceResponsePage_(p);
+    if (p.pi === 'confirm') return tmv3_piConfirmPage_(p);
     return HtmlService.createHtmlOutput('<p style="font-family:Arial,sans-serif;padding:24px;">Classic Fireplace &amp; BBQ Store</p>')
       .setTitle('Classic Fireplace & BBQ Store');
   } catch (err) {

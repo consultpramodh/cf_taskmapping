@@ -323,7 +323,9 @@ function tmv3_preInspectionProvenanceCreator_(vertical, cfg, calCfg, event, fall
   return origin.creator;
 }
 
-/** Today forward (lookaheadDays) from CF Preinspects only, sorted by start. */
+/** Today forward (lookaheadDays) from CF Preinspects only, sorted by start. Every occurrence of a
+ * repeating event has the same Event ID, and Tasks and links are tracked by Event ID, so an ID that
+ * appears more than once is left out and reported in options.skipped; the other events still run. */
 function tmv3_preInspectionIntakeRecords_(options) {
   options = options || {};
   const cfg = TMV3.VERTICALS.PreInspection;
@@ -338,13 +340,17 @@ function tmv3_preInspectionIntakeRecords_(options) {
   const records = primary.getEvents(today, end).map(function(ev) {
     return tmv3_calendarEvent_('PreInspection', cfg, sources[0], ev, {applyEligibility:false});
   }).filter(function(r) { return r && !tmv3_step2PreInspectionNonCustomer_(r) && r.status !== 'cancelled'; });
-  const seen = {};
-  records.forEach(function(r) {
-    if (!r.eventId || seen[r.eventId]) throw new Error('PI_PRIMARY_EVENT_ID_DUPLICATE_OR_BLANK');
-    seen[r.eventId] = true;
+  const counts = {}, reported = {};
+  records.forEach(function(r) { counts[r.eventId || ''] = (counts[r.eventId || ''] || 0) + 1; });
+  const usable = records.filter(function(r) {
+    const id = r.eventId || '';
+    if (id && counts[id] === 1) return true;
+    if (options.skipped && !reported[id]) options.skipped.push({eventId:id,title:r.title || '',occurrences:counts[id]});
+    reported[id] = true;
+    return false;
   });
   // Cross-calendar discovery is published by tmv3_piCalendarReviewRefresh_, never imported here.
-  return records.sort(function(a, b) { return new Date(a.start) - new Date(b.start); });
+  return usable.sort(function(a, b) { return new Date(a.start) - new Date(b.start); });
 }
 
 /** Re-read one event: primary first, then Stephen only if explicitly PreInspection. */
@@ -1901,6 +1907,8 @@ function tmv3_piSendMissingDetailsAfterRelease_(record) {
 function tmv3_piAlertExplain_(error) {
   const e = String(error || '');
   const rules = [
+    [/PI_REPEATING_EVENT_SKIPPED/, 'This is a repeating Calendar event. Every date shares one Event ID, so automation cannot give each visit its own Task. It was skipped; the other appointments still ran.',
+      'Replace the repeating event with a separate appointment for each visit.'],
     [/no longer OPEN/i, 'The Striven Task for this appointment is no longer Open (it was cancelled, put on hold or changed by someone). Automation never edits a closed Task.',
       'If the visit is cancelled, nothing to do. If it should still happen, reopen the Task in Striven.'],
     [/REQUESTED_BY/i, 'Striven would get a Requested By that is not the employee who booked the appointment or its owner.',
@@ -1946,12 +1954,19 @@ function tmv3_preInspectionFailureAlert_(eventId, error) {
   if (!TMV3_PI_CLEANED_RELEASE_APPROVED) return {status:'PI_FAILURE_EMAIL_DISABLED_PENDING_RELEASE',sent:0};
   if (TMV3.MODE !== 'PRODUCTION_WRITE' || TMV3.OPERATIONS.preInspectionFailureAlertsEnabled !== true) return {status:'ALERT_GATED'};
   const day = Utilities.formatDate(new Date(), TMV3_TIMEZONE, 'yyyy-MM-dd');
-  const key = 'TMV3_PI_FAILURE_' + tmv3_hash_(day + '|' + eventId + '|' + error);
-  const props = tmv3_piEphemeral_();
-  if (props.get(key)) return {status:'ALREADY_ALERTED'};
+  // Kept in one Script Property that starts empty each day. The cache holds at most 6 hours, so the
+  // 08:00 alert used to be sent again at 17:00.
+  const key = tmv3_hash_(eventId + '|' + error).slice(0, 16);
+  const store = PropertiesService.getScriptProperties();
+  let state = null;
+  try { state = JSON.parse(store.getProperty('TMV3_PI_ALERTS_SENT_TODAY') || 'null'); } catch (ignored) {}
+  if (!state || state.day !== day || !state.sent) state = {day:day,sent:{}};
+  if (state.sent[key]) return {status:'ALREADY_ALERTED'};
   try {
     if (MailApp.getRemainingDailyQuota() < 1) return {status:'QUOTA_DEFERRED'};
-    props.set(key, 'SENDING', 21600);
+    // Recorded before sending: an uncertain send is not repeated.
+    state.sent[key] = 1;
+    store.setProperty('TMV3_PI_ALERTS_SENT_TODAY', JSON.stringify(state));
     const esc = tmv3_preInspectionHtmlEscape_;
     const ev = tmv3_piAlertEvent_(eventId);
     const why = tmv3_piAlertExplain_(error);
@@ -1971,7 +1986,6 @@ function tmv3_preInspectionFailureAlert_(eventId, error) {
         '<p>Nothing was changed for this appointment.' + (links ? '<br>' + links : '') + '</p>' +
         '<p style="color:#888;font-size:11px;">Technical detail: ' + esc(error) + (eventId ? ' (event ' + esc(eventId) + ')' : '') + '</p>',
       name:'Classic Fireplace & BBQ Store'});
-    props.set(key, 'SENT', 21600);
     return {status:'SENT'};
   } catch (err) {
     tmv3_audit_('PreInspection', eventId, '', 'PREINSPECTION_FAILURE_ALERT', 'ATTENTION', String(err));
@@ -2030,7 +2044,11 @@ function tmv3_piRecoverPendingEvents_(cycle, records) {
           tmv3_preInspectionClassifyLikely_(recovered, TMV3.VERTICALS.PreInspection).status === 'EXPLICIT_PREINSPECTION') records.push(recovered);
       else tmv3_piPendingRemove_(cycle, id);
     } catch (err) {
-      tmv3_audit_('PreInspection', id, '', 'PREINSPECTION_RECOVERY', 'ATTENTION', String(err));
+      // Deleted or no longer a pre-inspection: stop retrying it. If it is still on CF Preinspects, the
+      // normal intake picks it up again when it is in range. Any other error keeps it pending.
+      const gone = /RECOVERY_EVENT_MISSING_OR_NO_LONGER_PREINSPECTION/.test(String(err));
+      if (gone) tmv3_piPendingRemove_(cycle, id);
+      tmv3_audit_('PreInspection', id, '', 'PREINSPECTION_RECOVERY', gone ? 'REMOVED_FROM_PENDING' : 'ATTENTION', String(err));
     }
   });
 }
@@ -2253,8 +2271,9 @@ function tmv3_piCycleBody_(cycle) {
   const scopeEventId = tmv3_clean_(TMV3.OPERATIONS.preInspectionAutomationCanaryEventId || options.eventId);
   const sweepRequested = options.sweepStart === true || options.sweepContinue === true;
   if (sweepRequested && scopeEventId) return {status:'SWEEP_BLOCKED_BY_CANARY_SCOPE',processed:0,writes:0};
+  const skipped = [];
   const records = scopeEventId ? tmv3_preInspectionTargetedIntake_(scopeEventId, props) :
-    tmv3_preInspectionIntakeRecords_({recordDiscovery:true,resolveLikely:true});
+    tmv3_preInspectionIntakeRecords_({recordDiscovery:true,resolveLikely:true,skipped:skipped});
   result.discovery = tmv3_preInspectionDiscoveryStatus();
   const budget = tmv3_strivenApiBudgetStatus_();
   if (budget.exhausted || budget.remaining < 30) {
@@ -2283,6 +2302,14 @@ function tmv3_piCycleBody_(cycle) {
   // 2026-11-16 08:09 and timed out); they use the slot's cache, and every write still re-reads Striven.
   if (options.skipSourceRefresh !== true) tmv3_slotSourceRefresh_(); // the big refresh runs on its own (20_Master_Triggers)
   cycle.pending = JSON.parse(props.getProperty('TMV3_PI_PENDING_EVENTS') || '[]');
+  if (skipped.length) {
+    result.status = 'ATTENTION';
+    result.skippedRepeating = skipped;
+    skipped.forEach(function(s) {
+      if (s.eventId) tmv3_piPendingRemove_(cycle, s.eventId); // recovery by ID would bring one occurrence back
+      tmv3_preInspectionFailureAlert_(s.eventId, 'PI_REPEATING_EVENT_SKIPPED');
+    });
+  }
   if (!scopeEventId) tmv3_piRecoverPendingEvents_(cycle, records);
 
   // Stage D
@@ -2418,15 +2445,27 @@ function tmv3_piRepBookedIntent_(record, cfg) {
     signals:v.matched.PREINSPECTION.length ? v.matched.PREINSPECTION : v.matched.PRODUCT};
 }
 
+// Live order-check outcomes that may mean an installation: never shared by automation. The booker still
+// gets the email and decides. Missing data (customer or order not found) is not on this list.
+const TMV3_PI_SHARE_HOLD_REASONS = Object.freeze(['LIVE_ORDER_CLASSIFICATION_FAILED',
+  'IN_PROGRESS_ORDER_TYPE_UNVERIFIED','INSTALLATION_RETURN_VISIT_ORDER_NOT_APPROVED']);
+
+function tmv3_piOffSharedIntentKey_(record) {
+  return 'TMV3_PI_OFFSHARED_INTENT_' + tmv3_hash_(record.eventId + '|' + record.fingerprint);
+}
+
+/** Saved decision for this event+fingerprint, or null. */
+function tmv3_piOffSharedIntentCached_(record) {
+  try { return JSON.parse(tmv3_piEphemeral_().get(tmv3_piOffSharedIntentKey_(record)) || 'null'); } catch (e) { return null; }
+}
+
 /** Cached PreInspection-intent decision per event+fingerprint (live order reads cost API calls). */
-function tmv3_piOffSharedIntent_(record, props) {
-  const key = 'TMV3_PI_OFFSHARED_INTENT_' + tmv3_hash_(record.eventId + '|' + record.fingerprint);
-  const store = tmv3_piEphemeral_();
-  const cached = store.get(key);
-  if (cached) { try { return JSON.parse(cached); } catch (e) {} }
+function tmv3_piOffSharedIntent_(record) {
+  const cached = tmv3_piOffSharedIntentCached_(record);
+  if (cached) return cached;
   const d = tmv3_preInspectionClassifyLikely_(record, TMV3.VERTICALS.PreInspection, true);
   const out = {status:d.status,reason:d.reason};
-  if (!/FAILED/.test(String(d.reason || ''))) store.set(key, JSON.stringify(out));
+  if (!/FAILED/.test(String(d.reason || ''))) tmv3_piEphemeral_().set(tmv3_piOffSharedIntentKey_(record), JSON.stringify(out));
   return out;
 }
 
@@ -2439,7 +2478,6 @@ function tmv3_piNotifyOffSharedCandidates_(options) {
   options = options || {};
   if (TMV3_PI_OFF_SHARED_NOTICES_ENABLED !== true) return {status:'OFF_SHARED_NOTICES_DISABLED',checked:0,notified:0};
   const cfg = TMV3.VERTICALS.PreInspection;
-  const props = PropertiesService.getScriptProperties();
   const primary = CalendarApp.getCalendarById(cfg.primaryCalendarId);
   if (!primary) throw new Error('PI_PRIMARY_CALENDAR_INACCESSIBLE');
   const from = new Date(); from.setHours(0, 0, 0, 0);
@@ -2464,20 +2502,23 @@ function tmv3_piNotifyOffSharedCandidates_(options) {
       try { record = tmv3_calendarEvent_('PreInspection', cfg, source, ev, {applyEligibility:false}); } catch (e) { return; }
       if (!record || record.status === 'cancelled' || tmv3_step2PreInspectionNonCustomer_(record)) return;
       out.checked++;
-      let intent = tmv3_piRepBookedIntent_(record, cfg);
+      let intent = tmv3_piRepBookedIntent_(record, cfg), shareHold = '';
       // A Customer # or SO # lets one live Striven read catch installations booked here by mistake.
       if (intent.status === 'EXPLICIT_PREINSPECTION' && intent.reason === 'REP_BOOKED_PREINSPECTION_ON_INSPECTOR_CALENDAR' &&
           (record.customerNumber || record.orderNumber)) {
-        if (out.liveChecks < maxLive) {
-          out.liveChecks++;
-          const live = tmv3_piOffSharedIntent_(record, props);
+        // Only new Striven reads count toward the limit, so later bookings get their turn next time.
+        const saved = tmv3_piOffSharedIntentCached_(record);
+        if (saved || out.liveChecks < maxLive) {
+          if (!saved) out.liveChecks++;
+          const live = saved || tmv3_piOffSharedIntent_(record);
+          if (TMV3_PI_SHARE_HOLD_REASONS.indexOf(live.reason) >= 0) shareHold = live.reason;
           if (live.status === 'INSTALLATION' || live.reason === 'OTHER_VERTICAL_INTENT_REQUIRES_REVIEW')
             intent = {status:'IGNORE',reason:live.reason};
-        } else out.skippedLiveCap++;
+        } else { out.skippedLiveCap++; shareHold = 'LIVE_ORDER_CHECK_LIMIT_REACHED'; }
       }
       const answered = tmv3_piVisitConfirmation_(record.eventId);
       if (answered && answered.answer === 'NO') return;
-      if (answered && answered.answer === 'YES') intent = {status:'EXPLICIT_PREINSPECTION',reason:'CONFIRMED_BY_' + answered.by};
+      if (answered && answered.answer === 'YES') { intent = {status:'EXPLICIT_PREINSPECTION',reason:'CONFIRMED_BY_' + answered.by}; shareHold = ''; }
       if (intent.status === 'REVIEW_VISIT_TYPE') {
         out.reviewNoEmail = (out.reviewNoEmail || []).concat([{eventId:record.eventId,title:record.title,reason:intent.reason}]);
         out.reviewRecords = (out.reviewRecords || []).concat([record]);
@@ -2490,7 +2531,7 @@ function tmv3_piNotifyOffSharedCandidates_(options) {
       // confirm with YES/NO, until they have answered.
       const ask = TMV3_PI_VISIT_QUESTIONS_ENABLED === true && !answered;
       const one = {eventId:record.eventId,title:record.title,source:source.calendarName,intent:intent.reason,visitQuestion:ask};
-      out.candidateRecords = (out.candidateRecords || []).concat([record]);
+      out.candidateRecords = (out.candidateRecords || []).concat([Object.assign({}, record, {piShareHold:shareHold})]);
       if (options.identifyOnly === true) { out.events.push(one); return; }
       try {
         if (tmv3_preInspectionApprovalHold_(record.eventId)) one.notification = {status:'OPERATOR_APPROVAL_HOLD_NO_SEND',sent:0};
@@ -2541,12 +2582,13 @@ function tmv3_piAutoShareProvenOffShared_() {
   if (TMV3_PI_AUTO_SHARE_PROVEN !== true) return {status:'AUTO_SHARE_DISABLED',shared:0};
   const cfg = TMV3.VERTICALS.PreInspection, primaryId = String(cfg.primaryCalendarId);
   const scan = tmv3_piNotifyOffSharedCandidates_({identifyOnly:true, maxLiveChecks:12});
-  const out = {status:'COMPLETE', candidates:Number(scan.candidates || 0), shared:0, unproven:[], events:[], errors:[]};
+  const out = {status:'COMPLETE', candidates:Number(scan.candidates || 0), shared:0, held:[], unproven:[], events:[], errors:[]};
   const records = scan.candidateRecords || [];
   if (!records.length) return out;
   const index = tmv3_piAutoShareCustomerIndex_();
   const headers = {Authorization:'Bearer ' + ScriptApp.getOAuthToken()};
   records.forEach(function(record) {
+    if (record.piShareHold) { out.held.push({eventId:record.eventId, title:record.title, reason:record.piShareHold}); return; }
     const customer = tmv3_piAutoShareCustomerProof_(record, index);
     if (!customer) {
       out.unproven.push({eventId:record.eventId, title:record.title});
@@ -2558,7 +2600,9 @@ function tmv3_piAutoShareProvenOffShared_() {
       const got = UrlFetchApp.fetch(url, {headers:headers, muteHttpExceptions:true});
       if (got.getResponseCode() !== 200) throw new Error('READ_HTTP_' + got.getResponseCode());
       const ev = JSON.parse(got.getContentText());
-      const attendees = (ev.attendees || []).map(function(a) { return {email:a.email, optional:!!a.optional, responseStatus:a.responseStatus}; });
+      // Sharing a series would put every occurrence on CF Preinspects under one Event ID.
+      if (ev.recurrence) { out.held.push({eventId:record.eventId, title:record.title, reason:'REPEATING_EVENT'}); return; }
+      const attendees = (ev.attendees || []).slice(); // the update replaces the list, so send every guest back whole
       if (attendees.some(function(a) { return String(a.email) === primaryId; })) { out.events.push({eventId:record.eventId, status:'ALREADY_SHARED'}); return; }
       attendees.push({email:primaryId});
       const res = UrlFetchApp.fetch(url + '?sendUpdates=none', {method:'patch', contentType:'application/json', headers:headers, payload:JSON.stringify({attendees:attendees}), muteHttpExceptions:true});
@@ -2613,10 +2657,9 @@ function tmv3_piVisitConfirmation_(eventId) {
   try { const v = JSON.parse(raw); return v && (v.answer === 'YES' || v.answer === 'NO') ? v : null; } catch (e) { return null; }
 }
 
-/** Web app entry: records a signed YES/NO answer. Test links never change live decisions. */
-function doGet(e) {
-  const p = (e && e.parameter) || {};
-  if (p.pi !== 'confirm') return HtmlService.createHtmlOutput('Classic Fireplace &amp; BBQ Store');
+/** YES/NO answer page, called by the project's single doGet (61_Service_Notifications.gs) for ?pi=confirm.
+ * Records a signed answer. Test links never change live decisions. */
+function tmv3_piConfirmPage_(p) {
   const eventId = String(p.e || ''), answer = String(p.a || '').toUpperCase(), test = p.t === '1';
   let message;
   if (!/^[a-z0-9_]+@google\.com$/i.test(eventId) || (answer !== 'YES' && answer !== 'NO') ||
@@ -2770,12 +2813,13 @@ function tmv3_preInspectionLogSweep_(slot, result) {
   const summary = {
     slot:slot,status:result.status,checked:result.processed,
     writes:result.writes,notifications:result.notifications,
+    skippedRepeating:result.skippedRepeating,
     pending:result.sweep ? Number(result.sweep.remaining || 0) : 0,
     pendingReview:result.sweep ? Number(result.sweep.pendingReview || 0) : 0,
     counts:counts,continuation:result.continuation || null,
     error:result.error || '',
     calendarReview:result.calendarReview && result.calendarReview.status || 'NOT_RUN',
-    autoShare:result.autoShare ? {status:result.autoShare.status,candidates:result.autoShare.candidates,shared:result.autoShare.shared,
+    autoShare:result.autoShare ? {status:result.autoShare.status,candidates:result.autoShare.candidates,shared:result.autoShare.shared,held:result.autoShare.held,
       events:result.autoShare.events,unproven:result.autoShare.unproven,errors:result.autoShare.errors} : 'NOT_RUN',
     offShared:result.offShared ? {status:result.offShared.status,checked:result.offShared.checked,
       candidates:result.offShared.candidates,notified:result.offShared.notified,
@@ -3024,9 +3068,9 @@ function tmv3_verifyPreInspectionAutomation(eventId) {
     });
     const seen = {};
     queue.forEach(function(row) {
-      const id = String(row['Event ID'] || '');
-      if (!id || seen[id]) throw new Error('PI_DIAGNOSTIC_EVENT_ID_EMPTY_OR_DUPLICATE');
-      seen[id] = true;
+      const id = String(row['Event ID'] || ''), key = id + '|' + startText(row); // repeating events share an ID
+      if (!id || seen[key]) throw new Error('PI_DIAGNOSTIC_EVENT_ID_EMPTY_OR_DUPLICATE');
+      seen[key] = true;
     });
     const target = String(eventId || '').trim();
     const selectedQueue = target ? queue.filter(function(row) { return String(row['Event ID']) === target; }) : queue;
@@ -3342,14 +3386,12 @@ function tmv3_preInspectionRefreshOperatorView_() {
     const sheet = tmv3_sheet_(cfg.sheet), oldLast = sheet.getLastRow();
     tmv3_replaceRows_(cfg.sheet, TMV3_STEP1_HEADERS.slice(), step6.map(tmv3_step6OperatorRow_));
     tmv3_step1FormatOperatorView_(cfg.sheet, 'PreInspection', step6, oldLast);
-    const actual = tmv3_rows_(cfg.sheet), seen = {};
-    actual.forEach(function(row) {
-      const id = String(row['Event ID'] || '');
-      if (!id || seen[id]) throw new Error('PI_OPERATOR_EVENT_ID_EMPTY_OR_DUPLICATE');
-      seen[id] = true;
-    });
-    const expected = step6.map(function(r) { return String(r.eventId || ''); });
-    if (actual.length !== expected.length || expected.some(function(id) { return !seen[id]; }))
+    // Occurrences of a repeating event share one Event ID, so compare the ID lists, repeats included.
+    const actual = tmv3_rows_(cfg.sheet);
+    const written = actual.map(function(row) { return String(row['Event ID'] || ''); }).sort();
+    if (written.indexOf('') >= 0) throw new Error('PI_OPERATOR_EVENT_ID_EMPTY');
+    const expected = step6.map(function(r) { return String(r.eventId || ''); }).sort();
+    if (written.join('\n') !== expected.join('\n'))
       throw new Error('PI_OPERATOR_ROW_READBACK_MISMATCH');
     const result = {status:'PI_OPERATOR_VIEW_REFRESHED',at:Utilities.formatDate(new Date(), TMV3_TIMEZONE, 'yyyy-MM-dd HH:mm:ss'),
       events:actual.length,mode:'CURRENT_SHARED_CALENDAR_PLUS_CACHED_STRIVEN_SOURCES',
