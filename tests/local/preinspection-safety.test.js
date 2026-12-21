@@ -94,7 +94,7 @@ check('repeating',()=>{
 
 check('operator view',()=>{
   const c=load();c.cals[c.primary]=[event('rep@google.com',at(2)),event('rep@google.com',at(9))];
-  c.run(`var rowsOut=null,drop=false;['tmv3_step3AnchorIndex_','tmv3_step4IdentityIndex_','tmv3_step5TaskIndex_'].forEach(function(n){this[n]=function(){return {};};},this);
+  c.run(`var rowsOut=[],drop=false;['tmv3_step3AnchorIndex_','tmv3_step4IdentityIndex_','tmv3_step5TaskIndex_'].forEach(function(n){this[n]=function(){return {};};},this);
     ['tmv3_step3BusinessAnchorRecords_','tmv3_step4IdentityRecords_','tmv3_step5TaskRecords_','tmv3_step6DecisionRecords_'].forEach(function(n){this[n]=function(r){return r;};},this);
     tmv3_sheet_=function(){return {getLastRow:function(){return 1;}};};tmv3_step1FormatOperatorView_=function(){};tmv3_step6OperatorRow_=function(r){return {'Event ID':r.eventId};};
     tmv3_replaceRows_=function(s,h,r){rowsOut=r;};tmv3_rows_=function(){return drop?rowsOut.slice(1):rowsOut;};`);
