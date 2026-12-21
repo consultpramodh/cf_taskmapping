@@ -1261,13 +1261,16 @@ function tmv3_addressStrongMatch_(a, b) {
 }
 
 function tmv3_locationFullAddress_(r) {
-  return [
-    r['Address 1'],
-    r['Address 2'],
-    r['City'],
-    r['Province'],
-    r['Postal Code']
-  ].map(tmv3_clean_).filter(Boolean).join(' ');
+  // Some Striven Locations hold the whole address in Address 1
+  // ("74 Example Rd, Toronto, ON A1A 1A1, CANADA") and also fill Postal Code.
+  // Appending a part that Address 1 already holds made the exact match fail
+  // and left two strong matches (2026-12-21), so skip those repeats.
+  const lead = ' ' + tmv3_normalizeAddress_([r['Address 1'], r['Address 2']].map(tmv3_clean_).join(' ')) + ' ';
+  const tail = [r['City'], r['Province'], r['Postal Code']].map(tmv3_clean_).filter(function(part) {
+    const key = tmv3_normalizeAddress_(part);
+    return key && lead.indexOf(' ' + key + ' ') < 0;
+  });
+  return [r['Address 1'], r['Address 2']].map(tmv3_clean_).concat(tail).filter(Boolean).join(' ');
 }
 
 function tmv3_extractEmails_(text) {
