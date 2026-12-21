@@ -12,4 +12,14 @@
 - Pre-Inspection no longer reads the SO# (operator rule 2026-12-21). No Sales Order lookup before CREATE and no SO ship-to Location repair. A Striven HTTP 500 on that search had blocked a Task create.
 - Local checks: `node tests/local/preinspection-ignores-so.test.js`, `node tests/local/location-duplicate-parts.test.js`, `node tests/local/links-digest-skip.test.js`, `node tests/local/location-cache-skip.test.js` and `node tests/local/order-evidence-skip.test.js` (fake spreadsheet; Striven calls stubbed). Not run in Apps Script.
 
+### Pre-Inspection safety fixes (on top of PR 6, not deployed)
+
+- Auto-share holds a booking when the live order check fails, is past the 12-check limit, or finds an In Progress order or an installation return visit. Held bookings are not added to CF Preinspects; the booker still gets the email. Saved answers no longer use up the limit. Bookings with missing data are still shared, as before.
+- Auto-share keeps guest names, comments and extra-guest counts, and never shares a repeating series.
+- A repeating event on CF Preinspects is skipped with an operator alert instead of stopping every Pre-Inspection.
+- Deleted events are dropped from the pending list instead of being retried forever.
+- One `doGet` (61_Service_Notifications.gs) now serves both Service and Pre-Inspection links. Two had been defined, so only one worked. Web app links change only after a new web app version is deployed.
+- Failure alerts are limited to one per event and error per day (was every 6 hours).
+- Local check: `node tests/local/preinspection-safety.test.js`. Not run in Apps Script.
+
 Imported 2026-11-10 live source capture as migration baseline. Not tested as a release; no Apps Script change or deployment.
