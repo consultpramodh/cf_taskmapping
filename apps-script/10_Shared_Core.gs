@@ -16687,6 +16687,9 @@ function tmv3_missingLinksScan_() {
         // Customer appointments only: needs an address, a phone or a customer number.
         if (!loc && !/\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}/.test(title + ' ' + desc) && !/\b\d{5}\b/.test(title)) return;
         if (/\b(?:meeting|do not book|lunch|holiday|vacation|off)\b/i.test(title)) return;
+        // Same rule as tmv3_shouldIgnoreEvent_: tentative (TBC), cancelled, hold and special-project bookings
+        // never get a Task until retitled, so listing them only adds noise (2026-12-21).
+        if (v !== 'PreInspection' && tmv3_nonCustomerBooking_(title)) return;
         out.rows.push({vertical:v, calendar:calCfg.calendarName || calCfg.technician || '', title:title,
           start:ev.getStartTime(), location:loc, url:tmv3_calendarEventUrl_(ev.getId(), calCfg.calendarId)});
       });
