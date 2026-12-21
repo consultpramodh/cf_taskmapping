@@ -819,8 +819,15 @@ function tmv3_preInspectionOptionalOrderLocationEvidence_(record) {
   const customerId = Number(s4[0].step4.customer && s4[0].step4.customer['Customer ID']);
   if (!Number.isInteger(customerId) || customerId <= 0) return {status:'CUSTOMER_UNRESOLVED'};
   const number = String(record.orderNumber);
-  const found = tmv3_fetchJson_(TMV3.API_BASE + '/v1/sales-orders/search', {method:'post',contentType:'application/json',
-    payload:JSON.stringify({PageIndex:0,PageSize:2,Number:number,CustomerId:customerId})});
+  // Optional evidence only: a Striven error here (HTTP 500 on this search, 2026-12-21) must leave the
+  // event in normal Location review, not fail the whole event.
+  let found;
+  try {
+    found = tmv3_fetchJson_(TMV3.API_BASE + '/v1/sales-orders/search', {method:'post',contentType:'application/json',
+      payload:JSON.stringify({PageIndex:0,PageSize:2,Number:number,CustomerId:customerId})});
+  } catch (err) {
+    return {status:'ORDER_LOOKUP_FAILED',error:String(err && err.message || err).slice(0, 300)};
+  }
   const data = found && (found.Data || found.data);
   const count = found && (found.TotalCount !== undefined ? found.TotalCount : found.totalCount);
   if (!found || !Array.isArray(data) || count !== data.length || data.length !== 1) return {status:'ORDER_NOT_UNIQUE'};
