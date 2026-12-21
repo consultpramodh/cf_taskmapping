@@ -1624,7 +1624,8 @@ function tmv3_preInspectionNotificationCustomerNumber_(record, customers) {
   return number;
 }
 
-/** Human-supplied details only. The Sales Order is optional and never emailed about. */
+/** Human-supplied details only. A missing SO# is emailed to the creator (TMV3_PI_NOTIFY_MISSING_SALES_ORDER)
+ *  but never blocks Task creation; the check reads the event text only, never Striven. */
 function tmv3_preInspectionMissingDetailAssessment_(eventRecord) {
   const record = eventRecord || {};
   const text = [record.title || '', record.identityDescriptionClean ||
