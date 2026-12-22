@@ -808,61 +808,10 @@ function tmv3_preInspectionRejectedAddressGuard_(guard, preflight) {
   return oldAddress || oldCountry;
 }
 
-/** When Step 4 finds ambiguous strong Locations, a unique explicit SO ship-to may repair the cache. */
+/** Retired 2026-12-21: Pre-Inspection does not use the SO# to repair an ambiguous Location. */
 function tmv3_preInspectionOptionalOrderLocationEvidence_(record) {
-  const gate = tmv3_piStagingDisabled_(); if (gate) return gate;
-  if (!record || record.vertical !== 'PreInspection' || !/^\d+$/.test(String(record.orderNumber || ''))) return {status:'NOT_REQUIRED'};
-  const s2 = tmv3_step2CalendarRecords_([record]);
-  const s3 = tmv3_step3BusinessAnchorRecords_(s2, tmv3_step3AnchorIndex_());
-  const s4 = tmv3_step4IdentityRecords_(s3, tmv3_step4IdentityIndex_());
-  if (s4.length !== 1 || !s4[0].step4 || s4[0].step4.code !== 'AMBIGUOUS_STRONG_LOCATION') return {status:'NOT_REQUIRED'};
-  const customerId = Number(s4[0].step4.customer && s4[0].step4.customer['Customer ID']);
-  if (!Number.isInteger(customerId) || customerId <= 0) return {status:'CUSTOMER_UNRESOLVED'};
-  const number = String(record.orderNumber);
-  const found = tmv3_fetchJson_(TMV3.API_BASE + '/v1/sales-orders/search', {method:'post',contentType:'application/json',
-    payload:JSON.stringify({PageIndex:0,PageSize:2,Number:number,CustomerId:customerId})});
-  const data = found && (found.Data || found.data);
-  const count = found && (found.TotalCount !== undefined ? found.TotalCount : found.totalCount);
-  if (!found || !Array.isArray(data) || count !== data.length || data.length !== 1) return {status:'ORDER_NOT_UNIQUE'};
-  const rawCandidate = data[0];
-  const candidate = {Id:tmv3_first_(rawCandidate, ['Id']),Number:tmv3_first_(rawCandidate, ['Number']),
-    Customer:{Id:tmv3_first_(tmv3_first_(rawCandidate, ['Customer']), ['Id'])}};
-  if (String(candidate.Number) !== number || !candidate.Customer || Number(candidate.Customer.Id) !== customerId ||
-      !Number.isInteger(candidate.Id) || candidate.Id <= 0) return {status:'ORDER_IDENTITY_CONFLICT'};
-  const rawOrder = tmv3_fetchJson_(TMV3.API_BASE + '/v1/sales-orders/' + candidate.Id, {method:'get'});
-  const order = {Id:tmv3_first_(rawOrder, ['Id']),OrderNumber:tmv3_first_(rawOrder, ['OrderNumber']),OrderName:tmv3_first_(rawOrder, ['OrderName']),
-    Customer:{Id:tmv3_first_(tmv3_first_(rawOrder, ['Customer']), ['Id'])},
-    ShipToLocation:{Id:tmv3_first_(tmv3_first_(rawOrder, ['ShipToLocation']), ['Id'])},
-    Contact:{Id:tmv3_first_(tmv3_first_(rawOrder, ['Contact']), ['Id'])},
-    Status:{Name:tmv3_first_(tmv3_first_(rawOrder, ['Status']), ['Name'])}};
-  if (!order || order.Id !== candidate.Id || String(order.OrderNumber) !== number || !order.Customer ||
-      Number(order.Customer.Id) !== customerId) return {status:'ORDER_READBACK_CONFLICT'};
-  const locationId = Number(order.ShipToLocation && order.ShipToLocation.Id);
-  const owned = tmv3_preInspectionCustomerLocationsFresh_(customerId);
-  const matches = owned.filter(function(location) {
-    return Number(location['Location ID']) === locationId &&
-      tmv3_addressStrongMatch_(tmv3_addressParts_(record.location), tmv3_addressParts_(tmv3_locationFullAddress_(location)));
-  });
-  if (matches.length !== 1) return {status:'ORDER_LOCATION_CONFLICT'};
-  const row = tmv3_normalizeOrder_({Id:order.Id,OrderNumber:number,CustomerId:customerId,LocationId:locationId,
-    ContactId:order.Contact && order.Contact.Id,Status:order.Status && order.Status.Name,Name:order.OrderName}, 'SALES_ORDER');
-  const sheet = tmv3_sheet_(TMV3.SHEETS.ORDERS), values = sheet.getDataRange().getValues();
-  if (!values.length || values[0][0] !== 'Order ID' || values[0][1] !== 'Order Number') throw new Error('ORDER_CACHE_SCHEMA_NO_WRITE');
-  const existing = [];
-  values.slice(1).forEach(function(value, index) {
-    if (String(value[1]) === number && value[7] === 'SALES_ORDER') existing.push({value:value,row:index + 2});
-  });
-  if (existing.length > 1 || existing.some(function(item) {
-    return Number(item.value[0]) !== order.Id || Number(item.value[2]) !== customerId;
-  })) return {status:'ORDER_CACHE_CONFLICT'};
-  const cachedLocations = tmv3_rows_(TMV3.SHEETS.LOCATIONS).filter(function(item) { return Number(item['Location ID']) === locationId; });
-  if (cachedLocations.length > 1 || cachedLocations.some(function(item) { return Number(item['Customer ID']) !== customerId; }))
-    return {status:'LOCATION_CACHE_CONFLICT'};
-  tmv3_upsertLocationCacheObject_(matches[0]);
-  sheet.getRange(existing.length ? existing[0].row : values.length + 1, 1, 1, row.length).setValues([row]);
-  tmv3_audit_('PreInspection', record.eventId, '', 'OPTIONAL_ORDER_LOCATION_EVIDENCE', 'PASS',
-    JSON.stringify({orderId:order.Id,customerId:customerId,locationId:locationId,orderAttachedToTask:false}));
-  return {status:'CACHE_REPAIRED',orderId:order.Id,locationId:locationId};
+  // Operator rule 2026-12-21: Pre-Inspection never reads the SO#. Location ambiguity goes to review.
+  return {status:'NOT_REQUIRED',reason:'PREINSPECTION_IGNORES_SO'};
 }
 
 // =====================================================================
@@ -1589,44 +1538,12 @@ const TMV3_PI_ORDER_STATUS_BY_ID = Object.freeze({
   '18':'incomplete','19':'quoted','20':'pending approval','22':'approved','25':'in progress'
 });
 
-/** Before CREATE: an explicit SO is optional, but an Approved/In Progress order is not a PreInspection. */
+/** Before CREATE: Pre-Inspection does not check the SO# (operator rule 2026-12-21). */
 function tmv3_preInspectionOrderBeforeCreate_(record, plan) {
   if (!record || record.vertical !== 'PreInspection') throw new Error('PI_RECORD_REQUIRED');
-  const number = String(tmv3_clean_(record.orderNumber));
-  if (!number) return {status:'OPTIONAL_ORDER_MISSING_NOT_AN_ERROR'};
-  if (!/^\d{4,8}$/.test(number)) throw new Error('PI_SO_NUMBER_INVALID_REVIEW');
-  const cid = Number(plan.expectedCustomerId);
-  if (!Number.isSafeInteger(cid) || cid <= 0) throw new Error('PI_CUSTOMER_NOT_VERIFIED_NO_CREATE');
-  const response = tmv3_fetchJson_(TMV3.API_BASE + '/v1/sales-orders/search', {
-    method:'post',contentType:'application/json',
-    payload:JSON.stringify({PageIndex:0,PageSize:2,Number:number,CustomerId:cid})});
-  const rows = response && (response.Data || response.data);
-  const count = Number(response && (response.TotalCount !== undefined ? response.TotalCount : response.totalCount));
-  if (!Array.isArray(rows) || count !== 1 || rows.length !== 1 ||
-      String(tmv3_first_(rows[0], ['Number','OrderNumber'])) !== number)
-    throw new Error('PI_SO_NOT_UNIQUE_OR_SOURCE_INCOMPLETE_NO_CREATE');
-  const orderId = Number(tmv3_first_(rows[0], ['Id','id']));
-  if (!Number.isSafeInteger(orderId) || orderId <= 0) throw new Error('PI_SO_ID_UNVERIFIED');
-  const order = tmv3_fetchJson_(TMV3.API_BASE + '/v1/sales-orders/' + orderId, {method:'get'});
-  const customer = tmv3_first_(order, ['Customer','customer']);
-  const status = tmv3_first_(order, ['Status','status']);
-  if (Number(tmv3_first_(order, ['Id','id'])) !== orderId ||
-      String(tmv3_first_(order, ['OrderNumber','Number'])) !== number ||
-      Number(tmv3_first_(customer, ['Id','id'])) !== cid)
-    throw new Error('PI_SO_FRESH_IDENTITY_CONFLICT_NO_CREATE');
-  const name = tmv3_norm_(tmv3_first_(status, ['Name','name']));
-  // Operator rule 2026-12-08: an appointment on CF Preinspects, or with the CF Preinspects shared
-  // calendar added as a guest, is a PreInspection even when its SO is Approved or In Progress.
-  const sharedCalendar = tmv3_piHasSharedPreinspectCalendar_(record);
-  if (!sharedCalendar && name === 'approved') throw new Error('APPROVED_ORDER_INSTALLATION_REVIEW_NO_PI_CREATE');
-  if (!sharedCalendar && name === 'in progress') throw new Error('IN_PROGRESS_ORDER_VISIT_TYPE_REVIEW_NO_PI_CREATE');
-  if (!['quoted','incomplete','pending approval','approved','in progress'].includes(name)) throw new Error('PI_SO_STATUS_UNVERIFIED_NO_CREATE');
-  // Branch guard: a renamed or re-numbered status must not pass on its name alone.
-  const statusId = String(tmv3_first_(status, ['Id','id']));
-  if (TMV3_PI_ORDER_STATUS_BY_ID[statusId] !== name) throw new Error('PI_SO_STATUS_ID_NAME_MISMATCH_NO_CREATE');
-  return {status:(sharedCalendar && (name === 'approved' || name === 'in progress')) ?
-      'CF_PREINSPECTS_SHARED_CALENDAR_OVERRIDES_ORDER_STATUS' : 'SO_CORROBORATION_ONLY_NOT_ATTACHED',
-    orderId:orderId,orderNumber:number,orderStatus:name};
+  // Operator rule 2026-12-21: Pre-Inspection is not bothered with the SO#. No Sales Order lookup,
+  // no SO status gate before CREATE; the Task is never attached to an order (attachOrderToTask:false).
+  return {status:'SO_NOT_CHECKED_FOR_PREINSPECTION'};
 }
 
 /** True when the event is on CF Preinspects or has the CF Preinspects shared calendar as a guest. */
@@ -1707,7 +1624,8 @@ function tmv3_preInspectionNotificationCustomerNumber_(record, customers) {
   return number;
 }
 
-/** Human-supplied details only. The Sales Order is optional and never emailed about. */
+/** Human-supplied details only. A missing SO# is emailed to the creator (TMV3_PI_NOTIFY_MISSING_SALES_ORDER)
+ *  but never blocks Task creation; the check reads the event text only, never Striven. */
 function tmv3_preInspectionMissingDetailAssessment_(eventRecord) {
   const record = eventRecord || {};
   const text = [record.title || '', record.identityDescriptionClean ||

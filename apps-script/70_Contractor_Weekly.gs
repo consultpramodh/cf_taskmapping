@@ -372,14 +372,45 @@ function cwcMatches_(e, orders, addresses) {
 function cwcStreetNoType_(a) {
   return String(a).replace(/\s+(road|rd|street|st|drive|dr|lane|ln|avenue|ave|grove|court|ct|crescent|cres|boulevard|blvd|line|trail|trl|way|place|pl|circle|cir|parkway|pkwy|terrace|terr|gate|heights|hts)\.?$/i, '');
 }
+/** Jamie's invoice and photo names can run together: "875SorrentoAve" -> "875 Sorrento Ave". */
+function cwcSplitGlued_(text) {
+  return String(text || '').replace(/(^|[^A-Za-z0-9])(\d{1,5})((?:[A-Z][a-z]+)+)(?![A-Za-z0-9])/g, (m, before, num, words) =>
+    before + num + ' ' + words.replace(/([a-z])(?=[A-Z])/g, '$1 ').replace(/\bMc /g, 'Mc'));
+}
+/** True when two strings are equal or differ by one letter (changed, added or missing). */
+function cwcOneLetterApart_(a, b) {
+  if (a === b) return true;
+  if (Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  return a.length === b.length ? a.slice(i + 1) === b.slice(i + 1)
+    : a.length > b.length ? a.slice(i + 1) === b.slice(i) : a.slice(i) === b.slice(i + 1);
+}
+/**
+ * One spelling per address: "875 Sorretto Ave" (subject, once) and "875 Sorrento Ave" (10 photos)
+ * are the same house, so the spelling used most is kept. Only for the same house number and a
+ * street name of 5+ letters that is one letter off; when both are used equally often, both stay.
+ */
+function cwcMergeSpellings_(list) {
+  const count = {};
+  list.forEach(a => count[a] = (count[a] || 0) + 1);
+  const split = a => { const m = cwcNormalize_(a).match(/^(\d+) (.+)$/); return m ? {num: m[1], street: m[2]} : null; };
+  const all = cwcUnique_(list);
+  return all.filter(a => !all.some(b => {
+    if (b === a || count[b] <= count[a]) return false;
+    const x = split(a), y = split(b);
+    return x && y && x.num === y.num && cwcNormalize_(cwcStreetNoType_(a)).length >= x.num.length + 6 && cwcOneLetterApart_(x.street, y.street);
+  }));
+}
 function cwcAddresses_(text) {
+  text = cwcSplitGlued_(text);
   const re = /\b\d{1,5}\s+[A-Za-z0-9][A-Za-z0-9 .'-]{1,60}?\s+(?:road|rd|street|st|drive|dr|lane|ln|avenue|ave|grove|court|ct|crescent|cres|boulevard|blvd|line|trail|trl|way|place|pl|circle|cir|parkway|pkwy|terrace|terr|gate|heights|hts)\b/gi;
   // Short form without a street type, e.g. "14 Main, Ajax".
   const shortRe = /\b\d{1,5}\s+[A-Z][A-Za-z'-]+(?:\s+[A-Z][A-Za-z'-]+){0,2}(?=\s*,)/g;
   const full = (text.match(re) || []).map(s => s.replace(/\s+/g, ' ').trim());
   const short = (text.match(shortRe) || []).map(s => s.replace(/\s+/g, ' ').trim())
     .filter(sh => !full.some(f => cwcNormalize_(f).indexOf(cwcNormalize_(sh)) === 0));
-  return cwcUnique_(full.concat(short));
+  return cwcMergeSpellings_(full.concat(short));
 }
 function cwcNormalize_(s) {
   return String(s).toLowerCase().replace(/\broad\b/g,'rd').replace(/\bstreet\b/g,'st').replace(/\bdrive\b/g,'dr').replace(/\blane\b/g,'ln').replace(/\bavenue\b/g,'ave').replace(/\bcourt\b/g,'ct').replace(/\bcrescent\b/g,'cres').replace(/\bboulevard\b/g,'blvd').replace(/\btrail\b/g,'trl').replace(/[^a-z0-9]+/g,' ').trim();
@@ -506,6 +537,12 @@ function contractorAuditStrivenCandidates() {
       const r = rows[i];
       if (!r[4]) { out[i] = cwcAuditRow_([], '', '', 'SKIPPED: summary row'); continue; }
       if (/^EXCLUDE/.test(r[13])) { out[i] = cwcAuditRow_([], '', '', 'SKIPPED: receipt/statement'); continue; }
+      // Rows with no address yet: read it again (the address rule may have improved since the
+      // email was added). A found address is written to the row.
+      if (!r[10]) {
+        const again = cwcAddresses_(r[2] + '\n' + r[8]);
+        if (again.length) { r[10] = again.join('\n'); sh.getRange(i + 2, 11).setValue(cwcSafe_(r[10])); }
+      }
       // Rows with no calendar match yet: look again (the event may have been added, or the
       // match rule improved since the email was read). Found matches are written to the row.
       if (!r[11]) try { cwcRefreshCalendarMatch_(sh, i, r, ctx); } catch (e) { Logger.log('Calendar re-match row ' + (i + 2) + ': ' + (e && e.message || e)); }
@@ -1072,7 +1109,7 @@ function contractorCreateMissingTasks() {
     const ctx = {auth: {token: null}, search: Object.create(null), task: Object.create(null), v1: Object.create(null)};
 
     // 1. Build a plan, re-checking Striven so nothing is created twice.
-    const plan = [], skipped = [];
+    const plan = [], skipped = [], planned = {};   // planned: job -> email that already gets its task in this run
     const skip = (i, text) => { skipped.push(rows[i][2] + ': ' + text); cwcRunNotes_[rows[i][4]] = text; };
     for (let i = 0; i < n; i++) {
       // Rows needing a task, plus rows where an earlier create attempt failed (re-checked below).
@@ -1158,6 +1195,13 @@ function contractorCreateMissingTasks() {
             soNote = 'Sales Order ' + num + ' (#' + soId + ') found by number, as task ' + templateId + ' has none';
           } catch (e) { soNote = 'NO Sales Order: task ' + templateId + ' has none and ' + e.message + ' (Done may be refused)'; }
         } else soNote = 'Sales Order copied from task ' + templateId;
+        // Two emails about one job (e.g. an invoice and its revision) get ONE task. The tracker is
+        // newest first, so the newest email's files are used.
+        const refId = o => (o && o.id) || '';
+        const jobKey = [contractor.name, body.accountId || refId(body.customer),
+          body.orderId || refId(body.salesOrder) || 'location ' + (body.locationId || refId(body.location))].join('|');
+        if (planned[jobKey]) { skip(i, 'same job as the email "' + planned[jobKey] + '", which gets the task in this run'); continue; }
+        planned[jobKey] = r[2];
         plan.push({row: i, contractor: contractor, templateId: templateId, source: scratch ? 'NEW JOB TASK (no existing task to copy)' : 'customer and location copied from task ' + templateId, ids: ids, body: body, api: api, email: r[2], files: email.files, text: email.text, requested: requested, soNote: soNote,
           title: body.taskName || body.title, start: startDate + ' 9:00 AM to ' + endDate + ' 5:00 PM',
           who: ids.vendorId ? 'subcontractor ' + ids.vendorName + ' (#' + ids.vendorId + ')' : 'assigned to ' + ids.assignments.map(a => a.name + ' (' + (a.type || '') + ' #' + a.id + ')').join(', ')});
@@ -1458,7 +1502,7 @@ function cwcDescriptionHtml_(points, meta) {
     if ((m = pt.match(/^Invoice notes:\s*([\s\S]+)$/))) {
       let text = m[1];
       // "** … **" = the contractor's compliance warning.
-      text = text.replace(/\*\*\s*([^*]+?)\s*\*\*/g, (x, w) => { warnings.push(w.trim()); return ' '; });
+      text = text.replace(/\*{2,}\s*([^*]+?)\s*\*{2,}/g, (x, w) => { warnings.push(w.trim()); return ' '; });
       // "NOTE: …" parts are job notes; the text before the first one is the work done.
       const parts = text.split(/\bNOTE:\s*/i).map(x => x.replace(/\s{2,}/g, ' ').trim());
       if (parts[0]) work.push(parts[0]);

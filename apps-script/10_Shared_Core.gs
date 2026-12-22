@@ -1261,13 +1261,16 @@ function tmv3_addressStrongMatch_(a, b) {
 }
 
 function tmv3_locationFullAddress_(r) {
-  return [
-    r['Address 1'],
-    r['Address 2'],
-    r['City'],
-    r['Province'],
-    r['Postal Code']
-  ].map(tmv3_clean_).filter(Boolean).join(' ');
+  // Some Striven Locations hold the whole address in Address 1
+  // ("74 Example Rd, Toronto, ON A1A 1A1, CANADA") and also fill Postal Code.
+  // Appending a part that Address 1 already holds made the exact match fail
+  // and left two strong matches (2026-12-21), so skip those repeats.
+  const lead = ' ' + tmv3_normalizeAddress_([r['Address 1'], r['Address 2']].map(tmv3_clean_).join(' ')) + ' ';
+  const tail = [r['City'], r['Province'], r['Postal Code']].map(tmv3_clean_).filter(function(part) {
+    const key = tmv3_normalizeAddress_(part);
+    return key && lead.indexOf(' ' + key + ' ') < 0;
+  });
+  return [r['Address 1'], r['Address 2']].map(tmv3_clean_).concat(tail).filter(Boolean).join(' ');
 }
 
 function tmv3_extractEmails_(text) {
@@ -16687,6 +16690,9 @@ function tmv3_missingLinksScan_() {
         // Customer appointments only: needs an address, a phone or a customer number.
         if (!loc && !/\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}/.test(title + ' ' + desc) && !/\b\d{5}\b/.test(title)) return;
         if (/\b(?:meeting|do not book|lunch|holiday|vacation|off)\b/i.test(title)) return;
+        // Same rule as tmv3_shouldIgnoreEvent_: tentative (TBC), cancelled, hold and special-project bookings
+        // never get a Task until retitled, so listing them only adds noise (2026-12-21).
+        if (v !== 'PreInspection' && tmv3_nonCustomerBooking_(title)) return;
         out.rows.push({vertical:v, calendar:calCfg.calendarName || calCfg.technician || '', title:title,
           start:ev.getStartTime(), location:loc, url:tmv3_calendarEventUrl_(ev.getId(), calCfg.calendarId)});
       });
@@ -17116,6 +17122,36 @@ function tmv3_extractCreatedLocationId_(json) {
   return 0;
 }
 
+/** True when a cache row already holds these values (compared as trimmed text, as the sheet shows them). */
+function tmv3_cacheRowSame_(existing, wanted) {
+  if (!existing || existing.length < wanted.length) return false;
+  for (let i = 0; i < wanted.length; i++) {
+    if (tmv3_clean_(existing[i]) !== tmv3_clean_(wanted[i])) return false;
+  }
+  return true;
+}
+
+/** True when Source Locations already has exactly one row for this Location, holding these values.
+ * Reads without tmv3_sheet_, so the saved copy of the tab (31,000 rows) stays valid (2026-12-21). */
+function tmv3_locationCacheHasRow_(location) {
+  const id = tmv3_clean_(location && location['Location ID']);
+  if (!id) return false;
+  const row = ['Location ID','Customer ID','Address 1','Address 2','City',
+    'Province','Postal Code','Phone','Fingerprint'].map(function(header) {
+    return location[header] === undefined ? '' : location[header];
+  });
+  const raw = tmv3_sheetRaw_(TMV3.SHEETS.LOCATIONS);
+  const lastRow = raw.getLastRow();
+  if (lastRow < 2 || raw.getLastColumn() < row.length) return false;
+  const ids = raw.getRange(2, 1, lastRow - 1, 1).getValues();
+  const hits = [];
+  for (let i = 0; i < ids.length; i++) {
+    if (tmv3_clean_(ids[i][0]) === id) hits.push(i + 2);
+  }
+  return hits.length === 1 &&
+    tmv3_cacheRowSame_(raw.getRange(hits[0], 1, 1, row.length).getValues()[0], row);
+}
+
 function tmv3_upsertLocationCacheObject_(location) {
   const id = tmv3_clean_(location && location['Location ID']);
 
@@ -17123,7 +17159,6 @@ function tmv3_upsertLocationCacheObject_(location) {
     throw new Error('Location cache upsert requires Location ID.');
   }
 
-  const sh = tmv3_sheet_(TMV3.SHEETS.LOCATIONS);
   const headers = [
     'Location ID','Customer ID','Address 1','Address 2','City',
     'Province','Postal Code','Phone','Fingerprint'
@@ -17134,6 +17169,9 @@ function tmv3_upsertLocationCacheObject_(location) {
       : location[header];
   });
 
+  if (tmv3_locationCacheHasRow_(location)) return location;
+
+  const sh = tmv3_sheet_(TMV3.SHEETS.LOCATIONS);
   const lastRow = sh.getLastRow();
   let targetRow = 0;
 
@@ -20878,7 +20916,10 @@ function tmv3_verticalEnrichEvidence_(vertical, record, plans) {
   const installRecreate=vertical==='Install' && (plans||[]).length>0 && (plans||[]).every(function(p){
     return p.disposition==='RECREATE_TASK' || (p.actions||[]).indexOf(TMV3_STEP7_ACTION.RECREATE_TASK)!==-1;});
   const proof=tmv3_taskFirstFreshOrderOwnershipById_(id,customerId,'SO#'+number,vertical,{installRecreate:installRecreate});
-  const sheet=tmv3_sheet_(TMV3.SHEETS.ORDERS),values=sheet.getDataRange().getValues();
+  // Read without tmv3_sheet_: that marks the tab as written and turns off the saved copy of Source
+  // Orders for the rest of this appointment, so the next plan re-read the whole tab (2026-12-21).
+  // tmv3_sheet_ is taken below only when the row actually changes.
+  const values=tmv3_sheetRaw_(TMV3.SHEETS.ORDERS).getDataRange().getValues();
   const headers=['Order ID','Order Number','Customer ID','Location ID','Contact ID','Status','Name','Order Type','URL','Fingerprint'];
   if (!values.length || JSON.stringify(values[0].slice(0,10))!==JSON.stringify(headers)) throw new Error('ORDER_CACHE_SCHEMA_DRIFT');
   const matches=[];
@@ -20899,10 +20940,16 @@ function tmv3_verticalEnrichEvidence_(vertical, record, plans) {
   const owned=tmv3_preInspectionCustomerLocationsFresh_(Number(customerId));
   const locations=owned.filter(function(location){return tmv3_addressStrongMatch_(
     tmv3_addressParts_(record.location),tmv3_addressParts_(tmv3_locationFullAddress_(location)));});
-  if (locations.length===1) tmv3_upsertLocationCacheObject_(locations[0]);
+  let locationWrite=false;
+  if (locations.length===1 && !tmv3_locationCacheHasRow_(locations[0])) { tmv3_upsertLocationCacheObject_(locations[0]); locationWrite=true; }
   if (proof.locationId) current[3]=proof.locationId;
   current[2]=customerId;current[5]=proof.status;
   current[9]=tmv3_hash_(current.slice(0,9).map(String).join('|'));
+  const unchanged=matches.length===1 && tmv3_cacheRowSame_(matches[0].row.slice(0,10),current);
+  // Nothing in the local Striven cache changed, so planning again would give the same plans: the caller
+  // only re-plans on EVIDENCE_REFRESHED. Each plan rebuilds every lookup and re-reads Striven (2026-12-21).
+  if (unchanged && !locationWrite) return {status:'EVIDENCE_UNCHANGED',orderId:id,orderStatus:proof.status,contactVerified:!!proof.contactId,locationMatches:locations.length};
+  const sheet=tmv3_sheet_(TMV3.SHEETS.ORDERS);
   sheet.getRange(matches.length?matches[0].index:values.length+1,1,1,10).setValues([current]);
   const after=sheet.getRange(matches.length?matches[0].index:values.length+1,1,1,10).getValues()[0];
   if (String(after[0])!==String(id) || String(after[2])!==customerId || String(after[4])!==String(current[4])) throw new Error('TARGETED_ORDER_CACHE_READBACK_FAILED');
@@ -20977,6 +21024,8 @@ function tmv3_verticalProductionCycle_(vertical, options) {
       if(Date.now()-now>120000 && !(options.deadline && Date.now()<options.deadline) || options.deadline && Date.now()>=options.deadline){result.status='RUNTIME_CONTINUATION_REQUIRED';break;}
       if(budget.exhausted||budget.remaining<Number(policy.verticalProductionMinApiRemaining||60)){result.status='API_BUDGET_WAIT';break;}
       const id=events[i];result.scanned++;
+      // Speed check 2026-12-21: how long each appointment took and how many Striven calls it made.
+      const eventStartedAt=Date.now(),eventCallsAt=Number(TMV3_RUNTIME_METRICS.strivenApiCalls||0);
       tmv3_sourceRowsNextEvent_();
       const key='TMV3_VERTICAL_EVENT_'+tmv3_hash_(vertical+'|'+id);
       let writeStarted=false,record=null;
@@ -21098,6 +21147,8 @@ function tmv3_verticalProductionCycle_(vertical, options) {
       } finally {
         const outcome=result.results[result.results.length-1]||{status:'UNKNOWN'};
         if(record && outcome.eventId===id)tmv3_verticalMarkCleanIfNoWrite_(vertical,record,outcome);
+        if(outcome.eventId===id){outcome.seconds=Math.round((Date.now()-eventStartedAt)/100)/10;
+          outcome.strivenCalls=Math.max(0,Number(TMV3_RUNTIME_METRICS.strivenApiCalls||0)-eventCallsAt);}
         state.cursor=i+1;state.scanned++;
         if(outcome.status==='SKIPPED_UNCHANGED'){state.skipped=Number(state.skipped||0)+1;state.verified++;}
         else if(outcome.status==='VERIFIED_CONVERGENCE'||outcome.status==='FULFILLED_NO_RECREATE'||outcome.status==='ALREADY_ALIGNED_READ_ONLY')state.verified++;

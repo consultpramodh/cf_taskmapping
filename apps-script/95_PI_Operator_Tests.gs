@@ -1258,3 +1258,64 @@ function tmv3_probePreInspectionFulton() {
 }
 
 
+
+
+function zz_fixGatesKassAndRichardson() {
+  [
+    '4c88kuh68lu8ha9phdeacvgob5@google.com', // Niina Gates-Kass -> Location 59254
+    '2ucg5091oeucnjd2cfsin53v74@google.com'  // Emily Richardson -> Task #20125
+  ].forEach(function(id) {
+    const result = tmv3_reconcilePreInspectionEvent(id);
+    Logger.log(id + '\n' + JSON.stringify(result, null, 1));
+  });
+}
+
+
+
+
+
+function zz_traceGatesKass() {
+  const orig = tmv3_fetchJson_;
+  const calls = [];
+  tmv3_fetchJson_ = function(url, opts) {
+    const method = String((opts && opts.method) || 'get').toUpperCase();
+    calls.push(method + ' ' + url);
+    try {
+      return orig(url, opts);
+    } catch (e) {
+      Logger.log('FAILED: ' + method + ' ' + url +
+        '\nPAYLOAD: ' + String((opts && opts.payload) || '').slice(0, 2000) +
+        '\nERROR: ' + String(e).slice(0, 800));
+      throw e;
+    }
+  };
+  try {
+    const r = tmv3_reconcilePreInspectionEvent('4c88kuh68lu8ha9phdeacvgob5@google.com');
+    Logger.log('RESULT: ' + JSON.stringify(r).slice(0, 1500));
+  } finally {
+    tmv3_fetchJson_ = orig;
+    Logger.log('CALLS (' + calls.length + '):\n' + calls.join('\n'));
+  }
+}
+
+
+
+function zz_checkPaste() {
+  Logger.log('10_Shared_Core new: ' + (String(tmv3_locationFullAddress_).indexOf('lead') > 0));
+  Logger.log('30_PreInspection new: ' + (String(tmv3_preInspectionOptionalOrderLocationEvidence_).indexOf('ORDER_LOOKUP_FAILED') > 0));
+}
+
+
+
+function zz_stireTravis() {
+  const id = '1ncidu581avvdfbe45fh77ph92@google.com';
+  const plans = tmv3_step7FreshPlansForEvent_('Service', id);
+  Logger.log('PLAN: ' + JSON.stringify(plans.map(function(p) {
+    return {plan:p.plan, blocker:p.blocker, taskId:p.taskId, evidence:p.evidence,
+            customer:p.expectedCustomerId, location:p.expectedLocationId, order:p.expectedOrderId};
+  }), null, 1));
+  if (plans.length === 1 && !plans[0].blocker) {
+    const r = tmv3_verticalProductionCycle_('Service', {eventIds:[id], force:true, reason:'TARGETED_RECONCILIATION'});
+    Logger.log('RUN: ' + JSON.stringify(r).slice(0, 3000));
+  }
+}
