@@ -51,6 +51,10 @@ const TMV3_HARD_RULES = Object.freeze({
       taskTitleMode:'VERIFIED_SO_PREFIX_PRESERVE_SOURCE_NAME',
       linkHeading:'------- Install Striven Task Link -------',
       linkOrder:'TASK_ONLY',
+      // Optional second section: the customer's Pre-Inspection Task (Type 105).
+      // A missing or failed lookup never blocks the Install Task link.
+      preInspectionLinkHeading:'------- Preinspection Striven Task Link -------',
+      preInspectionLinkPolicy:'LATEST_COMPLETED_WITH_NOTES_CUSTOMER_TYPE105_ON_OR_BEFORE_INSTALL_PREFER_SAME_LOCATION',
       linkTemplate:'CLICKABLE_TASK_ID_AND_NAME',
       retainCorrectLinkBlock:true
     }),
@@ -193,6 +197,8 @@ const TMV3 = Object.freeze({
     verticalFailureAlertEmail: 'pramodh@classicfireplace.ca',
     verticalProductionEnabled: true,
     verticalProductionVerticals: ['Service','Delivery','Install'],
+    // Service sweep first adds missing fireplace Task links (FP#1, FP#2, ...): 60_Service.gs.
+    serviceFpLinkRepairEnabled: true,
     verticalProductionIntervalMinutes: 60,
     verticalProductionMinApiRemaining: 60,
     manualWritesEnabled: false,
@@ -208,6 +214,11 @@ const TMV3 = Object.freeze({
     taskFirstCanaryExpectedContactId: 56760,
     automationWritesEnabled: false,
     autoMaxWritesPerRun: 1,
+    // Service notifications (61_Service_Notifications.gs): the customer's answer as a new line at the top of
+    // the Service Work Order's Internal Notes. Striven only offers a full-order update, so the lane echoes the
+    // whole order unchanged except Internal Notes and verifies the whole order after the write.
+    // File 61's ORDER_NOTES_MODE decides whether it is used at all.
+    serviceNotificationOrderNotesEnabled: true,
     canaryEventId: '2g1s53ho1qf09d19vsep0p3v0h@google.com',
     canaryVertical: 'PreInspection',
     canaryDate: '2026-09-30',
