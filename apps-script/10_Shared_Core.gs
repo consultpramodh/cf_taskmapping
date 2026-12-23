@@ -16663,7 +16663,8 @@ function tmv3_brandNotification_(vertical, email) {
 
 // Daily "missing Striven links" digest across all four workflows, to the operator ONLY
 // (operator rule 2026-11-13). Read-only: lists upcoming customer events whose description has
-// no Striven Task link. Sent once a day from the 13:00 sheet refresh, weekdays only.
+// no Striven Task link. Sent once a day, every day, when the 08:00 slot run finishes; the 13:00 and
+// 17:00 sheet refreshes send it only if the morning one did not go out (operator 2026-12-23).
 var TMV3_LINKS_DIGEST_ENABLED = true;
 const TMV3_LINKS_DIGEST_TO = 'pramodh@classicfireplace.ca';
 const TMV3_LINKS_DIGEST_DAYS = 14;
@@ -16708,8 +16709,10 @@ function tmv3_missingLinksDigestEmail_(scan) {
   const fmt = function(d) { return Utilities.formatDate(d, TMV3_TIMEZONE, 'EEE MMM d · h:mm a'); };
   const counts = {};
   scan.rows.forEach(function(r) { counts[r.vertical] = (counts[r.vertical] || 0) + 1; });
-  const summary = Object.keys(counts).map(function(v) { return TMV3_NOTIFICATION_BRANDS[v].label + ' ' + counts[v]; }).join(' · ');
-  const rows = scan.rows.map(function(r) {
+  const summary = Object.keys(counts).map(function(v) { return TMV3_NOTIFICATION_BRANDS[v].label + ' ' + counts[v]; }).join(' · ') ||
+    (scan.unreadable.length ? 'CHECK INCOMPLETE' : 'ALL LINKED');
+  const emptyText = scan.unreadable.length ? 'No missing links found in the calendars that could be read.' : 'Every upcoming customer event has its Striven link.';
+  const rows = !scan.rows.length ? '<tr><td colspan="3" style="padding:10px;border:1px solid #dddddd;">' + emptyText + '</td></tr>' : scan.rows.map(function(r) {
     const b = TMV3_NOTIFICATION_BRANDS[r.vertical];
     return '<tr><td valign="top" style="padding:10px;border:1px solid #dddddd;"><span style="display:inline-block;background:' + b.color +
       ';color:#fff;font-size:11px;font-weight:700;padding:2px 6px;border-radius:3px;">' + b.label + '</span>' +
@@ -16733,7 +16736,8 @@ function tmv3_missingLinksDigestEmail_(scan) {
     '<tr><td style="background:#202020;padding:12px 24px;text-align:center;"><div style="font-size:12px;font-weight:700;color:#ffffff;">Classic Fireplace &amp; BBQ Store</div></td></tr>' +
     '</table></td></tr></table></body></html>';
   return {to:TMV3_LINKS_DIGEST_TO, subject:'[ALL WORKFLOWS] ' + scan.rows.length + ' event(s) missing Striven links | ' + summary,
-    body:scan.rows.map(function(r) { return '[' + TMV3_NOTIFICATION_BRANDS[r.vertical].label + '] ' + fmt(r.start) + ' — ' + r.title + ' — ' + r.url; }).join('\n'),
+    body:(scan.rows.map(function(r) { return '[' + TMV3_NOTIFICATION_BRANDS[r.vertical].label + '] ' + fmt(r.start) + ' — ' + r.title + ' — ' + r.url; }).join('\n') || emptyText) +
+      (scan.unreadable.length ? '\nCould not read: ' + scan.unreadable.join(', ') : ''),
     htmlBody:html};
 }
 
@@ -16741,15 +16745,14 @@ function tmv3_missingLinksDigestEmail_(scan) {
 function tmv3_sendMissingLinksDigest_(force) {
   if (TMV3_LINKS_DIGEST_ENABLED !== true) return {status:'LINKS_DIGEST_OFF'};
   const now = new Date();
-  if (!force && (now.getDay() === 0 || now.getDay() === 6)) return {status:'WEEKEND'};
   const props = PropertiesService.getScriptProperties(), today = Utilities.formatDate(now, TMV3_TIMEZONE, 'yyyy-MM-dd');
   if (!force && props.getProperty('TMV3_LINKS_DIGEST_LAST') === today) return {status:'ALREADY_SENT_TODAY'};
   const scan = tmv3_missingLinksScan_();
-  props.setProperty('TMV3_LINKS_DIGEST_LAST', today);
-  if (!scan.rows.length && !scan.unreadable.length) return {status:'ALL_EVENTS_LINKED',sent:0};
   const mail = tmv3_missingLinksDigestEmail_(scan);
   if (mail.to !== 'pramodh@classicfireplace.ca') throw new Error('LINKS_DIGEST_RECIPIENT_CHANGED');
   MailApp.sendEmail({to:mail.to, subject:mail.subject, body:mail.body, htmlBody:mail.htmlBody, name:'Classic Fireplace & BBQ Store'});
+  // Marked only after a successful send, so a failed morning send is retried by the later slots.
+  props.setProperty('TMV3_LINKS_DIGEST_LAST', today);
   tmv3_audit_('SYSTEM', '', '', 'MISSING_LINKS_DIGEST', 'SENT', JSON.stringify({count:scan.rows.length, unreadable:scan.unreadable}));
   return {status:'SENT',sent:1,count:scan.rows.length};
 }

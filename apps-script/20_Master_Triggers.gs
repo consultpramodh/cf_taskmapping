@@ -60,8 +60,8 @@ function tmv3_scheduledSheetRefresh() {
   const hour=Number(Utilities.formatDate(new Date(),TMV3_TIMEZONE,'H'));
   if([8,13,17].indexOf(hour)<0)return {status:'OUTSIDE_STANDARD_SLOTS'};
   const result=tmv3_refreshAutomationSheets();
-  // Daily missing-links digest (operator only) after the morning slots have run.
-  if(hour===13){try{result.linksDigest=tmv3_sendMissingLinksDigest_(false);}catch(err){result.linksDigest={status:'ATTENTION',error:String(err&&err.message||err).slice(0,200)};}}
+  // Fallback for the daily missing-links digest: normally sent when the 08:00 slot run finishes; does nothing if it was.
+  if(hour>=13){try{result.linksDigest=tmv3_sendMissingLinksDigest_(false);}catch(err){result.linksDigest={status:'ATTENTION',error:String(err&&err.message||err).slice(0,200)};}}
   return result;
 }
 
@@ -352,6 +352,13 @@ function tmv3_slotChainRunCurrent_(state) {
     state.status = 'COMPLETE'; state.finishedAt = new Date().toISOString(); state.step = null;
     tmv3_slotChainWrite_(state); tmv3_slotChainClearTriggers_();
     tmv3_audit_('SYSTEM', '', '', 'SLOT_CHAIN', 'COMPLETE', JSON.stringify({slot:state.slot, day:state.day, steps:state.steps}));
+    // Daily missing-links digest (operator only), once every 08:00 workflow has finished.
+    if (state.slot === '08:00') {
+      try { tmv3_sendMissingLinksDigest_(false); }
+      catch (err) {
+        try { tmv3_audit_('SYSTEM', '', '', 'MISSING_LINKS_DIGEST', 'ATTENTION', String(err && err.message || err).slice(0, 200)); } catch (ignored) {}
+      }
+    }
     return {status:'SLOT_CHAIN_COMPLETE', slot:state.slot, steps:state.steps};
   }
   const vertical = state.order[state.index];
